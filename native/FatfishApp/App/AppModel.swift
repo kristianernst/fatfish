@@ -79,6 +79,7 @@ final class AppModel {
 
     enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case sources = "Sources"
+        case shortcuts = "Shortcuts"
         case permissions = "Permissions"
         case updates = "Updates"
         case data = "Data"
@@ -117,6 +118,8 @@ final class AppModel {
     private(set) var status: Result<JournalStatus, FatfishError>?
     private(set) var timelineError: FatfishError?
     private(set) var permissions = PermissionStatus(accessibility: false, screenRecording: false)
+    private(set) var captureShortcut: ShortcutBinding = .defaultCapture
+    private(set) var onboardShortcut: ShortcutBinding = .defaultOnboard
     private(set) var captureHotkeyRegistered = true
     private(set) var onboardHotkeyRegistered = true
     private(set) var inspected: MomentItem?
@@ -161,6 +164,7 @@ final class AppModel {
         }
     }
 
+    @ObservationIgnored private var hotkeyRegistrar: ((ShortcutBinding, ShortcutBinding) -> (capture: Bool, onboard: Bool))?
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var updatePollTask: Task<Void, Never>?
     @ObservationIgnored private var updateActionTask: Task<Void, Never>?
@@ -192,6 +196,9 @@ final class AppModel {
             onboard = OnboardModel(transport: live)
             setupStep = SetupProgressStore.load()
             automaticUpdateChecksEnabled = UpdatePreferencesStore.isAutomaticCheckEnabled()
+            let savedShortcuts = ShortcutPreferencesStore.loadPair()
+            captureShortcut = savedShortcuts.capture
+            onboardShortcut = savedShortcuts.onboard
         }
     }
 
@@ -254,6 +261,85 @@ final class AppModel {
     func recordHotkeyRegistration(captureRegistered: Bool, onboardRegistered: Bool) {
         captureHotkeyRegistered = captureRegistered
         onboardHotkeyRegistered = onboardRegistered
+    }
+
+    /// Connects the live global hotkey registrar from `AppDelegate` and registers current bindings.
+    /// Never called in synthetic/snapshot/QA mode.
+    func installHotkeyRegistrar(_ registrar: @escaping (ShortcutBinding, ShortcutBinding) -> (capture: Bool, onboard: Bool)) {
+        hotkeyRegistrar = registrar
+        reregisterHotkeys()
+    }
+
+    func reregisterHotkeys() {
+        guard let hotkeyRegistrar else { return }
+        let result = hotkeyRegistrar(captureShortcut, onboardShortcut)
+        recordHotkeyRegistration(captureRegistered: result.capture, onboardRegistered: result.onboard)
+    }
+
+    /// Temporarily suspends active global shortcuts while the Settings recorder is capturing input.
+    func setShortcutRecording(_ active: Bool) {
+        guard !isSynthetic else { return }
+        GlobalHotkey.setSuspended(active)
+    }
+
+    func shortcut(for action: GlobalHotkey.Shortcut) -> ShortcutBinding {
+        switch action {
+        case .capture: captureShortcut
+        case .onboard: onboardShortcut
+        }
+    }
+
+    func isHotkeyRegistered(for action: GlobalHotkey.Shortcut) -> Bool {
+        switch action {
+        case .capture: captureHotkeyRegistered
+        case .onboard: onboardHotkeyRegistered
+        }
+    }
+
+    /// Updates one customizable shortcut, preventing duplicate collisions and persisting to
+    /// `UserDefaults` only outside synthetic/snapshot/QA mode. Returns an error sentence on refusal.
+    @discardableResult
+    func updateShortcut(_ binding: ShortcutBinding, for action: GlobalHotkey.Shortcut) -> String? {
+        guard binding.isValid else {
+            return "Include ⌘, ⌥, or ⌃ — or press Left ⌥ + Right ⌥."
+        }
+        let otherAction: GlobalHotkey.Shortcut = action == .capture ? .onboard : .capture
+        if shortcut(for: otherAction) == binding {
+            return action == .capture
+                ? "Already used by Explain a task."
+                : "Already used by Capture front window."
+        }
+        switch action {
+        case .capture:
+            captureShortcut = binding
+            if !isSynthetic { ShortcutPreferencesStore.saveCapture(binding) }
+        case .onboard:
+            onboardShortcut = binding
+            if !isSynthetic { ShortcutPreferencesStore.saveOnboard(binding) }
+        }
+        reregisterHotkeys()
+        return nil
+    }
+
+    func resetShortcut(for action: GlobalHotkey.Shortcut) {
+        let fallback = action.defaultBinding
+        let otherAction: GlobalHotkey.Shortcut = action == .capture ? .onboard : .capture
+        // If the other action currently holds our default, restore both cleanly so there is no collision.
+        if shortcut(for: otherAction) == fallback {
+            captureShortcut = .defaultCapture
+            onboardShortcut = .defaultOnboard
+            if !isSynthetic {
+                ShortcutPreferencesStore.saveCapture(.defaultCapture)
+                ShortcutPreferencesStore.saveOnboard(.defaultOnboard)
+            }
+            reregisterHotkeys()
+            return
+        }
+        _ = updateShortcut(fallback, for: action)
+    }
+
+    var needsShortcutAttention: Bool {
+        !captureHotkeyRegistered || !onboardHotkeyRegistered
     }
 
     /// Which Settings tab fixes the current toolbar attention banner.

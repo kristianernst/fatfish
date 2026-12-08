@@ -28,7 +28,7 @@ public enum Feeder: String, CaseIterable, Hashable, Sendable {
         switch self {
         case .git: "Commit messages from your repos"
         case .note: "Notes you or your agents write"
-        case .window: "The text of the front window, when you press ⌃⌥⌘F"
+        case .window: "The text of the front window, when you press its capture shortcut"
         case .shell: "Commands from your shell history"
         case .transcript: "Prompts you typed to Claude Code"
         case .codex: "Prompts you typed to Codex"

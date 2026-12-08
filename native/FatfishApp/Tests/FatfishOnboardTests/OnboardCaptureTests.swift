@@ -55,18 +55,54 @@ private enum Sources {
         #expect(Sources.all["Sources/FatfishOnboard/OnboardInteractionMonitor.swift"] != nil)
     }
 
-    /// One global event monitor in the whole app, and it is installed with that mask.
-    @Test func thereIsOneEventMonitorAndItUsesThatMask() {
-        #expect(Sources.using("addGlobalMonitorForEvents") == ["Sources/FatfishOnboard/OnboardInteractionMonitor.swift"])
-        #expect(Sources.file("Sources/FatfishOnboard/OnboardInteractionMonitor.swift").contains("NSEvent.addGlobalMonitorForEvents(matching: Self.eventMask)"))
+    /// Only two audited global event monitors exist in the whole app:
+    /// 1. `OnboardInteractionMonitor` (mouse events only — never keyboard).
+    /// 2. `GlobalHotkey` (`.flagsChanged` modifier flags only — never `.keyDown` or `.keyUp`).
+    @Test func globalEventMonitorsAreStrictlyAuditedAndNeverWatchKeystrokes() {
+        #expect(
+            Sources.using("addGlobalMonitorForEvents")
+                == [
+                    "Sources/FatfishAppKit/GlobalHotkey.swift",
+                    "Sources/FatfishOnboard/OnboardInteractionMonitor.swift",
+                ]
+        )
+        let onboard = Sources.file("Sources/FatfishOnboard/OnboardInteractionMonitor.swift")
+        #expect(onboard.contains("NSEvent.addGlobalMonitorForEvents(matching: Self.eventMask)"))
+
+        let hotkey = Sources.file("Sources/FatfishAppKit/GlobalHotkey.swift")
+        #expect(hotkey.contains("NSEvent.addGlobalMonitorForEvents(matching: Self.flagsChangedMask)"))
+        #expect(!hotkey.contains(".keyDown"))
+        #expect(!hotkey.contains(".keyUp"))
     }
 
+    /// Global keystroke tap/capture APIs remain banned across every source file.
     @Test(arguments: [
-        ".keyDown", ".keyUp", ".flagsChanged", "addLocalMonitorForEvents", "CGEvent.tapCreate", "CGEventTapCreate", "CGEventTap", "IOHIDManager",
+        ".keyUp", "CGEvent.tapCreate", "CGEventTapCreate", "CGEventTap", "IOHIDManager",
         "kCGEventKeyDown", "NSEvent.keyCode", "charactersIgnoringModifiers",
     ])
-    func noSourceWatchesTheKeyboard(token: String) {
+    func noSourceInstallsKeystrokeTaps(token: String) {
         #expect(Sources.using(token) == [], "\(token) is how a keystroke would be read")
+    }
+
+    /// Local `.keyDown` is restricted strictly to the interactive Settings shortcut recorder while focused.
+    /// `.flagsChanged` is restricted strictly to `GlobalHotkey` and the Settings shortcut recorder.
+    @Test func localKeyAndModifierMonitorsAreStrictlyConfined() {
+        #expect(Sources.using(".keyDown") == ["App/SettingsSheetView.swift"])
+        #expect(
+            Sources.using("addLocalMonitorForEvents")
+                == [
+                    "App/SettingsSheetView.swift",
+                    "Sources/FatfishAppKit/GlobalHotkey.swift",
+                ]
+        )
+        #expect(
+            Sources.using(".flagsChanged")
+                == [
+                    "App/SettingsSheetView.swift",
+                    "Sources/FatfishAppKit/GlobalHotkey.swift",
+                ]
+        )
+        #expect(!Sources.file("App/SettingsSheetView.swift").contains("addGlobalMonitorForEvents"))
     }
 
     /// Accessibility is asked for a role and a title, never for what a field holds.

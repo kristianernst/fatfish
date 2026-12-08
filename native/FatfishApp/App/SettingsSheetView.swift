@@ -67,11 +67,11 @@ struct SettingsSheetView: View {
     }
 
     private var visibleTabs: [AppModel.SettingsTab] {
-        model.isNotInitialized ? [.permissions, .updates] : AppModel.SettingsTab.allCases
+        model.isNotInitialized ? [.shortcuts, .permissions, .updates] : AppModel.SettingsTab.allCases
     }
 
     /// Icon and name per section inside a strokeless tonal pill: the selected tab gets a concentric
-    /// selection capsule, never a nested stroke. ⌘1–⌘4 jump; ← → step while the bar has focus.
+    /// selection capsule, never a nested stroke. ⌘1–⌘5 jump; ← → step while the bar has focus.
     private var tabBar: some View {
         @Bindable var model = model
         let palette = AppPalette.of(scheme, contrast: contrast)
@@ -119,6 +119,7 @@ struct SettingsSheetView: View {
     private func dotMeaning(_ tab: AppModel.SettingsTab) -> String {
         if tab == .updates, model.updateState.availableUpdate != nil { return "Update available" }
         if tab == .permissions, model.needsPermissionAttention { return "Needs your attention" }
+        if tab == .shortcuts, model.needsShortcutAttention { return "Shortcut conflict" }
         return ""
     }
 
@@ -135,6 +136,8 @@ struct SettingsSheetView: View {
         switch model.settingsTab {
         case .sources:
             GroupedCard { SourcesGroup() }
+        case .shortcuts:
+            GroupedCard { ShortcutsGroup() }
         case .permissions:
             GroupedCard { PermissionsGroup() }
         case .updates:
@@ -174,8 +177,9 @@ private struct SettingsTabButton: View {
             }
             .labelStyle(.titleAndIcon)
             .font(.compactControl)
+            .lineLimit(1)
             .foregroundStyle(selected ? palette.ink.color : palette.ink2.color)
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 9)
             .frame(height: Metric.compactControlHeight + 2)
             .background(fill, in: .capsule)
             .contentShape(.capsule)
@@ -191,6 +195,7 @@ private struct SettingsTabButton: View {
     private func dotColor(_ palette: AppPalette) -> RGB? {
         if tab == .updates, model.updateState.availableUpdate != nil { return palette.live }
         if tab == .permissions, model.needsPermissionAttention { return palette.attention }
+        if tab == .shortcuts, model.needsShortcutAttention { return palette.attention }
         return nil
     }
 }
@@ -199,6 +204,7 @@ private extension AppModel.SettingsTab {
     var symbol: String {
         switch self {
         case .sources: "square.stack.3d.up"
+        case .shortcuts: "command"
         case .permissions: "lock.shield"
         case .updates: "arrow.down.circle"
         case .data: "externaldrive"
@@ -235,10 +241,224 @@ struct SourcesGroup: View {
         }
         if !model.onboardHotkeyRegistered {
             RowDivider()
-            SettingRow(name: "Explain a task shortcut", detail: "⌃⌥⌘O is already used by another app.") {
+            SettingRow(name: "Explain a task shortcut", detail: "\(model.onboardShortcut.displayLabel) is already used by another app.") {
                 EmptyView()
             }
         }
+    }
+}
+
+/// Manages local-only key capture while a person explicitly clicks a shortcut recorder pill in
+/// Settings. Never installs a global monitor and cleans up deterministically on exit.
+@MainActor
+@Observable
+private final class ShortcutRecorderSession {
+    private(set) var recording: GlobalHotkey.Shortcut?
+    private(set) var feedback: (shortcut: GlobalHotkey.Shortcut, message: String)?
+    @ObservationIgnored private var monitor: Any?
+    @ObservationIgnored private var chordDetector = BothOptionsChordDetector()
+    @ObservationIgnored private weak var activeModel: AppModel?
+
+    isolated deinit {
+        stop()
+    }
+
+    func toggle(_ shortcut: GlobalHotkey.Shortcut, model: AppModel) {
+        if recording == shortcut {
+            stop()
+            return
+        }
+        start(shortcut, model: model)
+    }
+
+    func start(_ shortcut: GlobalHotkey.Shortcut, model: AppModel) {
+        stop()
+        activeModel = model
+        recording = shortcut
+        feedback = nil
+        chordDetector.reset()
+        model.setShortcutRecording(true)
+        // Local-only monitor active strictly while recording inside Settings.
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            let type = event.type
+            let rawFlags = event.modifierFlags.rawValue
+            let modifiers = ShortcutModifiers(nsModifierFlags: event.modifierFlags)
+            let keyCode = type == .keyDown ? UInt32(event.keyCode) : 0
+            let consume = MainActor.assumeIsolated {
+                self?.handleEvent(type: type, rawFlags: rawFlags, keyCode: keyCode, modifiers: modifiers) ?? false
+            }
+            return consume ? nil : event
+        }
+    }
+
+    func stop() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+        let model = activeModel
+        activeModel = nil
+        let wasRecording = recording != nil
+        recording = nil
+        chordDetector.reset()
+        if wasRecording {
+            model?.setShortcutRecording(false)
+        }
+    }
+
+    func clearFeedback() {
+        feedback = nil
+    }
+
+    /// Returns `true` to consume the event (suppressing sheet cancel / menu shortcuts while recording).
+    private func handleEvent(
+        type: NSEvent.EventType,
+        rawFlags: UInt,
+        keyCode: UInt32,
+        modifiers: ShortcutModifiers
+    ) -> Bool {
+        guard let target = recording, let model = activeModel else { return false }
+        switch type {
+        case .flagsChanged:
+            if chordDetector.process(rawFlags: rawFlags) {
+                commit(.bothOptions, for: target, model: model)
+            }
+            return false
+        case .keyDown:
+            if keyCode == ShortcutBinding.keyCodeEscape && modifiers.isEmpty {
+                stop()
+                return true
+            }
+            if let binding = ShortcutBinding.validatedKeyCombo(keyCode: keyCode, modifiers: modifiers) {
+                commit(binding, for: target, model: model)
+            } else {
+                feedback = (target, "Include ⌘, ⌥, or ⌃ — or press Left ⌥ + Right ⌥.")
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func commit(_ binding: ShortcutBinding, for target: GlobalHotkey.Shortcut, model: AppModel) {
+        stop()
+        if let error = model.updateShortcut(binding, for: target) {
+            feedback = (target, error)
+        } else {
+            feedback = nil
+        }
+    }
+}
+
+/// Global shortcut customization for Capture front window and Explain a task.
+struct ShortcutsGroup: View {
+    @Environment(AppModel.self) private var model
+    @State private var recorder = ShortcutRecorderSession()
+
+    var body: some View {
+        ShortcutRow(
+            shortcut: .capture,
+            name: "Capture front window",
+            help: "Captures the front window from anywhere on your Mac",
+            recorder: recorder
+        )
+        RowDivider()
+        ShortcutRow(
+            shortcut: .onboard,
+            name: "Explain a task",
+            help: "Opens /onboard to walk through a task",
+            recorder: recorder
+        )
+        .onDisappear {
+            recorder.stop()
+            recorder.clearFeedback()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            recorder.stop()
+        }
+    }
+}
+
+private struct ShortcutRow: View {
+    @Environment(AppModel.self) private var model
+    let shortcut: GlobalHotkey.Shortcut
+    let name: String
+    let help: String
+    let recorder: ShortcutRecorderSession
+
+    var body: some View {
+        let binding = model.shortcut(for: shortcut)
+        let isRecording = recorder.recording == shortcut
+        let isDefault = binding == shortcut.defaultBinding
+        let detail: String? = {
+            if isRecording {
+                return "Press a shortcut, or Left ⌥ + Right ⌥. Esc cancels."
+            }
+            if let feedback = recorder.feedback, feedback.shortcut == shortcut {
+                return feedback.message
+            }
+            if !model.isHotkeyRegistered(for: shortcut) {
+                return "\(binding.displayLabel) is already used by another app."
+            }
+            return nil
+        }()
+
+        SettingRow(name: name, detail: detail, help: help) {
+            if !isDefault && !isRecording {
+                Button("Reset") {
+                    recorder.clearFeedback()
+                    model.resetShortcut(for: shortcut)
+                }
+                .buttonStyle(PillButtonStyle(compact: true))
+                .help("Reset to \(shortcut.defaultBinding.displayLabel)")
+            }
+            ShortcutRecorderPill(
+                label: isRecording ? "Press shortcut…" : binding.displayLabel,
+                accessibilityLabel: isRecording
+                    ? "Recording \(name) shortcut. Press a shortcut or Escape to cancel."
+                    : "\(name) shortcut, \(binding.accessibilityLabel). Click to change.",
+                isRecording: isRecording
+            ) {
+                recorder.toggle(shortcut, model: model)
+            }
+        }
+    }
+}
+
+private struct ShortcutRecorderPill: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.isSnapshot) private var isSnapshot
+    @State private var hovered = false
+    let label: String
+    let accessibilityLabel: String
+    let isRecording: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        let fill: Color = isRecording ? palette.selection.color : hovered ? palette.hoverFill : palette.quietFill
+        Button(action: action) {
+            Text(label)
+                .font(.compactControl)
+                .foregroundStyle(palette.ink.color)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .frame(height: Metric.compactControlHeight)
+                .background(fill, in: .capsule)
+                .overlay {
+                    if isRecording && !isSnapshot {
+                        Capsule()
+                            .strokeBorder(palette.ink2.color, lineWidth: 1.5)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .accessibilityLabel(accessibilityLabel)
+        .help(isRecording ? "Press shortcut or Esc to cancel" : "Click to customize shortcut")
     }
 }
 
@@ -341,9 +561,12 @@ struct SourceRow: View {
 
     var body: some View {
         let hotkeyWarning = source.feeder == .window && !model.captureHotkeyRegistered
-            ? "Shortcut ⌃⌥⌘F is already used by another app."
+            ? "Shortcut \(model.captureShortcut.displayLabel) is already used by another app."
             : nil
-        SettingRow(name: source.feeder.label, detail: hotkeyWarning, help: source.feeder.summary) {
+        let help = source.feeder == .window
+            ? "The text of the front window, when you press \(model.captureShortcut.displayLabel)"
+            : source.feeder.summary
+        SettingRow(name: source.feeder.label, detail: hotkeyWarning, help: help) {
             Text(state).font(.quiet).foregroundStyle(AppPalette.of(scheme, contrast: contrast).ink3.color).monospacedDigit()
             Toggle(source.feeder.label, isOn: Binding(get: { source.isOn }, set: { on in Task { await model.setSource(source.feeder, on: on) } }))
                 .toggleStyle(SwitchToggleStyle())

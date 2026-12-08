@@ -4,9 +4,9 @@ import FatfishCore
 import FatfishOnboard
 import SwiftUI
 
-// fatfish.app: the timeline window, the fish in the menu bar, ⌃⌥⌘F to capture the front window
-// and ⌃⌥⌘O to explain a task. All of its data comes from the installed fatfish CLI
-// (FatfishTransport). Unattended modes:
+// fatfish.app: the timeline window, the fish in the menu bar, customizable global shortcuts
+// (default Left ⌥ + Right ⌥ to capture the front window, ⌃⌥⌘O to explain a task). All of its
+// data comes from the installed fatfish CLI (FatfishTransport). Unattended modes:
 //   --synthetic, or FATFISH_SYNTHETIC=1   made-up data; no fatfish, journal, key or window is read
 //   --snapshot-dir <dir>                  write every surface as a PNG over synthetic data, then quit
 @main
@@ -49,12 +49,50 @@ struct FatfishApp: App {
                     }.keyboardShortcut("k")
                 }
                 CommandMenu("Capture") {
-                    Button("Capture front window") { Task { await delegate.model.capture() } }
-                        .keyboardShortcut("f", modifiers: [.control, .option, .command])
-                    Button("Explain a task…") { delegate.explainTask() }
-                        .keyboardShortcut("o", modifiers: [.control, .option, .command])
+                    captureCommandButton(
+                        baseTitle: "Capture front window",
+                        binding: delegate.model.captureShortcut
+                    ) {
+                        Task { await delegate.model.capture() }
+                    }
+                    captureCommandButton(
+                        baseTitle: "Explain a task…",
+                        binding: delegate.model.onboardShortcut
+                    ) {
+                        delegate.explainTask()
+                    }
                 }
             }
+    }
+
+    @ViewBuilder
+    private func captureCommandButton(
+        baseTitle: String,
+        binding: ShortcutBinding,
+        action: @escaping () -> Void
+    ) -> some View {
+        switch binding {
+        case .bothOptions:
+            Button("\(baseTitle) (\(binding.displayLabel))", action: action)
+        case .keyCombo(_, let modifiers):
+            if let key = binding.menuKeyEquivalent, let char = key.first, key.count == 1 {
+                Button(baseTitle, action: action)
+                    .keyboardShortcut(KeyEquivalent(char), modifiers: modifiers.swiftUIEventModifiers)
+            } else {
+                Button("\(baseTitle) (\(binding.displayLabel))", action: action)
+            }
+        }
+    }
+}
+
+private extension ShortcutModifiers {
+    var swiftUIEventModifiers: EventModifiers {
+        var result: EventModifiers = []
+        if contains(.control) { result.insert(.control) }
+        if contains(.option) { result.insert(.option) }
+        if contains(.shift) { result.insert(.shift) }
+        if contains(.command) { result.insert(.command) }
+        return result
     }
 }
 
@@ -111,9 +149,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             checkForUpdates: { [weak self] in self?.openUpdates() },
             quit: { [weak self] in self?.quitApp() }
         )
-        let captureRegistered = GlobalHotkey.register(.capture) { [model] in Task { await model.capture() } }
-        let onboardRegistered = GlobalHotkey.register(.onboard) { [weak self] in self?.explainTask() }
-        model.recordHotkeyRegistration(captureRegistered: captureRegistered, onboardRegistered: onboardRegistered)
+        model.installHotkeyRegistrar { [weak self] captureBinding, onboardBinding in
+            guard let self else { return (false, false) }
+            let captureRegistered = GlobalHotkey.register(.capture, binding: captureBinding) { [model = self.model] in
+                Task { await model.capture() }
+            }
+            let onboardRegistered = GlobalHotkey.register(.onboard, binding: onboardBinding) { [weak self] in
+                self?.explainTask()
+            }
+            return (captureRegistered, onboardRegistered)
+        }
         model.start()
         follow()
         if !LaunchOptions.current.background {
@@ -130,6 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_: Notification) {
+        GlobalHotkey.unregisterAll()
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
@@ -317,6 +363,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             followOnboard()
             statusBar?.state = model.fishState
             statusBar?.availableUpdate = model.updateState.availableUpdate
+            statusBar?.captureShortcut = model.captureShortcut
+            statusBar?.onboardShortcut = model.onboardShortcut
             if model.hud != nil || hudHold.preview != nil {
                 if hud == nil {
                     let panel = FloatingHUDPanel()

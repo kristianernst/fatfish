@@ -46,6 +46,24 @@ import Testing
         #expect(quitIndex >= 0)
         controller.menu.performActionForItem(at: quitIndex)
         #expect(quitClicks == 1)
+
+        // Default shortcuts: Left ⌥ + Right ⌥ for capture, ⌃⌥⌘O for onboard.
+        #expect(controller.captureItem.title == "Capture front window (Left ⌥ + Right ⌥)")
+        #expect(controller.captureItem.keyEquivalent.isEmpty)
+        #expect(controller.onboardItem.title == "Explain a task…")
+        #expect(controller.onboardItem.keyEquivalent == "o")
+        #expect(controller.onboardItem.keyEquivalentModifierMask == [.control, .option, .command])
+
+        // Switching bindings updates titles and key equivalents dynamically.
+        controller.captureShortcut = .classicCapture
+        #expect(controller.captureItem.title == "Capture front window")
+        #expect(controller.captureItem.keyEquivalent == "f")
+        #expect(controller.captureItem.keyEquivalentModifierMask == [.control, .option, .command])
+
+        controller.onboardShortcut = .bothOptions
+        #expect(controller.onboardItem.title == "Explain a task… (Left ⌥ + Right ⌥)")
+        #expect(controller.onboardItem.keyEquivalent.isEmpty)
+        #expect(controller.onboardItem.keyEquivalentModifierMask.isEmpty)
     }
 
     @Test func dismissModalSheetsReturnsZeroWhenNoSheetsAttached() {
