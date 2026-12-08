@@ -945,11 +945,11 @@ mod tests {
             pass: 1,
         };
         let mut best_word = std::time::Duration::MAX;
-        let mut res_word =
-            segment_timeline(&frames_10d, &BTreeMap::new(), &[], &[bad_word.clone()]);
+        let bad_words = std::slice::from_ref(&bad_word);
+        let mut res_word = segment_timeline(&frames_10d, &BTreeMap::new(), &[], bad_words);
         for _ in 0..5 {
             let t2 = std::time::Instant::now();
-            res_word = segment_timeline(&frames_10d, &BTreeMap::new(), &[], &[bad_word.clone()]);
+            res_word = segment_timeline(&frames_10d, &BTreeMap::new(), &[], bad_words);
             best_word = best_word.min(t2.elapsed());
         }
         assert!(
