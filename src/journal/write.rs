@@ -13,7 +13,7 @@ impl Journal {
             }
             ("SAVEPOINT item", "RELEASE item")
         } else {
-            self.expire(&self.now())?;
+            self.expire_if_due(&self.now())?;
             self.ensure_capacity(self.new_payload_bytes(submission)?)?;
             ("BEGIN IMMEDIATE", "COMMIT")
         };
@@ -49,7 +49,7 @@ impl Journal {
     /// inside it, so a failed item rolls back alone and nothing of the batch is durable
     /// before its one COMMIT.
     pub fn begin_batch(&mut self, incoming: u64) -> Result<(), String> {
-        self.expire(&self.now())?;
+        self.expire_if_due(&self.now())?;
         self.ensure_capacity(incoming)?;
         self.db.execute("BEGIN IMMEDIATE", &[])?;
         self.batch = true;
@@ -397,6 +397,9 @@ impl Journal {
         let wal_tight = self.wal_len().saturating_add(allowance) >= wal_ceiling();
         let quota_tight = !self.payload_budget(incoming)?;
         if wal_tight || quota_tight {
+            if quota_tight {
+                let _ = self.expire(&self.now());
+            }
             if !self.checkpoint()? && wal_tight {
                 return Err("journal_wal_reader_blocked".into());
             }

@@ -226,7 +226,7 @@ impl Journal {
             clock,
             views_dir,
         );
-        if journal.expire(&now).is_err() {
+        if journal.expire_if_due(&now).is_err() {
             // Authentication/version checks already succeeded. Keep recovery and
             // deletion available even when storage cannot complete maintenance.
             journal.write_failed += 1;
@@ -255,7 +255,11 @@ impl Journal {
             _lock,
         } = Snapshot::open_with(&cipher, directory, key, clock)?;
         let now = canonical(&wall_utc(clock.wall_ns()))?;
-        let due = evict::expired(&db, &now)?;
+        let due = if evict::expiry_sweep_due(&db, &now)? {
+            evict::expired(&db, &now)?
+        } else {
+            (false, false)
+        };
         if due != (false, false) {
             // Drop the snapshot before touching locks: LOCK_SH <-> LOCK_EX conversions are not
             // atomic on Linux/BSD and may transiently release the lock.

@@ -512,8 +512,13 @@ impl Journal {
     }
 
     /// `forget`, also returning how many coverage gaps it deleted (counted once, under the
-    /// writer lock, before the delete).
+    /// writer lock, before the delete). Always forces an immediate physical expiry sweep
+    /// first unless maintenance is already degraded, so due rows are physically purged and
+    /// counts match `forget --dry-run`.
     pub fn forget_counted(&mut self, scope: &Forget) -> Result<(u64, u64), String> {
+        if !self.maintenance_failed {
+            self.expire(&self.now())?;
+        }
         let count = self.preview_forget(scope)?;
         let gaps = self.preview_forget_gaps(scope)?;
         let (predicate, values) = forget_predicate(scope)?;

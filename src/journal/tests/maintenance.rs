@@ -410,3 +410,139 @@ fn expire_pages_past_1000_expired_observations_with_views_and_cleans_orphans() {
     commit(&mut j, fresh);
     assert_eq!(count(&j, "observations"), 1);
 }
+
+#[test]
+fn hourly_expiry_throttles_physical_deletion_while_reads_hide_due_rows_immediately() {
+    use crate::clock::ManualClock;
+    use std::rc::Rc;
+
+    const MIN_NS: u64 = 60 * 1_000_000_000;
+    const DAY_NS: u64 = 86_400 * 1_000_000_000;
+    let base_ns: u64 = 1_790_812_800_000_000_000; // 2026-10-01T00:00:00Z
+    let clock = Rc::new(ManualClock::new(base_ns));
+    let f = Fixture::new();
+
+    let mut j = Journal::open_at_with_views(
+        &f.directory,
+        f.key.as_ref(),
+        true,
+        Box::new(clock.clone()),
+        None,
+    )
+    .unwrap();
+    let seed = |j: &mut Journal, marker: &str, offset_min: u64, first: bool| -> String {
+        let at = wall_utc(base_ns + offset_min * MIN_NS);
+        let s = submitted(j, marker, "personal", &at, false);
+        if first {
+            register(j, &s);
+        }
+        commit(j, s).0
+    };
+    let id1 = seed(&mut j, "expiryrowone", 0, true);
+    let id2 = seed(&mut j, "expiryrowtwo", 10, false);
+    let id3 = seed(&mut j, "expiryrowthree", 20, false);
+    let id4 = seed(&mut j, "expiryrowfour", 90, false);
+    drop(j);
+
+    // 30d + 1m: first row is due and no sweep ran yet -> reader open physically sweeps it.
+    clock.advance(30 * DAY_NS + MIN_NS);
+    let reader =
+        Journal::open_read_with_views(&f.directory, f.key.as_ref(), Box::new(clock.clone()), None)
+            .unwrap();
+    assert_eq!(count(&reader, "observations"), 3);
+    assert!(reader.item(&workspace(), &id1).unwrap().is_none());
+    drop(reader);
+
+    // +10m (11m past 30d): id2 is now due, but only 10m elapsed since last physical sweep.
+    // Reader AND writer opens throttle physical deletion, yet all reads hide id2 immediately.
+    clock.advance(10 * MIN_NS);
+    let reader =
+        Journal::open_read_with_views(&f.directory, f.key.as_ref(), Box::new(clock.clone()), None)
+            .unwrap();
+    assert_eq!(
+        count(&reader, "observations"),
+        3,
+        "reader open must throttle physical deletion within 1 hour"
+    );
+    assert!(reader.item(&workspace(), &id2).unwrap().is_none());
+    assert!(
+        search(&reader, &workspace(), "expiryrowtwo", 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(reader.timeline(&workspace(), 10).unwrap().len(), 2);
+    drop(reader);
+
+    let mut writer = Journal::open_at_with_views(
+        &f.directory,
+        f.key.as_ref(),
+        false,
+        Box::new(clock.clone()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        count(&writer, "observations"),
+        3,
+        "writer open must throttle physical deletion within 1 hour"
+    );
+    assert!(writer.item(&workspace(), &id2).unwrap().is_none());
+
+    // +10m (21m past 30d): id3 is now due too. Explicit `forget` forces an immediate physical
+    // sweep even within the 1-hour throttle window.
+    clock.advance(10 * MIN_NS);
+    assert!(writer.item(&workspace(), &id3).unwrap().is_none());
+    assert_eq!(count(&writer, "observations"), 3);
+    assert_eq!(
+        writer
+            .forget(&Forget::Item {
+                workspace: workspace(),
+                observation_id: "00000000-0000-4000-8000-ffffffffffff".into(),
+            })
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        count(&writer, "observations"),
+        1,
+        "forget must force immediate physical sweep"
+    );
+    assert!(writer.item(&workspace(), &id4).unwrap().is_some());
+    drop(writer);
+
+    // +74m (95m past 30d): id4 is due and > 1 hour elapsed since last sweep -> reader open sweeps it.
+    clock.advance(74 * MIN_NS);
+    let reader =
+        Journal::open_read_with_views(&f.directory, f.key.as_ref(), Box::new(clock.clone()), None)
+            .unwrap();
+    assert_eq!(count(&reader, "observations"), 0);
+    assert!(reader.item(&workspace(), &id4).unwrap().is_none());
+    drop(reader);
+
+    // Explicit forced `expire()` bypasses the 1-hour throttle immediately (even 1 minute later).
+    let mut writer = Journal::open_at_with_views(
+        &f.directory,
+        f.key.as_ref(),
+        false,
+        Box::new(clock.clone()),
+        None,
+    )
+    .unwrap();
+    let fresh = submitted(
+        &writer,
+        "forcedexpire",
+        "personal",
+        &wall_utc(clock.wall_ns() - 30 * DAY_NS + MIN_NS),
+        false,
+    );
+    commit(&mut writer, fresh);
+    clock.advance(2 * MIN_NS);
+    // Automatic sweep is throttled (only 2 min elapsed), so row stays physically present
+    // while reads hide it immediately.
+    writer.expire_if_due(&wall_utc(clock.wall_ns())).unwrap();
+    assert_eq!(count(&writer, "observations"), 1);
+    assert!(writer.timeline(&workspace(), 10).unwrap().is_empty());
+    // Forced expire purges it immediately.
+    writer.expire(&wall_utc(clock.wall_ns())).unwrap();
+    assert_eq!(count(&writer, "observations"), 0);
+}
