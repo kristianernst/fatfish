@@ -2,6 +2,7 @@ import AppKit
 import FatfishAppKit
 import FatfishCore
 import Foundation
+import Security
 import Testing
 
 @Suite @MainActor struct PermissionProbeTests {
@@ -78,5 +79,12 @@ import Testing
         #expect(full.allCaptureAllowed)
         #expect(full.microphoneAccess == .allowed)
         #expect(full.allAllowed)
+    }
+
+    @Test func detectsAdHocCodeSigningFlag() {
+        #expect(PermissionProbe.isAdHocFlags(SecCodeSignatureFlags.adhoc.rawValue))
+        #expect(PermissionProbe.isAdHocFlags(SecCodeSignatureFlags.adhoc.rawValue | SecCodeSignatureFlags.runtime.rawValue))
+        #expect(!PermissionProbe.isAdHocFlags(0))
+        #expect(!PermissionProbe.isAdHocFlags(SecCodeSignatureFlags.runtime.rawValue))
     }
 }

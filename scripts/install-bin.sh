@@ -33,8 +33,9 @@ mkdir -p "$bindir"
 # the INT/TERM trap makes dash run it on an interrupt too.
 keep="$bindir/fatfish left unchanged"
 app_new=""
+ent_tmp=""
 tmp="$(mktemp "$bindir/.fatfish.XXXXXX")"
-trap 'rm -f "$tmp"; [ -n "$app_new" ] && rm -rf "$app_new"' EXIT
+trap 'rm -f "$tmp"; [ -n "$ent_tmp" ] && rm -f "$ent_tmp"; [ -n "$app_new" ] && rm -rf "$app_new"' EXIT
 trap 'exit 130' INT TERM
 cp "$built" "$tmp" || die "copy failed; $keep"
 chmod 755 "$tmp" || die "copy failed; $keep"
@@ -81,6 +82,61 @@ if [ -n "$walker" ]; then
   echo "Installed $bindir/fatfish-walker"
 fi
 
+has_signing_identity() {
+  id="$1"
+  security find-identity -p codesigning 2>/dev/null |
+    grep -F "\"$id\"" |
+    grep -vqE 'CSSMERR_TP_CERT_EXPIRED|CSSMERR_TP_CERT_REVOKED'
+}
+
+# Preserve a machine's local code-signing identity (e.g. "fatfish" or Apple Development) when
+# replacing fatfish.app with an ad-hoc release bundle so macOS TCC keeps Accessibility,
+# Screen Recording, and Microphone permissions across updates. Never overwrites a bundle that
+# already carries a certificate signature (e.g. Developer ID).
+preserve_macos_codesign() {
+  [ "$os" = Darwin ] || return 0
+  [ "${FATFISH_SKIP_CODESIGN:-0}" = 1 ] && return 0
+  command -v codesign >/dev/null 2>&1 || return 0
+  command -v security >/dev/null 2>&1 || return 0
+
+  sign_id="${FATFISH_CODESIGN_IDENTITY:-}"
+  if [ -z "$sign_id" ]; then
+    codesign -dvv "$app_new" 2>&1 | grep -q '^Signature=adhoc$' || return 0
+    if [ -d "$app_dest" ]; then
+      prev_auth="$(codesign -dvv "$app_dest" 2>&1 | sed -n 's/^Authority=//p' | sed -n 1p)"
+      if [ -n "$prev_auth" ] && has_signing_identity "$prev_auth"; then
+        sign_id="$prev_auth"
+      fi
+    fi
+    if [ -z "$sign_id" ] && has_signing_identity "fatfish"; then
+      sign_id="fatfish"
+    fi
+  fi
+  [ -n "$sign_id" ] || return 0
+
+  ent_tmp="$(mktemp "$apps/.fatfish-ent.XXXXXX")"
+  if codesign -d --entitlements - --xml "$app_new" >"$ent_tmp" 2>/dev/null && grep -q '<plist' "$ent_tmp"; then
+    if codesign --force --sign "$sign_id" --options runtime --timestamp=none --entitlements "$ent_tmp" "$app_new" >/dev/null 2>&1 &&
+      codesign --verify --strict "$app_new" >/dev/null 2>&1; then
+      rm -f "$ent_tmp"
+      ent_tmp=""
+      return 0
+    fi
+  else
+    if codesign --force --sign "$sign_id" --options runtime --timestamp=none "$app_new" >/dev/null 2>&1 &&
+      codesign --verify --strict "$app_new" >/dev/null 2>&1; then
+      rm -f "$ent_tmp"
+      ent_tmp=""
+      return 0
+    fi
+  fi
+  rm -f "$ent_tmp"
+  ent_tmp=""
+  # Best-effort only: if local signing fails (e.g. locked keychain), restore the intact bundle.
+  rm -rf "$app_new"
+  cp -R "$dir/fatfish.app" "$app_new" || die "copy failed; $app_dest left unchanged"
+}
+
 # A macOS release carries the window app. Copy it beside the old one, move the
 # existing bundle to a sibling .old backup, swap the new bundle in, and roll back
 # on failure so no crash/error leaves the user without fatfish.app.
@@ -96,6 +152,7 @@ if [ -d "$dir/fatfish.app" ]; then
     app_new=""
     die "copy failed; $app_dest left unchanged"
   fi
+  preserve_macos_codesign
   if [ -e "$app_dest" ]; then
     if ! mv "$app_dest" "$app_old"; then
       rm -rf "$app_new"

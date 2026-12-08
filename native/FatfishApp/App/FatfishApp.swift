@@ -140,6 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [model] _ in
             Task { @MainActor in
+                model.refreshPermissionsOnly()
                 await model.checkForUpdatesIfStale()
                 await model.syncEnabledFeeders(force: false)
             }
@@ -171,6 +172,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !LaunchOptions.current.background {
             showTimeline()
         }
+    }
+
+    func applicationDidBecomeActive(_: Notification) {
+        model.refreshPermissionsOnly()
     }
 
     /// A quit that would lose an uncommitted draft is held once: the window says so, and asks.
