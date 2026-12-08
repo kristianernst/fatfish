@@ -105,8 +105,9 @@ fn read_record_is_driven_by_the_observation() {
     assert!(keys(detail).contains(&"payload_id".into()), "{plan:?}");
 }
 
-/// FTS matches drive; r, o and e are keyed lookups in that order; the feeder filter's
-/// json_each (a subquery) is the only other loop, and it is the only other SCAN.
+/// FTS matches drive into a single MATERIALIZED CTE; f, r (covering index), and o (keyed)
+/// follow in that order; the cut reads the materialized CTE (never re-scanning FTS), and the
+/// feeder filter's json_each subquery is the only other scan.
 fn assert_search_plan(journal: &Journal, since: &str, feeders: &str) {
     let params = [
         Param::Text("\"canary\""),
@@ -115,7 +116,7 @@ fn assert_search_plan(journal: &Journal, since: &str, feeders: &str) {
         Param::Text(since),
         Param::Text(feeders),
         Param::Integer(20),
-        Param::Text("-1.5"),
+        Param::Integer(79),
     ];
     assert_fts_first(journal, SEARCH_SQL, &params);
 }
@@ -128,13 +129,14 @@ fn assert_context_plan(journal: &Journal, since: &str, feeders: &str) {
         Param::Text(DATE),
         Param::Text(since),
         Param::Text(feeders),
-        Param::Text("-1.5"),
+        Param::Integer(403),
     ];
     assert_fts_first(journal, CONTEXT_SQL, &params);
 }
 
-/// FTS matches drive; r (covering index) and o (keyed on observation_id) follow in that order;
-/// the feeder filter's json_each subquery is the only other loop.
+/// FTS matches materialize once into `m`; `f` (scan of `m`), `r` (covering index), and `o`
+/// (keyed on observation_id) follow in that order; the cut reads `m` and `json_each` handles
+/// the feeder filter.
 fn assert_fts_first(journal: &Journal, sql: &str, params: &[Param<'_>]) {
     assert!(
         !sql.contains("json_extract"),
@@ -143,8 +145,6 @@ fn assert_fts_first(journal: &Journal, sql: &str, params: &[Param<'_>]) {
     let plan = joins(journal, sql, params);
     let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
     assert_eq!(aliases, ["f", "r", "o"], "{plan:?}");
-    let (_, detail) = &plan[0];
-    assert!(detail.contains("VIRTUAL TABLE"), "{plan:?}");
     inner_loops_are_keyed(&plan);
     let (_, r_detail) = plan.iter().find(|(a, _)| a == "r").unwrap();
     assert!(
@@ -158,14 +158,20 @@ fn assert_fts_first(journal: &Journal, sql: &str, params: &[Param<'_>]) {
             "{alias} not on {key}: {plan:?}"
         );
     }
-    // Beside the join: the feeder filter's json_each, and the cut's subquery, which reads
-    // the FTS index alone.
     let all = loops(journal, sql, params);
+    // FTS virtual table must be scanned exactly once (inside the MATERIALIZED CTE `m`).
+    let fts_scans: Vec<_> = all
+        .iter()
+        .filter(|(alias, detail)| alias == "text_search" && detail.contains("VIRTUAL TABLE"))
+        .collect();
+    assert_eq!(fts_scans.len(), 1, "FTS must be scored once: {all:?}");
     let extra: Vec<_> = all.iter().filter(|row| !plan.contains(row)).collect();
-    assert!(extra.len() <= 2, "{all:?}");
+    assert!(extra.len() <= 3, "{all:?}");
     for (alias, detail) in &extra {
         assert!(
-            alias == "json_each" || (alias == "text_search" && detail.contains("VIRTUAL TABLE")),
+            alias == "json_each"
+                || alias == "m"
+                || (alias == "text_search" && detail.contains("VIRTUAL TABLE")),
             "{all:?}"
         );
     }
@@ -177,7 +183,7 @@ fn assert_fts_first(journal: &Journal, sql: &str, params: &[Param<'_>]) {
     assert!(
         scans
             .iter()
-            .all(|alias| *alias == "json_each" || *alias == "text_search"),
+            .all(|alias| *alias == "json_each" || *alias == "text_search" || *alias == "m"),
         "{all:?}"
     );
 }
@@ -263,12 +269,12 @@ fn search_join_order_holds_whatever_the_statistics() {
             Param::Text(DATE),
             Param::Text("[\"git\"]"),
             Param::Integer(20),
-            Param::Text("-1.5"),
+            Param::Integer(79),
         ];
         let plan = joins(&journal, SEARCH_SQL, &params);
         let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
         assert_eq!(aliases, ["f", "r", "o"], "{stats:?}: {plan:?}");
-        let context = [&params[..5], &[Param::Text("-1.5")]].concat();
+        let context = [&params[..5], &[Param::Integer(403)]].concat();
         let plan = joins(&journal, CONTEXT_SQL, &context);
         let aliases: Vec<_> = plan.iter().map(|(alias, _)| alias.as_str()).collect();
         assert_eq!(aliases, ["f", "r", "o"], "{stats:?}: {plan:?}");
@@ -407,7 +413,11 @@ fn activity_is_driven_by_the_source_whatever_the_statistics() {
 fn gaps_are_one_scan_of_the_gap_table() {
     let fixture = Fixture::new();
     let journal = fixture.create();
-    let plan = loops(&journal, GAPS_SQL, &[Param::Text(DATE)]);
+    let plan = loops(
+        &journal,
+        GAPS_SQL,
+        &[Param::Text(DATE), Param::Text(""), Param::Text("")],
+    );
     assert_eq!(plan.len(), 1, "{plan:?}");
     assert!(plan[0].1.starts_with("SCAN coverage_gaps"), "{plan:?}");
 }

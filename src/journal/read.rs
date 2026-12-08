@@ -163,32 +163,25 @@ impl Journal {
         self.read_records(workspace, &rows, &now)
     }
 
-    /// A `ranked_match!` query for `limit` rows: its params, then the cut. Joins only the
-    /// matches scoring at or better than the `CUT_PER_ROW * limit`-th best (ties included).
-    /// If filters leave fewer than `limit` of those, it runs uncut. Any cut gives the same
-    /// rows: everything it leaves out ranks below everything it keeps.
+    /// A `ranked_match!` query for `limit` rows: scores matching FTS rows once into a
+    /// `MATERIALIZED` CTE, takes the `CUT_PER_ROW * limit`-th best bm25 score from that CTE
+    /// (ties included), and joins only rows at or better than the cut. If filters or expiry
+    /// leave fewer than `limit` rows, retries uncut (`?nth = -1`).
     pub(super) fn ranked(
         &self,
         sql: &str,
         params: &[Param<'_>],
         limit: i64,
     ) -> Result<Zeroizing<Vec<Vec<Cell>>>, String> {
-        let run = |cut: &str| {
+        let run = |nth: i64| {
             let mut all = params.to_vec();
-            all.push(Param::Text(cut));
+            all.push(Param::Integer(nth));
             self.db.query(sql, &all).map(Zeroizing::new)
         };
         let nth = limit.saturating_mul(CUT_PER_ROW) - 1;
-        // 17 significant digits round-trip a double exactly.
-        let score = self.db.query(
-            "SELECT printf('%!.17g',bm25(text_search)) FROM text_search WHERE text_search MATCH ?1 AND workspace_id=?2 ORDER BY bm25(text_search) LIMIT 1 OFFSET ?3",
-            &[params[0], params[1], Param::Integer(nth)],
-        )?;
-        if let Some(Cell::Text(score)) = score.first().and_then(|row| row.first()) {
-            let rows = run(score)?;
-            if rows.len() as i64 >= limit {
-                return Ok(rows);
-            }
+        let rows = run(nth)?;
+        if rows.len() as i64 >= limit {
+            return Ok(rows);
         }
         run(UNCUT)
     }
@@ -471,18 +464,41 @@ impl Journal {
     /// Every stored coverage gap not yet due to expire, oldest first.
     pub fn gaps(&self) -> Result<Vec<Gap>, String> {
         let kept_after = expiry(&canonical(&self.now())?, -7)?;
-        let rows = self.db.query(GAPS_SQL, &[Param::Text(&kept_after)])?;
-        rows.iter()
-            .map(|row| {
-                Ok(Gap {
-                    gap_id: text(&row[0])?.to_owned(),
-                    wall_start_utc: text(&row[1])?.to_owned(),
-                    wall_end_utc: text(&row[2])?.to_owned(),
-                    reason: text(&row[3])?.to_owned(),
-                    feeder: text(&row[4]).ok().map(str::to_owned),
-                })
-            })
-            .collect()
+        let mut gaps = Vec::new();
+        let mut after_wall = String::new();
+        let mut after_id = String::new();
+        loop {
+            let rows = self.db.query(
+                GAPS_SQL,
+                &[
+                    Param::Text(&kept_after),
+                    Param::Text(&after_wall),
+                    Param::Text(&after_id),
+                ],
+            )?;
+            let count = rows.len();
+            gaps.reserve(count);
+            for row in rows {
+                let gap_id = text(&row[0])?.to_owned();
+                let wall_start_utc = text(&row[1])?.to_owned();
+                let wall_end_utc = text(&row[2])?.to_owned();
+                let reason = text(&row[3])?.to_owned();
+                let feeder = text(&row[4]).ok().map(str::to_owned);
+                after_wall.clone_from(&wall_start_utc);
+                after_id.clone_from(&gap_id);
+                gaps.push(Gap {
+                    gap_id,
+                    wall_start_utc,
+                    wall_end_utc,
+                    reason,
+                    feeder,
+                });
+            }
+            if count < QUERY_PAGE {
+                break;
+            }
+        }
+        Ok(gaps)
     }
 
     /// From a `stored!()` row.
@@ -607,19 +623,29 @@ impl Journal {
         self.outcomes.extend(cancelled);
         self.check_fault("delete")?;
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
-        let forgotten_ids: Vec<String> =
-            if self.views_dir.is_some() && !matches!(scope, Forget::All) {
-                self.db
-                    .query(
-                        &format!("SELECT observation_id FROM observations WHERE {predicate}"),
-                        &params,
-                    )?
-                    .iter()
-                    .filter_map(|row| text(&row[0]).ok().map(str::to_owned))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let mut forgotten_ids = Vec::new();
+        if self.views_dir.is_some() && !matches!(scope, Forget::All) {
+            let cursor_param = values.len() + 1;
+            let sql = format!(
+                "SELECT observation_id FROM observations WHERE ({predicate}) AND observation_id>?{cursor_param} ORDER BY observation_id LIMIT 1000"
+            );
+            let mut last = String::new();
+            loop {
+                let mut page_params = params.clone();
+                page_params.push(Param::Text(&last));
+                let rows = self.db.query(&sql, &page_params)?;
+                let count = rows.len();
+                forgotten_ids.reserve(count);
+                for row in rows {
+                    let id = text(&row[0])?.to_owned();
+                    last.clone_from(&id);
+                    forgotten_ids.push(id);
+                }
+                if count < QUERY_PAGE {
+                    break;
+                }
+            }
+        }
         transaction(&self.db, || {
             if matches!(scope, Forget::Item { .. }) {
                 // Deleting an onboard Task Brief must also forget all linked child scene/frame observations.
@@ -750,25 +776,25 @@ const ITEM_SQL: &str = concat!(
     " FROM observations o WHERE o.observation_id=?1 AND o.workspace_id=?2 AND o.expires_at_utc>?3"
 );
 
-// CROSS JOIN fixes the join order (SQLite never reorders it): FTS matches drive,
-// payload_refs_by_payload covers r, and o is a PK lookup carrying denormalized feeder
-// and expires_at_utc (no json_extract). Plans pinned by journal::tests::plans.
+// Scores matching FTS rows once into a MATERIALIZED CTE, finds the `$nth`-th best bm25
+// score from that CTE (ties included), and CROSS JOINs only rows at or better than the cut:
+// payload_refs_by_payload covers r, and o is a PK lookup carrying denormalized feeder and
+// expires_at_utc (no json_extract). Passing `-1` for `$nth` skips the cut.
 // Rank: best bm25 (SQLite's score is lower for a closer match), then newest captured,
 // then device_sequence, then id.
-// `$cut` is a bm25 score: only matches at or better than it are joined, so a common term
-// joins a few dozen rows, not every match (`Journal::ranked`). A plain bound value, not a
-// subquery, so SQLite tests it in the FTS loop rather than after the joins.
 // ?1 query, ?2 workspace, ?3 now, ?4 since, ?5 feeders. Search passes the limit as ?6.
 macro_rules! ranked_match {
-    ($limit:literal, $cut:literal) => {
+    ($limit:literal, $nth:literal) => {
         concat!(
-            "SELECT ",
+            "WITH m AS MATERIALIZED (SELECT payload_id,bm25(text_search) AS s FROM text_search WHERE text_search MATCH ?1 AND workspace_id=?2) SELECT ",
             stored!(),
-            " FROM text_search f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=f.workspace_id AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE text_search MATCH ?1 AND o.workspace_id=?2 AND f.workspace_id=?2 AND r.expires_at_utc>?3 AND o.expires_at_utc>?3 AND ",
+            " FROM m f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=?2 AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE o.workspace_id=?2 AND r.expires_at_utc>?3 AND o.expires_at_utc>?3 AND ",
             filter!(),
-            " AND bm25(text_search)<=CAST(",
-            $cut,
-            " AS REAL) ORDER BY bm25(text_search),o.wall_start_utc DESC,o.device_sequence DESC,o.observation_id LIMIT ",
+            " AND (",
+            $nth,
+            "<0 OR f.s<=COALESCE((SELECT s FROM m ORDER BY s LIMIT 1 OFFSET ",
+            $nth,
+            "),1e308)) ORDER BY f.s,o.wall_start_utc DESC,o.device_sequence DESC,o.observation_id LIMIT ",
             $limit
         )
     };
@@ -781,8 +807,10 @@ pub(super) const CONTEXT_SQL: &str = ranked_match!("101", "?6");
 const CONTEXT_ROWS: i64 = 100;
 /// `ranked` joins this many matches per row asked for before it falls back to all.
 pub(super) const CUT_PER_ROW: i64 = 4;
-/// A cut no bm25 score exceeds.
-pub(super) const UNCUT: &str = "1e308";
+/// Offset sentinel that disables the cut (`?nth < 0`).
+pub(super) const UNCUT: i64 = -1;
+/// Page size for keyset-paged loops (`Connection::query` caps results at 1000 rows).
+const QUERY_PAGE: usize = 1000;
 // observations_by_source_locator covers locator, wall_start_utc and expires_at_utc,
 // so activity needs no table lookup. Plan pinned by journal::tests::plans.
 // ?1 source, ?2 workspace, ?3 now.
@@ -797,9 +825,9 @@ pub(super) const OLDEST_EVIDENCE_SQL: &str = "SELECT o.wall_start_utc FROM obser
 pub(super) const LATEST_SOURCE_EVENT_SQL: &str = "SELECT o.wall_start_utc FROM observations o INDEXED BY observations_by_source_time WHERE o.source_id=?1 AND o.workspace_id=?2 AND o.expires_at_utc>?3 ORDER BY o.wall_start_utc DESC LIMIT 1";
 /// Fast latest retained event across the workspace (?1 workspace, ?2 now).
 pub(super) const LATEST_WORKSPACE_EVENT_SQL: &str = "SELECT o.wall_start_utc FROM observations o INDEXED BY observations_by_scope_time WHERE o.workspace_id=?1 AND o.expires_at_utc>?2 ORDER BY o.wall_start_utc DESC LIMIT 1";
-// Rate-limited points kept 7 days: a scan of a handful of rows. Plan pinned.
-// ?1 the oldest wall end expiry keeps.
-pub(super) const GAPS_SQL: &str = "SELECT gap_id,wall_start_utc,wall_end_utc,reason,feeder FROM coverage_gaps WHERE wall_end_utc>?1 ORDER BY wall_start_utc,gap_id";
+// Rate-limited points kept 7 days, keyset-paged past 1000 rows. Plan pinned.
+// ?1 the oldest wall end expiry keeps, ?2 last wall_start_utc, ?3 last gap_id.
+pub(super) const GAPS_SQL: &str = "SELECT gap_id,wall_start_utc,wall_end_utc,reason,feeder FROM coverage_gaps WHERE wall_end_utc>?1 AND (wall_start_utc,gap_id)>(?2,?3) ORDER BY wall_start_utc,gap_id LIMIT 1000";
 /// Batch size for `ITEMS_SQL` and `READ_RECORDS_SQL`: 25 max-sized (512 KiB) text payloads stay
 /// well below `Connection::query`'s 16 MiB `MAX_RESULT_BYTES` cap while keeping round-trips low.
 const READ_BATCH_CHUNK: usize = 25;

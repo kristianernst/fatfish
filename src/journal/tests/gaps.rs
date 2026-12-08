@@ -203,3 +203,43 @@ fn gap_pressure_and_failed_checks_do_not_block_pause_or_forget() {
         );
     }
 }
+
+#[test]
+fn gaps_pages_past_1000_rows_in_wall_start_and_id_order() {
+    let fixture = Fixture::new();
+    let journal = fixture.create();
+    transaction(&journal.db, || {
+        for i in 0..1001usize {
+            // Mix tied timestamps (500 each) and a newer 1001st timestamp to exercise both tuple columns.
+            let at = if i < 500 {
+                "2026-09-14T08:00:00.000000000Z"
+            } else if i < 1000 {
+                "2026-09-14T09:00:00.000000000Z"
+            } else {
+                "2026-09-14T10:00:00.000000000Z"
+            };
+            journal.insert_gap(
+                &format!("gap-{i:04}"),
+                at,
+                "adapter_unavailable",
+                Some("git"),
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let gaps = journal.gaps().unwrap();
+    assert_eq!(gaps.len(), 1001);
+    assert_eq!(gaps[0].gap_id, "gap-0000");
+    assert_eq!(gaps[999].gap_id, "gap-0999");
+    assert_eq!(gaps[1000].gap_id, "gap-1000");
+    for pair in gaps.windows(2) {
+        assert!(
+            (&pair[0].wall_start_utc, &pair[0].gap_id) < (&pair[1].wall_start_utc, &pair[1].gap_id),
+            "gaps out of order: {:?} >= {:?}",
+            pair[0].gap_id,
+            pair[1].gap_id
+        );
+    }
+}

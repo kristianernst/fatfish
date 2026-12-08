@@ -255,3 +255,58 @@ fn reads_hide_expired_references_before_maintenance_and_open_purges_them() {
     assert_eq!(count(&j, "text_search"), 0);
     assert_eq!(count(&j, "observations"), 1);
 }
+
+#[test]
+fn forget_by_source_pages_past_1000_items_and_unlinks_views() {
+    let f = Fixture::new();
+    let views = crate::storage::host::TempDir(
+        f.directory
+            .parent()
+            .unwrap()
+            .join(format!("fatfish-forget-views-{}", random_id().unwrap())),
+    );
+    fs::create_dir_all(&views.0).unwrap();
+
+    let mut j = f.create();
+    j.set_views_dir(Some(views.0.clone()));
+    let first = submitted(&j, "forgetpage0", "personal", DATE, false);
+    let source = first.source.clone();
+    register(&mut j, &first);
+
+    j.begin_batch(8 * 1024 * 1024).unwrap();
+    let mut ids = Vec::with_capacity(1001);
+    ids.push(commit(&mut j, first).0);
+    for i in 1..1001usize {
+        let s = submitted(&j, &format!("forgetpage{i}"), "personal", DATE, false);
+        ids.push(commit(&mut j, s).0);
+    }
+    j.commit_batch().unwrap();
+    assert_eq!(count(&j, "observations"), 1001);
+
+    let mut sorted_ids = ids.clone();
+    sorted_ids.sort();
+    let checked = [&sorted_ids[0], &sorted_ids[999], &sorted_ids[1000]];
+    for id in checked {
+        fs::write(views.0.join(format!("{id}.webp")), b"synthetic-view").unwrap();
+    }
+
+    let (items, gaps) = j
+        .forget_counted(
+            &Forget::Source {
+                workspace: workspace(),
+                source,
+            },
+            || Ok(()),
+        )
+        .unwrap();
+    assert_eq!((items, gaps), (1001, 0));
+    assert_eq!(count(&j, "observations"), 0);
+    assert_eq!(count(&j, "payloads"), 0);
+    assert_eq!(count(&j, "text_search"), 0);
+    for id in checked {
+        assert!(
+            !views.0.join(format!("{id}.webp")).exists(),
+            "view file for forgotten observation {id} was not unlinked"
+        );
+    }
+}

@@ -5,7 +5,7 @@ use super::*;
 const WORDS: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
 
 fn uncut(j: &Journal, sql: &str, mut params: Vec<Param<'_>>) -> Vec<String> {
-    params.push(Param::Text(UNCUT));
+    params.push(Param::Integer(UNCUT));
     j.db.query(sql, &params)
         .unwrap()
         .iter()
