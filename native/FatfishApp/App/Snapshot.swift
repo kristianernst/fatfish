@@ -188,13 +188,11 @@ struct ToolbarStandIn: View {
         }
         .padding(.horizontal, Metric.gutter)
         .frame(height: Metric.toolbarHeight)
-        // The timeline's surface and hairline run up under the toolbar only when the split is shown.
+        // The timeline's tonal surface runs up under the toolbar only when the split is shown.
         .background {
             if model.showsTimelineSplit {
-                let hairline = Metric.hairline(contrast: contrast)
                 HStack(spacing: 0) {
-                    palette.surface.color.frame(width: Metric.timelineWidth - hairline)
-                    palette.line.color.frame(width: hairline)
+                    palette.surface.color.frame(width: Metric.timelineWidth)
                     palette.canvas.color
                 }
             } else {
