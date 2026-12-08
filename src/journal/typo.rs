@@ -166,7 +166,8 @@ pub(super) fn expand_fts_query(
     let mut ranges: BTreeMap<char, (usize, usize)> = BTreeMap::new();
 
     for (idx, &term) in raw_terms.iter().enumerate() {
-        let probe = quote_fts_token(term, true);
+        let prefix = !require_all || idx + 1 == raw_terms.len();
+        let probe = quote_fts_token(term, prefix);
         if term_exists_in_fts(db, workspace, &probe)? {
             continue;
         }
@@ -261,7 +262,8 @@ pub(super) fn expand_fts_query(
             }
             expr.push(')');
         } else {
-            expr.push_str(&quote_fts_token(term, true));
+            let prefix = !require_all || idx + 1 == raw_terms.len();
+            expr.push_str(&quote_fts_token(term, prefix));
         }
     }
     Ok(Some(expr))
