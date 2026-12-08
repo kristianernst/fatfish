@@ -2,6 +2,12 @@
 
 High-level notes for shipped releases.
 
+## v0.2.2 (2026-12-08)
+
+- **Calm macOS 26 Liquid Glass UI refactor (`fatfish.app`):** Replaced stark dark backgrounds with calm **Soft-Graphite** dark and **Pure White** light palettes backed by real behind-window vibrancy (`WindowBackdrop`), non-opaque window hosting, subtle glass navigation chrome, and automatic solid fallbacks for Reduce Transparency and Increase Contrast.
+- **Zero borders-in-borders & icon-forward controls:** Stripped all nested card/button/tab strokes across Settings, First-Run Setup, Timeline, Reading Column, Quick Note, HUD, and `/onboard` (enforced by mechanical `strokeBorder` and WCAG 2.1 AA contrast guard tests). Replaced redundant button prose with crisp `IconButton` controls and native hover tooltips.
+- **Layout, clipping, and accessibility fixes:** Compact `580×440` tabbed Settings sheet strictly below the toolbar at `820×520`, untruncated `Update` action with icon-only Release Notes, single-line Sources rows fitting without scrolling, pixel-locked borderless First-Run Setup, full-window empty canvas fixing the 0-width reading-column collapse, keyboard/VoiceOver-reachable `/onboard` filmstrip tools, `InspectOverlay` Close/Esc/focus restoration, and `Motion.adaptive(_:)` for Reduce Motion.
+
 ## v0.2.1 (2026-12-08)
 
 - **Opt-in release updates & 1-click Update & Relaunch (`fatfish.app`):** Fresh installs remain strictly zero-network (`Check automatically` defaults to off). You can check manually anytime from Settings → **Updates**, the menu bar (**Check for updates…**), or the app menu (**Check for Updates…**), or opt in to startup + 24-hour + wake checks via a zero-body `HEAD` redirect check against GitHub Releases. When a newer release is available, **Update & Relaunch** downloads the tarball + `.sha256` from pinned GitHub hosts, verifies SHA-256 with `CryptoKit`, updates both `~/.local/bin/fatfish` and `fatfish.app` atomically, and relaunches.

@@ -59,7 +59,7 @@ enum QACapture {
         stage.contentView = NSHostingView(rootView: Text(""))
         defer { stage.close() }
 
-        let nextRelease = ReleaseUpdate(version: AppVersion(major: 0, minor: 2, patch: 2)!)
+        let nextRelease = ReleaseUpdate(version: AppVersion(major: 0, minor: 2, patch: 3)!)
 
         let cases: [(name: String, scheme: ColorScheme, size: CGSize, view: AnyView, setup: () async -> Void)] = [
             ("01-empty-1080x720-dark", .dark, Metric.window, AnyView(WindowStandIn(size: Metric.window)), {
