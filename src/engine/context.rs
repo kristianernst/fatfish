@@ -89,10 +89,18 @@ pub(super) fn pack(
 ) -> String {
     let limit = budget as isize * 4;
     let active = drop_superseded_notes(items);
+    let lower_terms: Vec<String> = terms.iter().map(|t| t.to_ascii_lowercase()).collect();
     let mut seen = HashSet::new();
     let unique: Vec<_> = active
         .into_iter()
-        .map(|item| (item, window(&collapse(item.text), terms, SNIPPET)))
+        .map(|item| {
+            let snippet = if lower_terms.is_empty() {
+                cut(&collapse_upto(item.text, SNIPPET), SNIPPET)
+            } else {
+                window_lower(&collapse(item.text), &lower_terms, SNIPPET)
+            };
+            (item, snippet)
+        })
         .filter(|(item, snippet)| seen.insert((item.feeder.id(), snippet.clone())))
         .collect();
     let what = what(terms, since);
@@ -626,6 +634,161 @@ fn trailer(hidden: usize, more: bool) -> String {
 /// every other run of whitespace and control characters (C0, DEL, C1) becomes
 /// one space, and the ends are trimmed.
 fn collapse(text: &str) -> String {
+    collapse_upto(text, usize::MAX)
+}
+
+/// Single-pass `collapse` that returns as soon as its output exceeds `limit` bytes.
+/// Output is always an exact byte prefix of `collapse(text)` (equal when length <= `limit`).
+fn collapse_upto(text: &str, limit: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(limit.saturating_add(16)));
+    let mut pending = String::new();
+    let mut pending_capped = false;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    let emit_space = |out: &String, pending: &mut String, pending_capped: &mut bool| {
+        if !out.is_empty() && !*pending_capped && !pending.ends_with(' ') {
+            pending.push(' ');
+            if pending.len() > limit.saturating_sub(out.len()) {
+                *pending_capped = true;
+            }
+        }
+    };
+
+    let flush_pending = |out: &mut String, pending: &mut String, pending_capped: bool| -> bool {
+        if !pending.is_empty() {
+            out.push_str(pending);
+            pending.clear();
+        }
+        pending_capped
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b > b' ' && b < 0x7f {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] > b' ' && bytes[i] < 0x7f {
+                    i += 1;
+                }
+                if flush_pending(&mut out, &mut pending, pending_capped) {
+                    return out;
+                }
+                let run = &text[start..i];
+                let rem = limit.saturating_sub(out.len());
+                if run.len() > rem {
+                    out.push_str(&run[..rem + 1]);
+                    return out;
+                }
+                out.push_str(run);
+                let last = bytes[i - 1];
+                if !matches!(last, b'.' | b'!' | b'?' | b':' | b';' | b',')
+                    && let Some(next_i) = paragraph_break(text, i)
+                {
+                    i = next_i;
+                    out.push('.');
+                    if out.len() > limit {
+                        return out;
+                    }
+                    emit_space(&out, &mut pending, &mut pending_capped);
+                }
+                continue;
+            }
+            if matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+                i += 1;
+                while i < bytes.len()
+                    && matches!(bytes[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+                {
+                    i += 1;
+                }
+                emit_space(&out, &mut pending, &mut pending_capped);
+            } else {
+                // Non-whitespace ASCII control (C0 other than whitespace, or DEL):
+                // maps to `' '`, and triggers paragraph-break lookahead.
+                i += 1;
+                emit_space(&out, &mut pending, &mut pending_capped);
+                if let Some(next_i) = paragraph_break(text, i) {
+                    i = next_i;
+                    if flush_pending(&mut out, &mut pending, pending_capped) {
+                        return out;
+                    }
+                    out.push('.');
+                    if out.len() > limit {
+                        return out;
+                    }
+                    emit_space(&out, &mut pending, &mut pending_capped);
+                }
+            }
+        } else {
+            let c = text[i..].chars().next().unwrap();
+            i += c.len_utf8();
+            let mapped = match c {
+                '\x7f'..='\u{9f}' => ' ',
+                c => c,
+            };
+            if mapped.is_whitespace() {
+                if mapped == ' ' {
+                    emit_space(&out, &mut pending, &mut pending_capped);
+                } else if !out.is_empty() && !pending_capped {
+                    pending.push(mapped);
+                    if pending.len() > limit.saturating_sub(out.len()) {
+                        pending_capped = true;
+                    }
+                }
+            } else {
+                if flush_pending(&mut out, &mut pending, pending_capped) {
+                    return out;
+                }
+                out.push(mapped);
+                if out.len() > limit {
+                    return out;
+                }
+            }
+            if !c.is_whitespace()
+                && let Some(next_i) = paragraph_break(text, i)
+            {
+                i = next_i;
+                if flush_pending(&mut out, &mut pending, pending_capped) {
+                    return out;
+                }
+                out.push('.');
+                if out.len() > limit {
+                    return out;
+                }
+                emit_space(&out, &mut pending, &mut pending_capped);
+            }
+        }
+    }
+    out
+}
+
+/// Look ahead across `' '`, `'\t'`, `'\n'` only; when two `'\n'` are seen, skip
+/// all following Unicode whitespace and return the resumed byte offset.
+fn paragraph_break(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut j = from;
+    let mut breaks = 0usize;
+    while breaks < 2 && j < bytes.len() {
+        match bytes[j] {
+            b' ' | b'\t' => j += 1,
+            b'\n' => {
+                breaks += 1;
+                j += 1;
+            }
+            _ => break,
+        }
+    }
+    if breaks == 2 {
+        let trimmed = text[j..].trim_start();
+        Some(text.len() - trimmed.len())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn collapse_reference(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut joined = String::with_capacity(text.len());
     let mut i = 0;
@@ -661,15 +824,65 @@ fn collapse(text: &str) -> String {
     words.join(" ").trim().to_owned()
 }
 
+fn find_ignore_ascii_case(haystack: &str, lower_needle: &str) -> Option<usize> {
+    let needle = lower_needle.as_bytes();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay = haystack.as_bytes();
+    if needle.len() > hay.len() {
+        return None;
+    }
+    let first = needle[0];
+    let limit = hay.len() - needle.len() + 1;
+    if first.is_ascii_lowercase() {
+        let upper = first - 32;
+        for i in 0..limit {
+            let b = hay[i];
+            if (b == first || b == upper) && hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                return Some(i);
+            }
+        }
+    } else {
+        for i in 0..limit {
+            if hay[i] == first && hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
 /// The start of the text, unless no term appears early: then from a word
-/// boundary about 60 bytes before the first match, after `...`. Terms match
-/// ASCII-case-insensitively.
-fn window(text: &str, terms: &[&str], cap: usize) -> String {
-    let lower = text.to_ascii_lowercase();
-    let first = terms
-        .iter()
-        .filter_map(|t| lower.find(&t.to_ascii_lowercase()))
-        .min();
+/// boundary about 60 bytes before the first match, after `...`. Terms are
+/// pre-lowercased ASCII strings matched ASCII-case-insensitively.
+fn window_lower(text: &str, lower_terms: &[String], cap: usize) -> String {
+    let mut first: Option<usize> = None;
+    for term in lower_terms {
+        let search_in = match first {
+            Some(best) => {
+                let max_end = best.saturating_add(term.len()).saturating_sub(1);
+                if max_end < text.len() {
+                    let mut end = max_end;
+                    while !text.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    &text[..end]
+                } else {
+                    text
+                }
+            }
+            None => text,
+        };
+        if let Some(at) = find_ignore_ascii_case(search_in, term)
+            && first.is_none_or(|best| at < best)
+        {
+            first = Some(at);
+            if at + 20 < cap.saturating_sub(3) {
+                break;
+            }
+        }
+    }
     match first {
         Some(at) if at + 20 >= cap - 3 => {
             let back = at.saturating_sub(60);
@@ -680,10 +893,21 @@ fn window(text: &str, terms: &[&str], cap: usize) -> String {
                     .rposition(|b| *b == b' ')
                     .map_or(0, |space| space + 1),
             };
-            cut(&format!("...{}", &text[start..]), cap)
+            let rest = &text[start..];
+            let mut end = rest.len().min(cap);
+            while end < rest.len() && !rest.is_char_boundary(end) {
+                end += 1;
+            }
+            cut(&format!("...{}", &rest[..end]), cap)
         }
         _ => cut(text, cap),
     }
+}
+
+#[cfg(test)]
+fn window(text: &str, terms: &[&str], cap: usize) -> String {
+    let lower_terms: Vec<String> = terms.iter().map(|t| t.to_ascii_lowercase()).collect();
+    window_lower(text, &lower_terms, cap)
 }
 
 /// At most `cap` bytes: cut at the last space within the final 40 bytes
@@ -721,6 +945,69 @@ mod tests {
             "a b 31m c\u{a0}d"
         );
         assert_eq!(collapse("list:\n\n- x"), "list: - x");
+    }
+
+    #[test]
+    fn collapse_matches_reference_across_differential_corpus() {
+        const ALPHABET: &[char] = &[
+            'a', 'b', '.', ':', ',', ' ', '\t', '\n', '\r', '\x1b', '\u{85}', '\u{a0}', '\u{2028}',
+            '\u{3000}', 'é', '日', '🎂',
+        ];
+        let fixed = [
+            "",
+            "Subject\n\nBody\n",
+            "Done.\n \n\n  next",
+            "a \t\n\t\n b",
+            "one\ntwo\x1b[31m\x7f end ",
+            "a\u{80}b\u{9b}31m\u{9f}c\u{a0}d",
+            "list:\n\n- x",
+            "\x1b\n\n",
+            "\u{80}\n\nb",
+            "\u{85}\n\nb",
+            "a\u{a0}\u{a0}  \u{3000}b",
+            "a\u{a0}\n\nb",
+        ];
+        let check = |s: &str| {
+            let expected = collapse_reference(s);
+            assert_eq!(collapse(s), expected, "full mismatch for {s:?}");
+            for cap in [43, 80, 240] {
+                let got_upto = collapse_upto(s, cap);
+                assert!(
+                    expected.starts_with(&got_upto),
+                    "prefix mismatch cap={cap} for {s:?}: got {got_upto:?} vs {expected:?}"
+                );
+                assert_eq!(
+                    cut(&got_upto, cap),
+                    cut(&expected, cap),
+                    "cut mismatch cap={cap} for {s:?}"
+                );
+            }
+        };
+        for s in fixed {
+            check(s);
+        }
+        // Fixed-seed xorshift64 over ALPHABET, lengths 0..=600, 20,000 strings.
+        let mut state: u64 = 0x5eed_cafe_1234_5678;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut buf = String::with_capacity(1200);
+        for case in 0..20_000 {
+            let len = if case < 601 {
+                case
+            } else {
+                (next_u64() as usize) % 601
+            };
+            buf.clear();
+            for _ in 0..len {
+                let idx = (next_u64() as usize) % ALPHABET.len();
+                buf.push(ALPHABET[idx]);
+            }
+            check(&buf);
+        }
     }
 
     #[test]
