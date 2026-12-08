@@ -410,7 +410,7 @@ impl Journal {
         Ok(())
     }
 
-    fn wal_len(&self) -> u64 {
+    pub(super) fn wal_len(&self) -> u64 {
         fs::metadata(self.directory.join("journal.db-wal"))
             .map(|m| m.len())
             .unwrap_or(0)

@@ -283,3 +283,156 @@ fn forget_by_source_pages_past_1000_items_and_unlinks_views() {
         );
     }
 }
+
+#[test]
+fn forget_all_rebuilds_fts_and_erases_all_shadow_tables_and_pages() {
+    let f = Fixture::new();
+    let mut j = f.create();
+    let first = submitted(
+        &j,
+        &format!("{DELETED_MARKER} alpha"),
+        "personal",
+        DATE,
+        false,
+    );
+    register(&mut j, &first);
+    j.begin_batch(8 * 1024 * 1024).unwrap();
+    commit(&mut j, first);
+    for i in 1..60usize {
+        let s = submitted(
+            &j,
+            &format!("{DELETED_MARKER} body {i} {}", "token ".repeat(64)),
+            "personal",
+            DATE,
+            false,
+        );
+        commit(&mut j, s);
+    }
+    j.commit_batch().unwrap();
+    assert!(j.checkpoint().unwrap());
+    assert!(decrypted_page_hits(&j) > 0);
+    assert!(fts_segment_hits(&j) > 0);
+
+    assert_eq!(j.forget(&Forget::All).unwrap(), 60);
+    assert!(j.checkpoint().unwrap());
+    drop(j);
+
+    let mut j = f.reopen();
+    for table in [
+        "observations",
+        "observation_payloads",
+        "payloads",
+        "text_search",
+        "text_search_content",
+        "text_search_docsize",
+        "text_search_idx",
+    ] {
+        assert_eq!(
+            count(&j, table),
+            0,
+            "{table} must be empty after forget --all"
+        );
+    }
+    // `text_search_data` holds only FTS5's 2 empty structure sentinel rows (id <= 10), zero segments.
+    assert_eq!(
+        integer(
+            j.db.scalar("SELECT count(*) FROM text_search_data WHERE id>10", &[])
+                .unwrap()
+        )
+        .unwrap(),
+        0,
+        "text_search_data must have zero segment blocks after forget --all"
+    );
+    assert_eq!(
+        integer(
+            j.db.scalar(
+                "SELECT v FROM text_search_config WHERE k='secure-delete'",
+                &[],
+            )
+            .unwrap()
+        )
+        .unwrap(),
+        1,
+        "rebuild must re-apply FTS5 secure-delete=1"
+    );
+    assert_eq!(decrypted_page_hits(&j), 0);
+    assert_eq!(fts_segment_hits(&j), 0);
+    scan_encrypted(&f.directory, DELETED_MARKER.as_bytes());
+
+    // Subsequent writes and FTS queries continue working normally on the rebuilt table.
+    let fresh = submitted(&j, RETAINED_MARKER, "personal", DATE, false);
+    commit(&mut j, fresh);
+    assert_eq!(
+        search(&j, &workspace(), RETAINED_MARKER, 10).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn forget_source_interrupted_mid_way_keeps_committed_chunks() {
+    use super::super::evict::FORGET_CHUNK_LIMIT;
+
+    let f = Fixture::new();
+    let views = crate::storage::host::TempDir(
+        f.directory
+            .parent()
+            .unwrap()
+            .join(format!("fatfish-chunk-views-{}", random_id().unwrap())),
+    );
+    fs::create_dir_all(&views.0).unwrap();
+
+    let total = FORGET_CHUNK_LIMIT * 2 + 37;
+    let mut j = f.create_with_views(views.0.clone());
+    let first = submitted(&j, "chunkforget0", "personal", DATE, false);
+    let source = first.source.clone();
+    register(&mut j, &first);
+    j.begin_batch(8 * 1024 * 1024).unwrap();
+    let mut ids = Vec::with_capacity(total);
+    ids.push(commit(&mut j, first).0);
+    for i in 1..total {
+        let s = submitted(&j, &format!("chunkforget{i}"), "personal", DATE, false);
+        ids.push(commit(&mut j, s).0);
+    }
+    j.commit_batch().unwrap();
+    for id in &ids {
+        fs::write(views.0.join(format!("{id}.webp")), b"v").unwrap();
+    }
+
+    // Interrupt immediately after the first committed chunk.
+    j.inject_storage_fault("delete_after_chunk");
+    let scope = Forget::Source {
+        workspace: workspace(),
+        source,
+    };
+    assert!(j.forget(&scope).is_err());
+
+    // Progress from chunk 1 is durably committed and consistent (no orphaned payloads or FTS rows).
+    let expected_remaining = (total - FORGET_CHUNK_LIMIT) as i64;
+    assert_eq!(count(&j, "observations"), expected_remaining);
+    assert_eq!(count(&j, "payloads"), expected_remaining);
+    assert_eq!(count(&j, "text_search"), expected_remaining);
+    assert_eq!(
+        j.db.scalar("SELECT count(*) FROM pragma_foreign_key_check", &[])
+            .unwrap(),
+        Cell::Integer(0)
+    );
+    let remaining_views = fs::read_dir(&views.0).unwrap().count();
+    assert_eq!(remaining_views, total - FORGET_CHUNK_LIMIT);
+
+    // Reopen and finish draining the remaining chunks cleanly.
+    drop(j);
+    let mut j = Journal::open_clocked(
+        &f.cipher,
+        &f.directory,
+        f.key.as_ref(),
+        false,
+        None,
+        Some(views.0.clone()),
+    )
+    .unwrap();
+    assert_eq!(j.forget(&scope).unwrap(), expected_remaining as u64);
+    assert_eq!(count(&j, "observations"), 0);
+    assert_eq!(count(&j, "payloads"), 0);
+    assert_eq!(count(&j, "text_search"), 0);
+    assert_eq!(fs::read_dir(&views.0).unwrap().count(), 0);
+}

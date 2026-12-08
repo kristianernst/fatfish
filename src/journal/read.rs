@@ -516,6 +516,51 @@ impl Journal {
     /// first unless maintenance is already degraded, so due rows are physically purged and
     /// counts match `forget --dry-run`.
     pub fn forget_counted(&mut self, scope: &Forget) -> Result<(u64, u64), String> {
+        if matches!(scope, Forget::All) {
+            let now = canonical(&self.now())?;
+            let (count, gaps) = if self.maintenance_failed {
+                (
+                    self.preview_forget(scope)?,
+                    self.preview_forget_gaps(scope)?,
+                )
+            } else {
+                let items = integer(self.db.scalar(
+                    "SELECT count(*) FROM observations WHERE expires_at_utc>?1",
+                    &[Param::Text(&now)],
+                )?)? as u64;
+                let gaps = forget_gaps(&self.db, scope, Some(&now))?;
+                (items, gaps)
+            };
+            self.check_fault("delete")?;
+            transaction(&self.db, || {
+                self.db.execute("DELETE FROM observations", &[])?;
+                self.db.execute("DELETE FROM coverage_gaps", &[])?;
+                self.db.execute("DELETE FROM sessions", &[])?;
+                self.db.execute("DELETE FROM embedding", &[])?;
+                evict::rebuild_fts_table(&self.db)?;
+                self.db.execute("DELETE FROM payloads", &[])?;
+                if !self.maintenance_failed {
+                    self.db.execute(
+                        "INSERT INTO schema_meta VALUES(?1, ?2) \
+                         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        &[Param::Text(evict::LAST_EXPIRY_KEY), Param::Text(&now)],
+                    )?;
+                }
+                self.db.execute(
+                    "UPDATE journal_maintenance SET cleanup_pending=1 WHERE singleton=1",
+                    &[],
+                )
+            })?;
+            if let Some(views_dir) = &self.views_dir {
+                unlink_views(views_dir, &[], true);
+            }
+            self.invalidate_vectors();
+            self.pending_gaps.clear();
+            // Logical deletion has committed even if an external reader pins the WAL.
+            let _ = self.checkpoint();
+            return Ok((count, gaps));
+        }
+
         if !self.maintenance_failed {
             self.expire(&self.now())?;
         }
@@ -524,54 +569,86 @@ impl Journal {
         let (predicate, values) = forget_predicate(scope)?;
         self.check_fault("delete")?;
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
-        let mut forgotten_ids = Vec::new();
-        if self.views_dir.is_some() && !matches!(scope, Forget::All) {
-            let cursor_param = values.len() + 1;
-            let sql = format!(
-                "SELECT observation_id FROM observations WHERE ({predicate}) AND observation_id>?{cursor_param} ORDER BY observation_id LIMIT 1000"
-            );
-            let mut last = String::new();
-            loop {
-                let mut page_params = params.clone();
-                page_params.push(Param::Text(&last));
-                let rows = self.db.query(&sql, &page_params)?;
-                let count = rows.len();
-                forgotten_ids.reserve(count);
-                for row in rows {
-                    let id = text(&row[0])?.to_owned();
-                    last.clone_from(&id);
-                    forgotten_ids.push(id);
-                }
-                if count < QUERY_PAGE {
-                    break;
+
+        if matches!(scope, Forget::Item { .. }) {
+            let mut forgotten_ids = Vec::new();
+            if self.views_dir.is_some() {
+                let cursor_param = values.len() + 1;
+                let sql = format!(
+                    "SELECT observation_id FROM observations WHERE ({predicate}) AND observation_id>?{cursor_param} ORDER BY observation_id LIMIT 1000"
+                );
+                let mut last = String::new();
+                loop {
+                    let mut page_params = params.clone();
+                    page_params.push(Param::Text(&last));
+                    let rows = self.db.query(&sql, &page_params)?;
+                    let count = rows.len();
+                    forgotten_ids.reserve(count);
+                    for row in rows {
+                        let id = text(&row[0])?.to_owned();
+                        last.clone_from(&id);
+                        forgotten_ids.push(id);
+                    }
+                    if count < QUERY_PAGE {
+                        break;
+                    }
                 }
             }
-        }
-        transaction(&self.db, || {
-            if matches!(scope, Forget::Item { .. }) {
+            transaction(&self.db, || {
                 // Deleting an onboard Task Brief must also forget all linked child scene/frame observations.
                 self.db.execute(
                     "DELETE FROM observations WHERE workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL)",
                     &params,
                 )?;
+                self.db.execute(
+                    &format!("DELETE FROM observations WHERE {predicate}"),
+                    &params,
+                )?;
+                collect_orphans(&self.db)
+            })?;
+            if let Some(views_dir) = &self.views_dir {
+                unlink_views(views_dir, &forgotten_ids, false);
             }
-            self.db.execute(
-                &format!("DELETE FROM observations WHERE {predicate}"),
-                &params,
-            )?;
-            if matches!(scope, Forget::All) {
-                self.db.execute("DELETE FROM coverage_gaps", &[])?;
-                self.db.execute("DELETE FROM sessions", &[])?;
+        } else {
+            // Chunk scoped bulk deletes (`Source`, `Workspace`, `Period`, `Ref`) in committed
+            // transactions so an interruption keeps progress and the WAL stays under `WAL_CEILING`.
+            let select_sql = format!(
+                "SELECT observation_id FROM observations WHERE ({predicate}) LIMIT {}",
+                evict::FORGET_CHUNK_LIMIT
+            );
+            loop {
+                let rows = self.db.query(&select_sql, &params)?;
+                if rows.is_empty() {
+                    break;
+                }
+                let mut chunk_ids = Vec::with_capacity(rows.len());
+                for row in rows {
+                    chunk_ids.push(text(&row[0])?.to_owned());
+                }
+                let chunk_len = chunk_ids.len();
+                let ids_json =
+                    serde_json::to_string(&chunk_ids).map_err(|_| "journal_delete_failed")?;
+                transaction(&self.db, || {
+                    self.db.execute(
+                        "DELETE FROM observations WHERE observation_id IN (SELECT value FROM json_each(?1))",
+                        &[Param::Text(&ids_json)],
+                    )?;
+                    collect_orphans(&self.db)
+                })?;
+                if let Some(views_dir) = &self.views_dir {
+                    unlink_views(views_dir, &chunk_ids, false);
+                }
+                self.check_fault("delete_after_chunk")?;
+                if self.wal_len() >= wal_ceiling() / 2 {
+                    let _ = self.truncate_wal();
+                }
+                if chunk_len < evict::FORGET_CHUNK_LIMIT {
+                    break;
+                }
             }
-            collect_orphans(&self.db)
-        })?;
-        if let Some(views_dir) = &self.views_dir {
-            unlink_views(views_dir, &forgotten_ids, matches!(scope, Forget::All));
         }
+
         self.invalidate_vectors();
-        if matches!(scope, Forget::All) {
-            self.pending_gaps.clear();
-        }
         // Logical deletion has committed even if an external reader pins the WAL.
         let _ = self.checkpoint();
         Ok((count, gaps))
