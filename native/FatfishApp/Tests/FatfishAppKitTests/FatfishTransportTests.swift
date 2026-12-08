@@ -276,6 +276,49 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
         await #expect(throws: FatfishError.busy) { _ = try await transport.run(["status"], stdin: nil) }
         #expect(fake.spawns.isEmpty)
     }
+
+    /// Helper validation refuses symlinks, group/world-writable binaries, and group/world-writable parent dirs before exec.
+    @Test func refusesUnsafeHelperBinaryAndParentDirectory() async throws {
+        let fm = FileManager.default
+        let fake = try FakeFatfish("printf 'ran\\n'")
+        defer { fake.cleanup() }
+
+        // 1. Symlink to a valid executable is refused without executing.
+        let symlink = fake.folder.appending(path: "fatfish-link")
+        try fm.createSymbolicLink(at: symlink, withDestinationURL: fake.executable)
+        let symTransport = FatfishTransport(executable: symlink)
+        await #expect(throws: FatfishError.refused(code: "unsafe_executable")) {
+            _ = try await symTransport.run(["status"], stdin: nil)
+        }
+        #expect(fake.spawns.isEmpty)
+
+        // 2. Group-writable (0775) executable is refused without executing.
+        try fm.setAttributes([.posixPermissions: 0o775], ofItemAtPath: fake.executable.path)
+        let groupWritableTransport = FatfishTransport(executable: fake.executable)
+        await #expect(throws: FatfishError.refused(code: "unsafe_executable")) {
+            _ = try await groupWritableTransport.run(["status"], stdin: nil)
+        }
+        await #expect(throws: FatfishError.refused(code: "unsafe_executable")) {
+            _ = try await groupWritableTransport.rpc(line(1), id: 1)
+        }
+        #expect(fake.spawns.isEmpty)
+
+        // 3. World-writable (0777) executable is refused without executing.
+        try fm.setAttributes([.posixPermissions: 0o777], ofItemAtPath: fake.executable.path)
+        await #expect(throws: FatfishError.refused(code: "unsafe_executable")) {
+            _ = try await groupWritableTransport.run(["status"], stdin: nil)
+        }
+        #expect(fake.spawns.isEmpty)
+
+        // 4. Safe executable (0755) inside a group-writable (0775) parent directory is refused without executing.
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.executable.path)
+        try fm.setAttributes([.posixPermissions: 0o775], ofItemAtPath: fake.folder.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.folder.path) }
+        await #expect(throws: FatfishError.refused(code: "unsafe_executable")) {
+            _ = try await groupWritableTransport.run(["status"], stdin: nil)
+        }
+        #expect(fake.spawns.isEmpty)
+    }
 }
 
 @Suite struct SecureImageLoaderTests {
@@ -292,21 +335,72 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
 
     @Test func loadsDownsampledOwnerOnlyImageAndUnlinksImmediately() throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: "fatfish-img-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let file = dir.appending(path: "view.png")
         try Self.tinyPNG(width: 64, height: 32).write(to: file)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
 
-        let image = SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: file.path, maxPixelSize: 32)
+        let image = SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: file.path, viewsDirectory: dir, maxPixelSize: 32)
         #expect(image != nil)
         #expect(!FileManager.default.fileExists(atPath: file.path))
     }
 
+    @Test func refusesAndDoesNotUnlinkOwnerOnlyFileOutsideViewsDirectory() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "fatfish-img-confine-\(UUID().uuidString)")
+        let viewsDir = root.appending(path: "views")
+        let outsideDir = root.appending(path: "outside")
+        try fm.createDirectory(at: viewsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: root) }
+
+        // A valid 0600 user-owned PNG outside viewsDirectory must be refused AND preserved.
+        let outsidePNG = outsideDir.appending(path: "secret.png")
+        try Self.tinyPNG().write(to: outsidePNG)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: outsidePNG.path)
+        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: outsidePNG.path, viewsDirectory: viewsDir, maxPixelSize: 32) == nil)
+        #expect(fm.fileExists(atPath: outsidePNG.path))
+
+        // A 0600 user-owned non-image file (e.g. key file shape) outside viewsDirectory must never be unlinked.
+        let outsideKey = outsideDir.appending(path: "synthetic-key.dat")
+        try Data(repeating: 0xAB, count: 32).write(to: outsideKey)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: outsideKey.path)
+        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: outsideKey.path, viewsDirectory: viewsDir, maxPixelSize: 32) == nil)
+        #expect(fm.fileExists(atPath: outsideKey.path))
+
+        // Even inside viewsDirectory, a non-image 0600 file is refused without unlinking.
+        let nonImage = viewsDir.appending(path: "not-an-image.bin")
+        try Data("not-png-or-webp".utf8).write(to: nonImage)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: nonImage.path)
+        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: nonImage.path, viewsDirectory: viewsDir, maxPixelSize: 32) == nil)
+        #expect(fm.fileExists(atPath: nonImage.path))
+    }
+
+    @Test func defaultViewsDirectoryMatchesCliResolution() {
+        let home = URL(fileURLWithPath: "/tmp/synthetic-home", isDirectory: true)
+        #expect(
+            SecureImageLoader.defaultViewsDirectory(environment: ["FATFISH_HOME": "/tmp/custom-home"], homeDirectory: home).path
+                == "/tmp/custom-home/cache/views"
+        )
+        #expect(
+            SecureImageLoader.defaultViewsDirectory(environment: ["XDG_CACHE_HOME": "/tmp/xdg-cache"], homeDirectory: home).path
+                == "/tmp/xdg-cache/fatfish/views"
+        )
+        #expect(
+            SecureImageLoader.defaultViewsDirectory(environment: ["XDG_CACHE_HOME": "relative/cache"], homeDirectory: home).path
+                == "/tmp/synthetic-home/.cache/fatfish/views"
+        )
+        #expect(
+            SecureImageLoader.defaultViewsDirectory(environment: [:], homeDirectory: home).path
+                == "/tmp/synthetic-home/.cache/fatfish/views"
+        )
+    }
+
     @Test func rejectsSymlinksOpenPermissionsAndTraversalPaths() throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: "fatfish-img-sec-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let target = dir.appending(path: "real.png")
@@ -316,18 +410,19 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
         // Symlink rejected via O_NOFOLLOW without unlinking target.
         let link = dir.appending(path: "link.png")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
-        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: link.path, maxPixelSize: 32) == nil)
+        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: link.path, viewsDirectory: dir, maxPixelSize: 32) == nil)
         #expect(FileManager.default.fileExists(atPath: target.path))
 
-        // World/group-readable file (0644) rejected.
+        // World/group-readable file (0644) rejected without unlinking.
         let openFile = dir.appending(path: "open.png")
         try Self.tinyPNG().write(to: openFile)
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: openFile.path)
-        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: openFile.path, maxPixelSize: 32) == nil)
+        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: openFile.path, viewsDirectory: dir, maxPixelSize: 32) == nil)
+        #expect(FileManager.default.fileExists(atPath: openFile.path))
 
         // Traversal and relative paths rejected.
-        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: "relative.png", maxPixelSize: 32) == nil)
-        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: "/tmp/../etc/passwd", maxPixelSize: 32) == nil)
+        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: "relative.png", viewsDirectory: dir, maxPixelSize: 32) == nil)
+        #expect(SecureImageLoader.loadAndUnlinkThumbnailSync(atPath: "/tmp/../etc/passwd", viewsDirectory: dir, maxPixelSize: 32) == nil)
 
         // App name traversal guard.
         #expect(!SecureImageLoader.isSafeAppName(""))

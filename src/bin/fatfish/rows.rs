@@ -20,10 +20,13 @@ pub fn rows(hits: &[Hit], now: OffsetDateTime, offset: &dyn Fn(i64) -> UtcOffset
             let at = OffsetDateTime::parse(&hit.at, &Rfc3339).map(local);
             let time = at.map_or_else(|_| "-".into(), |at| when(at, at.date() == today));
             let feeder = hit.feeder.id();
-            let locator = hit.locator.as_deref().unwrap_or("-");
+            let locator = match hit.locator.as_deref().map(one_line) {
+                Some(loc) if !loc.is_empty() => loc,
+                _ => "-".into(),
+            };
             let locator = match locator.chars().count() > 16 {
                 true => format!("{}...", locator.chars().take(13).collect::<String>()),
-                false => locator.to_owned(),
+                false => locator,
             };
             (time, feeder, locator, one_line(&hit.snippet))
         })
@@ -146,20 +149,37 @@ fn some(n: u64, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
-/// show's text on a terminal: every control character but newline and tab becomes a space,
-/// so stored text can't drive the terminal.
+/// C0/C1 controls, plus Unicode bidi marks/overrides, line/paragraph separators,
+/// and invisible tag characters that can spoof or drive terminal output.
+pub(crate) fn is_terminal_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+/// show's text on a terminal: every control, bidi override, and tag character
+/// (except newline and tab) becomes a space, so stored text can't drive or spoof the terminal.
 pub fn text(text: &str) -> String {
-    let kept = |c: char| !c.is_control() || matches!(c, '\n' | '\t');
+    let kept = |c: char| !is_terminal_hidden(c) || matches!(c, '\n' | '\t');
     text.chars()
         .map(|c| if kept(c) { c } else { ' ' })
         .collect()
 }
 
-/// Every control character becomes a space, runs collapse, ends are trimmed.
+/// Every control, bidi override, and tag character becomes a space, runs collapse, ends are trimmed.
 fn one_line(text: &str) -> String {
     let spaced: String = text
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if is_terminal_hidden(c) { ' ' } else { c })
         .collect();
     spaced
         .split(' ')
@@ -409,5 +429,55 @@ mod tests {
                 "unexpected {forbidden} in:\n{joined}"
             );
         }
+    }
+
+    #[test]
+    fn terminal_sanitization_strips_bidi_overrides_separators_and_tags() {
+        let now = OffsetDateTime::parse("2026-10-08T07:30:00Z", &Rfc3339).unwrap();
+        let spoofed = hit(
+            "2026-10-08T07:12:00Z",
+            Feeder::Note,
+            Some("repo\u{202E}exe"),
+            "safe\u{202E}txt.exe\u{2066}hidden\u{2069}\u{061C}\u{200E}\u{200F}\u{2028}line\u{2029}end\u{E0041}tag",
+        );
+        let rendered = rows(&[spoofed], now, &|_| UtcOffset::UTC);
+        assert_eq!(rendered.len(), 1);
+        assert!(rendered[0].chars().all(|c| !is_terminal_hidden(c)));
+        assert!(rendered[0].contains("repo exe"), "{}", rendered[0]);
+        assert!(
+            rendered[0].contains("safe txt.exe hidden"),
+            "{}",
+            rendered[0]
+        );
+
+        let shown = text("line1\tcol2\nspoof\u{202E}txt\u{2066}x\u{2069}\u{1b}[31m\u{E0041}");
+        assert_eq!(shown, "line1\tcol2\nspoof txt x  [31m ");
+        assert!(
+            shown
+                .chars()
+                .all(|c| !is_terminal_hidden(c) || matches!(c, '\n' | '\t'))
+        );
+
+        let moment = Moment {
+            id: "0123456789abcdef".into(),
+            day: "Today\u{202E}".into(),
+            display_time: "14:38".into(),
+            started_at: "2026-10-08T14:10:00Z".into(),
+            ended_at: "2026-10-08T14:38:00Z".into(),
+            title: "Check\u{202E}file.rs".into(),
+            apps: vec!["Term\u{2066}inal\u{2069}".into()],
+            item_ids: vec!["a".into()],
+            has_image: false,
+        };
+        let rendered_moments = moments(&[moment]);
+        assert!(
+            rendered_moments
+                .iter()
+                .all(|line| line.chars().all(|c| !is_terminal_hidden(c)))
+        );
+        assert_eq!(
+            rendered_moments,
+            ["Today", "  14:38  Check file.rs", "         Term inal"]
+        );
     }
 }

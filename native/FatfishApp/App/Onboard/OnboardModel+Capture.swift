@@ -112,13 +112,19 @@ extension OnboardModel {
         let wasPaused = flow.capture == .paused
 
         if !isSynthetic {
+            // Ensure focus/password-field monitoring is active even for mic-only sessions (fail closed).
+            if monitor == nil {
+                let interactionMonitor = OnboardInteractionMonitor { [weak self] in self?.signal($0) }
+                self.monitor = interactionMonitor
+                interactionMonitor.start()
+            }
             let speech = speech ?? OnboardSpeechCapture(
                 onWord: { [weak self] in self?.heard($0) },
                 onSentence: { [weak self] in self?.heard(sentence: $0) },
                 onEnd: { [weak self] in self?.speechEnded() })
             self.speech = speech
             listeningSinceMs = Self.nowMs()
-            let blockedAtStart = wasPaused || monitor?.isCaptureAllowed == false
+            let blockedAtStart = wasPaused || !(monitor?.isCaptureAllowed ?? false)
             let availability = await speech.start(startPaused: blockedAtStart)
             guard isActive(generation), !isEnded, !isBusy, flow.capture != .stopped else {
                 speech.stop()
@@ -158,9 +164,13 @@ extension OnboardModel {
     }
 
     private func speechEnded() {
+        let wasListening = isMicOn || flow.isListening
         speech = nil
         isMicOn = false
         flow.isListening = false
+        if wasListening {
+            notice = .textOnly
+        }
     }
 
     private func makeScreenCapture(generation: UInt64) -> OnboardScreenCapture {
@@ -219,16 +229,21 @@ extension OnboardModel {
                 }
             }
             // An agent may ask something while the recorder runs.
-            pollTask = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(5))
-                    await self?.poll(generation: generation)
-                }
-            }
+            ensurePollTask(generation: generation)
             return true
         } catch {
             notice = OnboardNotice(error: error, command: "fatfish session start")
             return false
+        }
+    }
+
+    func ensurePollTask(generation: UInt64) {
+        guard pollTask == nil else { return }
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                await self?.poll(generation: generation)
+            }
         }
     }
 
@@ -244,6 +259,7 @@ extension OnboardModel {
         sharedBundles = apps
         sharesWhole = whole
         flow.begin()
+        monitor?.stop()
         let monitor = OnboardInteractionMonitor { [weak self] in self?.signal($0) }
         monitor.sharedBundleIDs = apps
         monitor.sharedTargetPID = targetPID
@@ -313,6 +329,7 @@ extension OnboardModel {
 
     private func signal(_ signal: OnboardInteractionMonitor.Signal) {
         if case .gatePending = signal {
+            lastGateClosedAtMs = max(lastGateClosedAtMs, Self.nowMs())
             pending = nil
             syncGate()
             return
@@ -323,6 +340,7 @@ extension OnboardModel {
                 // What was captured just before the password field, or the app, is thrown away
                 // both in the recorder's holdback buffer AND in this app's in-memory filmstrip/thumbnails.
                 let now = Self.nowMs()
+                lastGateClosedAtMs = max(lastGateClosedAtMs, now)
                 pending = nil
                 send(.taint(tsMs: now, windowMs: OnboardWireMessage.taintWindowMs, reason: reason))
                 purgeTaintedEvidence(since: now - OnboardWireMessage.taintWindowMs)
@@ -375,17 +393,21 @@ extension OnboardModel {
         event.y = at.y
     }
 
-    /// Frames and speech are dropped/paused at the source while capture is paused or the gate is shut/pending.
+    /// Frames and speech are dropped/paused at the source while capture is paused or the gate is
+    /// shut/pending. Fails closed whenever no interaction monitor is active.
     private func syncGate() {
-        let allowed = flow.isCaptureActive && (monitor?.isCaptureAllowed ?? true)
+        let allowed = flow.isCaptureActive && (monitor?.isCaptureAllowed ?? false)
         screen?.isOpen = allowed
         speech?.setPaused(!allowed)
     }
 
     private func captured(_ captured: OnboardScreenCapture.Frame, generation: UInt64) {
         // One frame on its way at a time: a slow recorder costs frames, not memory.
-        guard generation == sessionGeneration, flow.isCaptureActive, let monitor, monitor.isCaptureAllowed, recorder != nil, !isSendingFrame else { return }
-        var frame = OnboardWireMessage.Frame(tsMs: Self.nowMs(), png: captured.png)
+        // Drop any frame stamped at or before the most recent gate closure/pending window.
+        guard generation == sessionGeneration, flow.isCaptureActive, let monitor, monitor.isCaptureAllowed,
+            captured.tsMs > lastGateClosedAtMs, recorder != nil, !isSendingFrame
+        else { return }
+        var frame = OnboardWireMessage.Frame(tsMs: captured.tsMs, png: captured.png)
         // A shared window is still in the frame while another app is in front: that app is not named.
         let front = sharedFront
         frame.app = front?.app.name ?? (sharesWhole ? "" : sharing ?? "")
@@ -423,7 +445,7 @@ extension OnboardModel {
     }
 
     private func heard(_ word: OnboardSpeechCapture.Word) {
-        guard flow.isCaptureActive, monitor?.isCaptureAllowed ?? true else { return }
+        guard flow.isCaptureActive, monitor?.isCaptureAllowed ?? false else { return }
         send(.transcriptWord(
             startMs: listeningSinceMs + word.startMs, endMs: listeningSinceMs + word.endMs, word: word.text, confidence: word.confidence,
             pass: word.pass))
@@ -431,7 +453,7 @@ extension OnboardModel {
 
     /// What was heard is a guess until the person confirms it.
     private func heard(sentence: String) {
-        guard flow.isCaptureActive, monitor?.isCaptureAllowed ?? true else { return }
+        guard flow.isCaptureActive, monitor?.isCaptureAllowed ?? false else { return }
         write { $0.add(sentence, to: prompt?.section ?? .goal, state: .inferred, evidence: $0.evidence.last?.id) }
     }
 
@@ -460,17 +482,32 @@ extension OnboardModel {
         }
     }
 
-    /// An agent's question, if one is waiting, joins the prompts.
+    /// An agent's question, if one is waiting, joins the prompts. Also detects external terminal
+    /// confirmation/discard and surfaces unexpected poll errors instead of swallowing them.
     private func poll(generation: UInt64) async {
         guard !Task.isCancelled, isActive(generation),
             let slug = await starting?.value,
-            !Task.isCancelled, isActive(generation),
-            let poll = try? await client.poll(slug: slug, after: cursor),
             !Task.isCancelled, isActive(generation)
         else { return }
-        cursor = poll.cursor
-        for turn in poll.turns where turn.role == "agent" {
-            prompts.append(OnboardPrompt(id: "turn-\(turn.seq)", section: .openQuestions, text: turn.text))
+        do throws(FatfishError) {
+            let poll = try await client.poll(slug: slug, after: cursor)
+            guard !Task.isCancelled, isActive(generation) else { return }
+            cursor = poll.cursor
+            for turn in poll.turns where turn.role == "agent" {
+                prompts.append(OnboardPrompt(id: "turn-\(turn.seq)", section: .openQuestions, text: turn.text))
+            }
+        } catch .busy {
+            return
+        } catch .notFound where awaitingTerminalConfirm {
+            guard !Task.isCancelled, isActive(generation) else { return }
+            await finishRecording()
+            guard isActive(generation) else { return }
+            markFinishedFromTerminal()
+        } catch {
+            guard !Task.isCancelled, isActive(generation) else { return }
+            if notice == nil {
+                notice = OnboardNotice(error: error, command: "fatfish onboard start")
+            }
         }
     }
 

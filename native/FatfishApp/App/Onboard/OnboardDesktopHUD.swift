@@ -52,13 +52,14 @@ struct OrbHUD: View {
 private struct NoteCapsule: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isSnapshot) private var isSnapshot
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let openApp: () -> Void
     @State private var note = ""
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         let onboard = model.onboard
         let paused = onboard.flow.capture == .paused
         HStack(spacing: 4) {
@@ -97,13 +98,14 @@ private struct NoteCapsule: View {
 
 private struct OrbIcon: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let symbol: String
     let name: String
     var on = false
     let action: () -> Void
 
     var body: some View {
-        let ink = AppPalette.of(scheme).ink.color
+        let ink = AppPalette.of(scheme, contrast: contrast).ink.color
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.orbControl)
@@ -123,15 +125,26 @@ private struct OrbIcon: View {
 private struct NotesSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.isSnapshot) private var isSnapshot
     let openApp: () -> Void
 
     var body: some View {
-        let palette = AppPalette.of(scheme)
+        let palette = AppPalette.of(scheme, contrast: contrast)
         let onboard = model.onboard
         let phase = onboard.flow.phase
         // 0.64 keeps quiet words above 4.5:1 on light glass.
-        let quiet = palette.ink.color.opacity(0.64)
+        let quiet = palette.ink.color.opacity(contrast == .increased ? 0.85 : 0.64)
         let hairline = palette.ink.color.opacity(scheme == .dark ? 0.1 : 0.12)
+        let bodyText = Text(prose(onboard.brief, quiet: quiet))
+            .font(.orbBody)
+            .lineSpacing(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .environment(\.openURL, OpenURLAction { url in
+                onboard.confirm(url.lastPathComponent)
+                return .handled
+            })
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
                 Text(onboard.brief.title).font(.orbTitle).lineLimit(1)
@@ -145,14 +158,12 @@ private struct NotesSheet: View {
             }
             Text("/onboard").font(.orbControl).foregroundStyle(quiet).padding(.top, 2)
             hairline.frame(height: 0.5).padding(.vertical, 11)
-            Text(prose(onboard.brief, quiet: quiet))
-                .font(.orbBody)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-                .environment(\.openURL, OpenURLAction { url in
-                    onboard.confirm(url.lastPathComponent)
-                    return .handled
-                })
+            if isSnapshot {
+                bodyText
+            } else {
+                ScrollView { bodyText }
+                    .frame(maxHeight: 240)
+            }
             hairline.frame(height: 0.5).padding(.vertical, 11)
             HStack {
                 Button {

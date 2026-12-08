@@ -157,6 +157,12 @@ public final class OnboardInteractionMonitor {
     }
 
     private func evaluateFront(reobserve: Bool) {
+        // Hold capture closed on same-app AX notifications as well as app switches until
+        // the off-main AX query settles, preventing fail-open windows during slow AX IPC.
+        if !isGatePending {
+            isGatePending = true
+            emit(.gatePending)
+        }
         let frontApp = NSWorkspace.shared.frontmostApplication
         guard let app = frontApp, app.processIdentifier != getpid() else {
             let generation = bumpGeneration()
@@ -313,40 +319,59 @@ public final class OnboardInteractionMonitor {
         for browser in browsers {
             guard stillCurrent() else { return nil }
             let browserApp = AppIdentity(name: browser.name, bundleID: browser.bundleID)
-            if !checkNonMinimizedWindows(pid: browser.pid, app: browserApp).isOpen {
+            guard let browserGate = checkNonMinimizedWindows(pid: browser.pid, app: browserApp, stillCurrent: stillCurrent) else {
+                return nil
+            }
+            if !browserGate.isOpen {
                 return .blocked(.privateWindow, app: browser.name)
             }
         }
         for target in targets {
             guard stillCurrent() else { return nil }
+            if WindowExclusion.isExcludedApp(bundleID: target.identity.bundleID, appName: target.identity.name) {
+                return .blocked(.excludedApp, app: target.identity.name)
+            }
             if target.pid != skipFocusPID {
                 let focus = Self.focus(of: target.pid)
                 let focusGate = ShareGate(app: target.identity, windowTitle: focus.windowTitle, secureFieldFocused: focus.secure)
                 if !focusGate.isOpen { return focusGate }
             }
-            let secondaryGate = checkNonMinimizedWindows(pid: target.pid, app: target.identity)
+            guard let secondaryGate = checkNonMinimizedWindows(pid: target.pid, app: target.identity, stillCurrent: stillCurrent) else {
+                return nil
+            }
             if !secondaryGate.isOpen { return secondaryGate }
         }
         return .open
+    }
+
+    /// Evaluates the result of reading `kAXWindowsAttribute`: nil means the AX query itself failed,
+    /// which fails closed conservatively rather than assuming the app has no private/auth windows.
+    nonisolated static func checkWindowsAttribute(_ titles: [String?]?, app: AppIdentity) -> ShareGate {
+        guard let titles else {
+            return WindowExclusion.isBrowser(bundleID: app.bundleID, appName: app.name)
+                ? .blocked(.privateWindow, app: app.name)
+                : .blocked(.secureField, app: app.name)
+        }
+        return checkSecondaryWindowTitles(titles, app: app)
     }
 
     /// Checks a list of non-minimized window titles for a shared app. Browsers fail closed on nil
     /// or empty titles; non-browsers reject any private or auth-prompt title (e.g. secondary passkey
     /// or vault dialogs in a multi-window capture).
     nonisolated static func checkSecondaryWindowTitles(_ titles: [String?], app: AppIdentity) -> ShareGate {
-        let isBrowser = WindowExclusion.isBrowserBundle(app.bundleID)
+        let isBrowser = WindowExclusion.isBrowser(bundleID: app.bundleID, appName: app.name)
         for title in titles {
             if isBrowser {
                 guard let bundleID = app.bundleID else { return .blocked(.privateWindow, app: app.name) }
                 if isBlockedBrowserTitle(title, bundleID: bundleID) {
                     let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    if !trimmed.isEmpty, WindowExclusion.checkWindowTitle(trimmed, bundleID: bundleID) == .excludedApp {
+                    if !trimmed.isEmpty, WindowExclusion.checkWindowTitle(trimmed, bundleID: bundleID, appName: app.name) == .excludedApp {
                         return .blocked(.excludedApp, app: app.name)
                     }
                     return .blocked(.privateWindow, app: app.name)
                 }
             } else if let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-                switch WindowExclusion.checkWindowTitle(trimmed, bundleID: app.bundleID) {
+                switch WindowExclusion.checkWindowTitle(trimmed, bundleID: app.bundleID, appName: app.name) {
                 case .privateWindow: return .blocked(.privateWindow, app: app.name)
                 case .excludedApp: return .blocked(.excludedApp, app: app.name)
                 case nil: break
@@ -356,18 +381,25 @@ public final class OnboardInteractionMonitor {
         return .open
     }
 
-    private nonisolated static func checkNonMinimizedWindows(pid: pid_t, app: AppIdentity) -> ShareGate {
+    private nonisolated static func checkNonMinimizedWindows(
+        pid: pid_t,
+        app: AppIdentity,
+        stillCurrent: () -> Bool
+    ) -> ShareGate? {
+        guard stillCurrent() else { return nil }
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 0.5)
         guard let windows = AXHelper.attribute(application, kAXWindowsAttribute) as? [AXUIElement] else {
-            return WindowExclusion.isBrowserBundle(app.bundleID) ? .blocked(.privateWindow, app: app.name) : .open
+            return checkWindowsAttribute(nil, app: app)
         }
         var titles: [String?] = []
         for window in windows {
+            guard stillCurrent() else { return nil }
             guard AXHelper.attribute(window, kAXMinimizedAttribute) as? Bool != true else { continue }
+            guard stillCurrent() else { return nil }
             titles.append(AXHelper.attribute(window, kAXTitleAttribute) as? String)
         }
-        return checkSecondaryWindowTitles(titles, app: app)
+        return checkWindowsAttribute(titles, app: app)
     }
 
     /// Synchronous off-main AX focus and browser-window check used before starting capture.
@@ -379,7 +411,7 @@ public final class OnboardInteractionMonitor {
         let focus = Self.focus(of: pid)
         let gate = ShareGate(app: app, windowTitle: focus.windowTitle, secureFieldFocused: focus.secure)
         guard gate.isOpen else { return gate }
-        return checkNonMinimizedWindows(pid: pid, app: app)
+        return checkNonMinimizedWindows(pid: pid, app: app, stillCurrent: { true }) ?? .blocked(.secureField, app: app.name)
     }
 
     /// Whether a non-minimized browser window title fails closed (nil/empty/private/auth prompt).
@@ -393,6 +425,9 @@ public final class OnboardInteractionMonitor {
     private nonisolated static func focus(of pid: pid_t) -> (secure: Bool, windowTitle: String?) {
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 0.5)
+        // Chromium and Electron browsers/apps only materialize web DOM accessibility trees
+        // (including `<input type="password">` -> `AXSecureTextField`) when requested.
+        AXUIElementSetAttributeValue(application, "AXManualAccessibility" as CFString, true as CFTypeRef)
         let focused = AXHelper.element(AXHelper.attribute(application, kAXFocusedUIElementAttribute))
         let secure = focused.map(AXHelper.isSecure) ?? false
         let window = AXHelper.element(AXHelper.attribute(application, kAXFocusedWindowAttribute))

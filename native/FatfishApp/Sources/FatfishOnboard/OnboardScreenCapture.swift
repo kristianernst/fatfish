@@ -15,6 +15,8 @@ import VideoToolbox
 /// 1568 px on its long edge, as a PNG with nothing but pixels in it.
 public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, SCContentSharingPickerObserver, Sendable {
     public struct Frame: Sendable {
+        /// Wall-clock timestamp stamped at capture time BEFORE PNG encoding.
+        public let tsMs: Int64
         public let png: Data
         /// What changed since the last frame, in the frame's own pixels.
         public let dirtyRect: OnboardWireMessage.Rect?
@@ -35,6 +37,8 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
         var picking: CheckedContinuation<Result<Void, Refusal>, Never>?
         /// Fail-closed by default: stays false until `OnboardInteractionMonitor` completes its first check.
         var isOpen = false
+        /// Bumped whenever `isOpen` changes so frames encoded across a close+reopen transition are dropped.
+        var gateEpoch: UInt64 = 0
         /// Backpressure gate checked before decoding/encoding pixels.
         var acceptingFrames = true
         /// What is captured, in screen points, and how many frame pixels a point is.
@@ -58,7 +62,24 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
     /// False while what is in front must not be captured (and before the first AX gate check).
     public var isOpen: Bool {
         get { state.withLock { $0.isOpen } }
-        set { state.withLock { $0.isOpen = newValue } }
+        set {
+            state.withLock {
+                if $0.isOpen != newValue {
+                    $0.isOpen = newValue
+                    $0.gateEpoch &+= 1
+                }
+            }
+        }
+    }
+
+    /// Captures the current gate epoch when open and accepting frames, or nil when closed.
+    package func beginCaptureGateEpoch() -> UInt64? {
+        state.withLock { ($0.isOpen && $0.acceptingFrames) ? $0.gateEpoch : nil }
+    }
+
+    /// True only if the gate remained continuously open (unchanged epoch) and still accepts frames.
+    package func isCaptureGateEpochStillOpen(_ epoch: UInt64) -> Bool {
+        state.withLock { $0.isOpen && $0.acceptingFrames && $0.gateEpoch == epoch }
     }
 
     /// False while the recorder is still taking the previous frame, avoiding wasted PNG work.
@@ -146,6 +167,7 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
             state.stream = nil
             state.picking = nil
             state.isOpen = false
+            state.gateEpoch &+= 1
             state.bundleIDs = []
             return (s, p)
         }
@@ -224,12 +246,15 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         autoreleasepool {
-            let canTake = state.withLock { $0.isOpen && $0.acceptingFrames }
-            guard type == .screen, canTake,
+            guard type == .screen,
+                let captureEpoch = beginCaptureGateEpoch(),
                 let attachments = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
                 (attachments[.status] as? Int).flatMap(SCFrameStatus.init) == .complete,
                 let pixels = CMSampleBufferGetImageBuffer(sampleBuffer)
             else { return }
+            // Stamp capture time BEFORE PNG encoding so a frame captured near a taint window
+            // can never drift outside the taint interval during encoding.
+            let capturedAtMs = Int64(Date.now.timeIntervalSince1970 * 1000)
             var image: CGImage?
             VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &image)
             guard let image, let encoded = OnboardFrameEncoder.png(image) else { return }
@@ -248,9 +273,9 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
             let rect = dirty.flatMap {
                 $0.isNull || $0.isEmpty ? nil : OnboardWireMessage.Rect(x: Int($0.minX), y: Int($0.minY), width: Int($0.width), height: Int($0.height))
             }
-            // The gate may have shut while this frame was being encoded.
-            guard state.withLock({ $0.isOpen && $0.acceptingFrames }) else { return }
-            onFrame(Frame(png: encoded.data, dirtyRect: rect))
+            // The gate must have remained continuously open across the entire encode.
+            guard isCaptureGateEpochStillOpen(captureEpoch) else { return }
+            onFrame(Frame(tsMs: capturedAtMs, png: encoded.data, dirtyRect: rect))
         }
     }
 
@@ -261,6 +286,7 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
         state.withLock {
             if $0.stream === stream { $0.stream = nil }
             $0.isOpen = false
+            $0.gateEpoch &+= 1
         }
         close(.shared)
         onEnd()

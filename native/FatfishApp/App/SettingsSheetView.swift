@@ -52,10 +52,17 @@ struct SettingsSheetView: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Settings")
         .onAppear {
+            model.clearNotice()
             tabsFocused = true
             showKeyboardFocusRing = false
         }
-        .onDisappear(perform: model.cancelForget)
+        .onChange(of: model.settingsTab) { _, _ in
+            model.clearNotice()
+        }
+        .onDisappear {
+            model.cancelForget()
+            model.clearNotice()
+        }
         .pollPermissions(active: model.settingsTab == .permissions)
     }
 
@@ -226,6 +233,12 @@ struct SourcesGroup: View {
                 WindowPicturesRow(source: model.source(.window))
             }
         }
+        if !model.onboardHotkeyRegistered {
+            RowDivider()
+            SettingRow(name: "Explain a task shortcut", detail: "⌃⌥⌘O is already used by another app.") {
+                EmptyView()
+            }
+        }
     }
 }
 
@@ -327,7 +340,10 @@ struct SourceRow: View {
     let source: SourceStatus
 
     var body: some View {
-        SettingRow(name: source.feeder.label, help: source.feeder.summary) {
+        let hotkeyWarning = source.feeder == .window && !model.captureHotkeyRegistered
+            ? "Shortcut ⌃⌥⌘F is already used by another app."
+            : nil
+        SettingRow(name: source.feeder.label, detail: hotkeyWarning, help: source.feeder.summary) {
             Text(state).font(.quiet).foregroundStyle(AppPalette.of(scheme, contrast: contrast).ink3.color).monospacedDigit()
             Toggle(source.feeder.label, isOn: Binding(get: { source.isOn }, set: { on in Task { await model.setSource(source.feeder, on: on) } }))
                 .toggleStyle(SwitchToggleStyle())
@@ -501,12 +517,10 @@ struct UpdatesGroup: View {
     }
 
     private var title: String {
-        switch model.updateState {
-        case .available(let update), .installing(let update, _):
-            "\(update.version) available"
-        default:
-            "fatfish \(model.appVersionString)"
+        if let update = model.updateState.availableUpdate {
+            return "\(update.version) available"
         }
+        return "fatfish \(model.appVersionString)"
     }
 
     private var detail: String? {
@@ -521,14 +535,14 @@ struct UpdatesGroup: View {
             "Verified download from GitHub"
         case .installing(_, let stage):
             stage.label
-        case .failed(let message):
+        case .failed(let message, _):
             message
         }
     }
 
     @ViewBuilder private var updateControl: some View {
         switch model.updateState {
-        case .idle, .upToDate, .failed:
+        case .idle, .upToDate, .failed(_, nil):
             IconButton(title: "Check for updates", symbol: "arrow.clockwise") {
                 Task { await model.checkForUpdates(manual: true) }
             }
@@ -539,6 +553,11 @@ struct UpdatesGroup: View {
             Button("Update") { model.installAvailableUpdate() }
                 .buttonStyle(PillButtonStyle(kind: .primary))
                 .help("Install and relaunch")
+        case .failed(_, let update?):
+            IconButton(title: "Release notes", symbol: "doc.text") { model.openReleaseNotes(for: update) }
+            Button("Retry") { model.installAvailableUpdate() }
+                .buttonStyle(PillButtonStyle(kind: .primary))
+                .help("Retry update installation")
         }
     }
 }
@@ -570,8 +589,8 @@ private struct ForgetRow: View {
                     .disabled(!model.forgetConfirmArmed)
                     .help(model.forgetConfirmArmed ? "Deletes everything fatfish stored" : "Available in a moment")
             }
-        case .done(let items):
-            SettingRow(name: Self.count(items) + " forgotten", detail: "Earlier backups still hold them, encrypted.") {
+        case .done(let result):
+            SettingRow(name: Self.doneSummary(result) + " forgotten", detail: "Earlier backups still hold them, encrypted.") {
                 Button("Done", action: model.cancelForget).buttonStyle(PillButtonStyle())
             }
         }
@@ -582,10 +601,18 @@ private struct ForgetRow: View {
     private static func gapCount(_ gaps: Int) -> String { gaps == 1 ? "1 gap" : "\(gaps) gaps" }
 
     private static func scopeSummary(_ preview: ForgetPreview) -> String {
-        switch (preview.items, preview.gaps) {
+        countSummary(items: preview.items, gaps: preview.gaps)
+    }
+
+    private static func doneSummary(_ result: ForgetResult) -> String {
+        countSummary(items: result.items, gaps: result.gaps)
+    }
+
+    private static func countSummary(items: Int, gaps: Int) -> String {
+        switch (items, gaps) {
         case (0, let g) where g > 0: gapCount(g)
         case (let n, let g) where n > 0 && g > 0: "\(count(n)) and \(gapCount(g))"
-        default: count(preview.items)
+        default: count(items)
         }
     }
 

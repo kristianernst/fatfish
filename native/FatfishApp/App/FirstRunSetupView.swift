@@ -33,6 +33,16 @@ struct FirstRunSetupView: View {
                     }
                 }
                 .padding(.top, 20)
+                if let notice = model.notice {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "exclamationmark.circle").accessibilityHidden(true)
+                        Text(notice).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.control)
+                    .foregroundStyle(AppPalette.of(scheme, contrast: contrast).ink.color)
+                    .padding(.top, 10)
+                    .accessibilityElement(children: .combine)
+                }
                 Spacer(minLength: 16)
                 footer(step: step)
             }
@@ -43,6 +53,7 @@ struct FirstRunSetupView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .pollPermissions(active: step == .permissions)
         .onChange(of: model.activeSetupStep) { _, step in
+            model.clearNotice()
             titleFocused = true
             AccessibilityNotification.Announcement("\(title(for: step)). Step \(step.index + 1) of 3").post()
         }

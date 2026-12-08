@@ -15,7 +15,7 @@ public actor FatfishTransport: FatfishBackend {
     private let requestTimeout: Duration
     private let queue = DispatchSerialQueue(label: "org.fatfish.transport")
     private let runQueue = DispatchQueue(label: "org.fatfish.transport.run", qos: .userInitiated, attributes: .concurrent)
-    private let runSlots = DispatchSemaphore(value: 4)
+    private let runSlots = RunSlotLimiter(limit: 4)
     private let registry = ActiveChildRegistry()
     private var child: Child?
     private var lastExecutableStamp: ExecutableStamp?
@@ -50,7 +50,7 @@ public actor FatfishTransport: FatfishBackend {
     public func rpc(_ line: Data, id: Int) async throws(FatfishError) -> Data {
         refreshIfBinaryChanged()
         if let until = rpcBackoffUntil, ContinuousClock.now < until {
-            throw .unreadable
+            throw .busy
         }
         let cancel = CancelFlag()
         let deadline = ContinuousClock.now + requestTimeout
@@ -67,24 +67,15 @@ public actor FatfishTransport: FatfishBackend {
     public nonisolated func run(_ arguments: [String], stdin: Data?) async throws(FatfishError) -> Data {
         let cancel = CancelFlag()
         let deadline = ContinuousClock.now + requestTimeout
+        let acquired = await withTaskCancellationHandler {
+            await runSlots.acquire(deadline: deadline, cancel: cancel, registry: registry)
+        } onCancel: {
+            cancel.cancel()
+        }
+        guard acquired else { throw .busy }
         let result: Result<Data, FatfishError> = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 runQueue.async { [self] in
-                    while true {
-                        if cancel.isCancelled || self.registry.isShutDown || ContinuousClock.now >= deadline {
-                            continuation.resume(returning: .failure(.busy))
-                            return
-                        }
-                        let slice = pollSliceMs(until: deadline)
-                        if slice <= 0 {
-                            continuation.resume(returning: .failure(.busy))
-                            return
-                        }
-                        if self.runSlots.wait(timeout: .now() + .milliseconds(Int(slice))) == .success {
-                            break
-                        }
-                    }
-                    defer { self.runSlots.signal() }
                     let outcome = Result { () throws(FatfishError) in
                         try self.runSync(arguments, stdin: stdin, deadline: deadline, cancel: cancel)
                     }
@@ -94,6 +85,7 @@ public actor FatfishTransport: FatfishBackend {
         } onCancel: {
             cancel.cancel()
         }
+        await runSlots.release()
         return try result.get()
     }
 
@@ -175,6 +167,108 @@ public actor FatfishTransport: FatfishBackend {
         self.child = nil
         child.finish(graceful: graceful)
     }
+    /// Validates the helper executable before spawning: must be a regular file owned by the
+    /// current user (`getuid()`) with no group/other write bits (`mode & 0o022 == 0`), residing in
+    /// a non-symlink directory owned by the current user with no group/other write bits.
+    package static func validateExecutable(_ url: URL) throws(FatfishError) {
+        guard url.isFileURL, SecureImageLoader.isSafeAbsolutePath(url.path) else {
+            throw .refused(code: "unsafe_executable")
+        }
+        let parent = url.deletingLastPathComponent()
+        var parentSt = stat()
+        guard Darwin.lstat(parent.path, &parentSt) == 0 else {
+            if errno == ENOENT || errno == ENOTDIR { throw .notInstalled }
+            throw .refused(code: "unsafe_executable")
+        }
+        guard (parentSt.st_mode & S_IFMT) == S_IFDIR,
+            parentSt.st_uid == getuid(),
+            (parentSt.st_mode & 0o022) == 0
+        else {
+            throw .refused(code: "unsafe_executable")
+        }
+
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0 else {
+            if errno == ENOENT || errno == ENOTDIR { throw .notInstalled }
+            throw .refused(code: "unsafe_executable")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG,
+            st.st_uid == getuid(),
+            (st.st_mode & 0o022) == 0,
+            (st.st_mode & 0o100) != 0
+        else {
+            throw .refused(code: "unsafe_executable")
+        }
+    }
+}
+
+/// Async concurrency limiter for one-shot subprocess runs (avoids blocking libdispatch threads).
+private actor RunSlotLimiter {
+    private var available: Int
+    private var waiters: [(id: UInt64, continuation: CheckedContinuation<Bool, Never>)] = []
+    private var nextWaiterID: UInt64 = 1
+
+    init(limit: Int) {
+        self.available = limit
+    }
+
+    func acquire(
+        deadline: ContinuousClock.Instant,
+        cancel: CancelFlag,
+        registry: ActiveChildRegistry
+    ) async -> Bool {
+        if cancel.isCancelled || registry.isShutDown || ContinuousClock.now >= deadline {
+            return false
+        }
+        if available > 0 {
+            available -= 1
+            return true
+        }
+        let id = nextWaiterID
+        nextWaiterID &+= 1
+        let timeoutTask = Task { [weak self] in
+            let remaining = deadline - ContinuousClock.now
+            if remaining > .zero {
+                try? await Task.sleep(for: remaining)
+            }
+            await self?.cancelWaiter(id: id)
+        }
+        let acquired = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if cancel.isCancelled || registry.isShutDown || ContinuousClock.now >= deadline {
+                    continuation.resume(returning: false)
+                } else if available > 0 {
+                    available -= 1
+                    continuation.resume(returning: true)
+                } else {
+                    waiters.append((id, continuation))
+                }
+            }
+        } onCancel: {
+            Task { [weak self] in await self?.cancelWaiter(id: id) }
+        }
+        timeoutTask.cancel()
+        if acquired, cancel.isCancelled || registry.isShutDown {
+            release()
+            return false
+        }
+        return acquired
+    }
+
+    private func cancelWaiter(id: UInt64) {
+        guard let idx = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waiters.remove(at: idx)
+        waiter.continuation.resume(returning: false)
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            let waiter = waiters.removeFirst()
+            waiter.continuation.resume(returning: true)
+        } else {
+            available += 1
+        }
+    }
 }
 
 private struct ExecutableStamp: Equatable {
@@ -186,7 +280,7 @@ private struct ExecutableStamp: Equatable {
 
     static func of(_ url: URL) -> ExecutableStamp? {
         var st = stat()
-        guard stat(url.path, &st) == 0 else { return nil }
+        guard Darwin.lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
         return ExecutableStamp(
             device: st.st_dev,
             inode: st.st_ino,
@@ -322,6 +416,7 @@ package final class Child {
     private var pending = Data()
 
     fileprivate init(_ executable: URL, _ arguments: [String], registry: ActiveChildRegistry) throws(FatfishError) {
+        try FatfishTransport.validateExecutable(executable)
         // Normalize UTF-8 and reject NUL bytes before Foundation bridges strings to C argv
         // (preventing uncaught ObjC NSInvalidArgumentException in `Process.run()`).
         var safeArgs: [String] = []
@@ -437,6 +532,7 @@ package final class Child {
         }
         var printed = Data()
         var chunk = [UInt8](repeating: 0, count: 65_536)
+        defer { scrubBytes(&chunk) }
         let outFD = output.fileDescriptor
 
         while true {
@@ -462,7 +558,7 @@ package final class Child {
 
             // Drain stdout whenever readable.
             let outEvents = pfds[0].revents
-            if (outEvents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+            if (outEvents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
                 var eof = false
                 while true {
                     let count = Darwin.read(outFD, &chunk, chunk.count)
@@ -525,6 +621,7 @@ package final class Child {
         guard !outputClosed else { return nil }
         let fd = output.fileDescriptor
         var chunk = [UInt8](repeating: 0, count: 65_536)
+        defer { scrubBytes(&chunk) }
         while true {
             if cancel.isCancelled || ContinuousClock.now >= deadline { return nil }
             let count = Darwin.read(fd, &chunk, chunk.count)
@@ -550,6 +647,7 @@ package final class Child {
         while true {
             if let newline = pending[scanned...].firstIndex(of: 0x0A) {
                 guard newline <= limit else {
+                    scrubData(&pending)
                     pending = Data()
                     return nil
                 }
@@ -560,6 +658,7 @@ package final class Child {
             }
             scanned = pending.count
             guard scanned <= limit, let chunk = readChunk(deadline: deadline, cancel: cancel) else {
+                scrubData(&pending)
                 pending = Data()
                 return nil
             }
@@ -577,6 +676,7 @@ package final class Child {
         finished = true
         closeInput()
         closeOutput()
+        scrubData(&pending)
         pending = Data()
 
         let pid = process.processIdentifier
@@ -597,5 +697,19 @@ package final class Child {
 
     private func waitForExit(upToMs: Int) {
         _ = exited.wait(timeout: .now() + .milliseconds(upToMs))
+    }
+}
+
+private func scrubBytes(_ bytes: inout [UInt8]) {
+    bytes.withUnsafeMutableBytes { raw in
+        guard let base = raw.baseAddress, raw.count > 0 else { return }
+        _ = Darwin.memset_s(base, raw.count, 0, raw.count)
+    }
+}
+
+private func scrubData(_ data: inout Data) {
+    data.withUnsafeMutableBytes { raw in
+        guard let base = raw.baseAddress, raw.count > 0 else { return }
+        _ = Darwin.memset_s(base, raw.count, 0, raw.count)
     }
 }

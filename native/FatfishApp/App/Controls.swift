@@ -134,29 +134,47 @@ struct PillButtonStyle: ButtonStyle {
 /// A switch drawn here, so it reads the same in a plate as in the window. Monochrome: on is the
 /// control colour with its own knob, off is a grey track with a white knob. Both clear 3:1.
 struct SwitchToggleStyle: ToggleStyle {
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     func makeBody(configuration: Configuration) -> some View {
-        let palette = AppPalette.of(scheme, contrast: contrast)
-        Button {
-            configuration.isOn.toggle()
-        } label: {
-            Capsule()
-                .fill(configuration.isOn ? palette.control.color : palette.trackOff.color)
-                .frame(width: 30, height: 18)
-                .overlay {
-                    Circle()
-                        .fill(configuration.isOn ? palette.onControl.color : Color.white)
-                        .frame(width: 14, height: 14)
-                        .shadow(color: .black.opacity(0.18), radius: 1, y: 0.5)
-                        .offset(x: configuration.isOn ? 6 : -6)
-                }
-                .animation(reduceMotion ? nil : Motion.quick, value: configuration.isOn)
+        SwitchToggleBody(configuration: configuration)
+    }
+
+    private struct SwitchToggleBody: View {
+        @Environment(\.colorScheme) private var scheme
+        @Environment(\.colorSchemeContrast) private var contrast
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.isSnapshot) private var isSnapshot
+        @FocusState private var focused: Bool
+        let configuration: Configuration
+
+        var body: some View {
+            let palette = AppPalette.of(scheme, contrast: contrast)
+            Button {
+                configuration.isOn.toggle()
+            } label: {
+                Capsule()
+                    .fill(configuration.isOn ? palette.control.color : palette.trackOff.color)
+                    .frame(width: 30, height: 18)
+                    .overlay {
+                        Circle()
+                            .fill(configuration.isOn ? palette.onControl.color : Color.white)
+                            .frame(width: 14, height: 14)
+                            .shadow(color: .black.opacity(0.18), radius: 1, y: 0.5)
+                            .offset(x: configuration.isOn ? 6 : -6)
+                    }
+                    .overlay {
+                        if focused && !isSnapshot {
+                            Capsule()
+                                .stroke(palette.ink2.color, lineWidth: 1.5)
+                                .padding(-2)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .animation(reduceMotion ? nil : Motion.quick, value: configuration.isOn)
+            }
+            .buttonStyle(.plain)
+            .focused($focused)
+            .accessibilityRepresentation { Toggle(isOn: configuration.$isOn) { configuration.label } }
         }
-        .buttonStyle(.plain)
-        .accessibilityRepresentation { Toggle(isOn: configuration.$isOn) { configuration.label } }
     }
 }
 

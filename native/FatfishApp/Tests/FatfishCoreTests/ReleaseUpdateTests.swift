@@ -88,4 +88,11 @@ import Testing
         #expect(UpdatePreferencesStore.secondsUntilNextPoll(lastCheckedAt: t0, now: twelveHoursLater) == 12 * 3600)
         #expect(UpdatePreferencesStore.secondsUntilNextPoll(lastCheckedAt: t0, now: oneDayLater) == 0)
     }
+
+    @Test func failedUpdateStateRetainsAvailableUpdateWhenProvided() throws {
+        let update = ReleaseUpdate(version: try #require(AppVersion(parsing: "0.2.3")))
+        #expect(UpdateCheckState.failed("Network error").availableUpdate == nil)
+        #expect(UpdateCheckState.failed("Install failed", available: update).availableUpdate == update)
+        #expect(!UpdateCheckState.failed("Install failed", available: update).isBusy)
+    }
 }

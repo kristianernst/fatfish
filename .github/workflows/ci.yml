@@ -52,6 +52,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: cargo clippy (--no-default-features)
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --locked --workspace
       - name: Linux unshare no-network smoke
@@ -60,8 +62,8 @@ jobs:
           sh scripts/test-unshare-smoke.sh
 
   macos:
-    name: macOS (Rust tests)
-    runs-on: macos-15
+    name: macOS (Rust + Swift)
+    runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,5 +75,13 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: fatfish-macos
+      - name: cargo clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: cargo clippy (--no-default-features)
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --locked --workspace
+      - name: Build fatfish binary for Swift integration tests
+        run: cargo build --locked --bin fatfish
+      - name: swift test
+        run: FATFISH_TEST_BIN="$PWD/target/debug/fatfish" swift test --package-path native/FatfishApp

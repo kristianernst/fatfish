@@ -1,15 +1,22 @@
 //! `fatfish feed-shell`: shell history feeder (zsh and bash).
 
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fatfish::engine::looks_secret;
+use fatfish::ids::Feeder;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
+use zeroize::Zeroizing;
 
-use super::{DAYS, MAX_TEXT, clean, home, ingest_line, rfc3339};
+use super::{DAYS, FeedGate, MAX_TEXT, clean, home, ingest_line, rfc3339};
 use crate::{Cli, Fail};
+
+/// Maximum shell history file size read into memory (16 MiB).
+const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// A history without times keeps only its newest commands.
 const UNTIMED: usize = 500;
@@ -102,21 +109,73 @@ fn trivial(command: &str) -> bool {
     word.is_empty() || TRIVIAL.contains(&word)
 }
 
-/// The engine's secret gate, plus what a shell line tends to hide a secret in:
-/// a telling word, `user:pass@` in a URL, or a mysql password glued to `-p`.
+/// Leading wrapper commands that precede the real executable in shell history.
+fn unwrap_command_words(command: &str) -> Vec<&str> {
+    let mut words = command.split_whitespace().peekable();
+    while let Some(&word) = words.peek() {
+        let lower = word.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "sudo" | "env" | "doas" | "command" | "nohup" | "time"
+        ) {
+            words.next();
+            // Skip short flags on wrapper commands (e.g. `sudo -u root`, `env -i`).
+            while let Some(&flag) = words.peek() {
+                if flag.starts_with('-') {
+                    words.next();
+                    if matches!(flag, "-u" | "-g" | "-C") {
+                        words.next();
+                    }
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if word.contains('=') && !word.starts_with('=') && !word.starts_with('-') {
+            words.next();
+            continue;
+        }
+        break;
+    }
+    words.collect()
+}
+
+/// The engine's secret gate (which also catches `scheme://user:pass@host` URLs),
+/// plus shell-specific indicators like a telling word or CLI password flags.
 fn sensitive_command(command: &str) -> bool {
     let lower = command.to_lowercase();
-    let mysql = lower.starts_with("mysql") || lower.starts_with("mariadb");
-    looks_secret(command)
-        || SENSITIVE.iter().any(|word| lower.contains(word))
-        || lower.split("://").skip(1).any(|rest| {
-            let host = rest.split(['/', ' ']).next().unwrap_or("");
-            host.contains('@') && host.split('@').next().is_some_and(|u| u.contains(':'))
-        })
-        || mysql
-            && command
-                .split_whitespace()
-                .any(|word| word.len() > 2 && word.starts_with("-p"))
+    if looks_secret(command) || SENSITIVE.iter().any(|word| lower.contains(word)) {
+        return true;
+    }
+    let words = unwrap_command_words(command);
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let bin = first
+        .rsplit('/')
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    let args = &words[1..];
+    match bin.as_str() {
+        "mysql" | "mariadb" => args
+            .iter()
+            .any(|word| word.len() > 2 && word.starts_with("-p")),
+        "sshpass" => args
+            .iter()
+            .any(|word| *word == "-p" || (word.len() > 2 && word.starts_with("-p"))),
+        "redis-cli" => args
+            .iter()
+            .any(|word| *word == "-a" || (word.len() > 2 && word.starts_with("-a"))),
+        "zip" => args
+            .iter()
+            .any(|word| *word == "-P" || (word.len() > 2 && word.starts_with("-P"))),
+        "openssl" => args
+            .iter()
+            .any(|word| matches!(*word, "-k" | "-pass") || word.starts_with("-pass")),
+        _ => false,
+    }
 }
 
 fn short_hash(parts: &[&str]) -> String {
@@ -134,7 +193,9 @@ fn short_hash(parts: &[&str]) -> String {
 /// Ingest lines for one history file, oldest first, and how many were skipped
 /// as likely secrets.
 fn shell_lines(bytes: &[u8], locator: &str, now: OffsetDateTime) -> (Vec<String>, usize) {
-    let since = (now - time::Duration::days(DAYS)).unix_timestamp();
+    let since = now
+        .checked_sub(time::Duration::days(DAYS))
+        .map_or(i64::MIN, OffsetDateTime::unix_timestamp);
     let commands = parse_history(bytes);
     let untimed = commands.iter().filter(|c| c.at.is_none()).count();
     let mut skip_untimed = untimed.saturating_sub(UNTIMED);
@@ -182,12 +243,39 @@ fn history_files() -> Vec<PathBuf> {
     [".zsh_history", ".bash_history"]
         .into_iter()
         .map(|name| home.join(name))
-        .filter(|path| path.is_file())
+        .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()))
         .collect()
+}
+
+/// Reads a regular, non-symlink history file up to `max_bytes`.
+fn read_history_file(path: &Path, max_bytes: u64) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| "read_failed")?;
+    let meta = file.metadata().map_err(|_| "read_failed")?;
+    if !meta.file_type().is_file() {
+        return Err("read_failed");
+    }
+    if meta.len() > max_bytes {
+        return Err("too_large");
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| "read_failed")?;
+    if bytes.len() as u64 > max_bytes {
+        return Err("too_large");
+    }
+    Ok(bytes)
 }
 
 impl Cli {
     pub(crate) fn feed_shell(&self, wait: Duration) -> Result<u8, Fail> {
+        if let FeedGate::Done(code) = self.open_admitted_feed(Feeder::Shell, wait)? {
+            return Ok(code);
+        }
         let files = match self.args.words.is_empty() {
             true => history_files(),
             false => self.args.words.iter().map(PathBuf::from).collect(),
@@ -199,9 +287,19 @@ impl Cli {
         let now = OffsetDateTime::now_utc();
         let (mut lines, mut secret) = (Vec::new(), 0);
         for file in &files {
-            let Ok(bytes) = fs::read(file) else {
-                eprintln!("feed-shell: could not read {}", file.display());
-                return Ok(1);
+            let bytes = match read_history_file(file, MAX_HISTORY_BYTES) {
+                Ok(bytes) => bytes,
+                Err("too_large") => {
+                    eprintln!(
+                        "feed-shell: {} exceeds {MAX_HISTORY_BYTES} byte limit",
+                        file.display()
+                    );
+                    return Ok(1);
+                }
+                Err(_) => {
+                    eprintln!("feed-shell: could not read {}", file.display());
+                    return Ok(1);
+                }
             };
             let name = file.file_name().unwrap_or_default().to_string_lossy();
             let locator = clean(name.trim_start_matches('.'));
@@ -287,5 +385,86 @@ mod tests {
         assert_eq!(lines.len(), 500);
         assert_eq!(texts(&lines)[0], "make step100");
         assert!(!lines[0].contains("captured"));
+    }
+
+    #[test]
+    fn shell_lines_handles_extreme_clock_without_panic() {
+        let history = b": 1791972000:0;cargo test\n";
+        let (lines, skipped) = shell_lines(history, "zsh_history", OffsetDateTime::UNIX_EPOCH);
+        assert!(lines.is_empty());
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn sensitive_command_catches_wrapped_password_flags() {
+        assert!(sensitive_command("sudo mysql -u root -phunter2"));
+        assert!(sensitive_command("env FOO=1 mariadb -u root -phunter2"));
+        assert!(sensitive_command("redis-cli -a supersecret"));
+        assert!(sensitive_command("sshpass -p supersecret rsync a b"));
+        assert!(sensitive_command("zip -P supersecret out.zip file"));
+        assert!(sensitive_command("openssl enc -aes-256-cbc -k supersecret"));
+        assert!(!sensitive_command("sudo cargo build --release"));
+    }
+
+    #[test]
+    fn read_history_file_enforces_size_limit_and_refuses_symlinks() {
+        let dir = std::env::temp_dir().join(format!("fatfish-shell-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let regular = dir.join("hist");
+        fs::write(&regular, b"cargo test\n").unwrap();
+        assert_eq!(
+            read_history_file(&regular, 64).unwrap().as_slice(),
+            b"cargo test\n"
+        );
+        assert_eq!(read_history_file(&regular, 4).err(), Some("too_large"));
+
+        let link = dir.join("hist-link");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        assert_eq!(read_history_file(&link, 64).err(), Some("read_failed"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feed_shell_refuses_disabled_source_before_touching_history_files() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use fatfish::clock::ManualClock;
+        use fatfish::engine::{Ask, Engine, Paths};
+
+        let dir =
+            std::env::temp_dir().join(format!("fatfish-shell-consent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = Paths::under(&dir).unwrap();
+        let clock = Rc::new(ManualClock::new(0));
+        Engine::init(&paths, clock.clone(), Duration::ZERO).unwrap();
+
+        // Pass a nonexistent history path: pre-consent refusal must exit 1 for disabled/paused
+        // without trying to open or complain about the missing file.
+        let missing = dir.join("does-not-exist-history");
+        let args = crate::Args::parse(&[
+            "feed-shell".into(),
+            missing.to_string_lossy().into_owned(),
+            "--json".into(),
+        ])
+        .ok()
+        .unwrap();
+        let cli = Cli {
+            args,
+            json: true,
+            paths: Some(Paths::under(&dir).unwrap()),
+            stored: Cell::new(0),
+        };
+        assert_eq!(cli.feed_shell(Duration::ZERO).ok(), Some(1));
+
+        let mut engine = Engine::open(&paths, clock, Duration::ZERO).unwrap();
+        engine.set_source(Feeder::Shell, Ask::Enable).unwrap();
+        engine.set_source(Feeder::Shell, Ask::Pause).unwrap();
+        drop(engine);
+        assert_eq!(cli.feed_shell(Duration::ZERO).ok(), Some(1));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
