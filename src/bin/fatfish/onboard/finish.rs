@@ -11,7 +11,7 @@ use fatfish::engine::{Engine, Paths};
 use fatfish::onboard::compact::{
     CommitOptions, MAX_BRIEF_BYTES, commit_to_journal, plan_compaction, validate_task_brief_v1,
 };
-use fatfish::onboard::hot::{HotStore, shred_hot_session};
+use fatfish::onboard::hot::{HOLD_24H_MS, HotStore, shred_hot_session};
 use fatfish::onboard::now_wall_ms;
 use fatfish::onboard::segment::segment_and_align;
 use serde_json::json;
@@ -58,11 +58,11 @@ pub(super) fn brief(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
             .take((MAX_BRIEF_BYTES + 1) as u64)
             .read_to_string(&mut buf)
             .map_err(|_| CmdFail::blocked("internal", "failed to read brief from stdin"))?;
-        (*buf).clone()
+        buf
     } else if let Some(t) = args.one("--text") {
-        t.to_owned()
+        Zeroizing::new(t.to_owned())
     } else if !args.positionals.is_empty() {
-        args.positionals.join(" ")
+        Zeroizing::new(args.positionals.join(" "))
     } else {
         return Err(CmdFail::usage(
             "Usage: fatfish onboard brief --slug <slug> [--stdin | --text \"...\"]",
@@ -134,7 +134,7 @@ pub(super) fn finish(
     }
     let slug = require_slug(args)?;
     let target_frames = parse_keep_frames(args)?;
-    let _hold_24h = parse_hold_24h(args)?;
+    let hold_24h = parse_hold_24h(args)?;
     let store = HotStore::find_by_slug(root, key, slug, false)
         .map_err(|e| CmdFail::rejected("not_found", e))?;
     let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
@@ -143,15 +143,18 @@ pub(super) fn finish(
     let plan = plan_compaction(&store, target_frames, true)
         .map_err(|e| CmdFail::blocked("internal", e))?
         .plan;
+    let hold_until = hold_24h.then(|| now_wall_ms().saturating_add(HOLD_24H_MS));
     store
-        .update_status("ready_for_confirm")
+        .mark_ready_for_confirm(hold_until)
         .map_err(|e| CmdFail::blocked("internal", e))?;
+    let effective_hold = hold_24h || meta.hold_until_ms.is_some();
     if args.json {
         emit_json(&json!({
             "v": 1,
             "ok": true,
             "slug": slug,
             "status": "ready_for_confirm",
+            "hold_24h": effective_hold,
             "anchors": parsed.anchors,
             "compaction_preview": plan,
         }))?;

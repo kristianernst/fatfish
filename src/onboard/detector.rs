@@ -238,8 +238,22 @@ pub const BLINK_MAX_CHANGED_TILES: usize = 2;
 pub struct VisualDetector {
     prev2: Option<(i64, FrameSignature)>,
     prev1: Option<(i64, FrameSignature)>,
-    last_kept: Option<FrameSignature>,
+    last_kept: Option<(i64, FrameSignature)>,
     mask_clock_tile: bool,
+}
+
+impl Drop for VisualDetector {
+    fn drop(&mut self) {
+        if let Some((_, ref mut s)) = self.prev2 {
+            s.zeroize();
+        }
+        if let Some((_, ref mut s)) = self.prev1 {
+            s.zeroize();
+        }
+        if let Some((_, ref mut s)) = self.last_kept {
+            s.zeroize();
+        }
+    }
 }
 
 impl Default for VisualDetector {
@@ -255,6 +269,31 @@ impl VisualDetector {
             prev1: None,
             last_kept: None,
             mask_clock_tile,
+        }
+    }
+
+    /// Purges and zeroizes any cached frame signatures falling inside `[t0_ms, t1_ms]`.
+    pub fn purge_range(&mut self, t0_ms: i64, t1_ms: i64) {
+        if let Some((ts, ref mut sig)) = self.prev2
+            && ts >= t0_ms
+            && ts <= t1_ms
+        {
+            sig.zeroize();
+            self.prev2 = None;
+        }
+        if let Some((ts, ref mut sig)) = self.prev1
+            && ts >= t0_ms
+            && ts <= t1_ms
+        {
+            sig.zeroize();
+            self.prev1 = None;
+        }
+        if let Some((ts, ref mut sig)) = self.last_kept
+            && ts >= t0_ms
+            && ts <= t1_ms
+        {
+            sig.zeroize();
+            self.last_kept = None;
         }
     }
 
@@ -288,8 +327,8 @@ impl VisualDetector {
             let rect = self
                 .last_kept
                 .as_ref()
-                .and_then(|ref_sig| self.changed_tile_rect(ref_sig, &curr, width, height));
-            self.last_kept = Some(curr.clone());
+                .and_then(|(_, ref_sig)| self.changed_tile_rect(ref_sig, &curr, width, height));
+            self.last_kept = Some((ts_ms, curr.clone()));
             DetectDecision::Keep {
                 reason: if force_keep { "forced" } else { "initial" },
                 dirty_rect: rect,
@@ -297,10 +336,10 @@ impl VisualDetector {
         } else if is_blink {
             DetectDecision::DropBlinkOscillation
         } else {
-            let ref_sig = self.last_kept.as_ref().expect("last_kept checked");
+            let (_, ref_sig) = self.last_kept.as_ref().expect("last_kept checked");
             let (keep_reason, rect) = self.compare(ref_sig, &curr, width, height, ax_delta);
             if let Some(reason) = keep_reason {
-                self.last_kept = Some(curr.clone());
+                self.last_kept = Some((ts_ms, curr.clone()));
                 DetectDecision::Keep {
                     reason,
                     dirty_rect: rect,

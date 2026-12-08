@@ -318,6 +318,16 @@ fn prepare_keyframes(
         let Some(&f) = frame_map.get(&seq) else {
             continue;
         };
+        if crate::appshot::redact::check_window_exclusion_with_app(
+            &f.bundle,
+            &f.app,
+            &f.window_title,
+            false,
+        )
+        .is_some()
+        {
+            return Err("excluded_window_refused".into());
+        }
         if contains_secret_anywhere(&[&f.window_title, &f.url, &f.ax_diff, &f.app]) {
             return Err("secret_detected".into());
         }
@@ -598,11 +608,13 @@ fn finalize_hot_store(
 ) -> Result<(bool, Option<f64>, Option<i64>), String> {
     if hold_24h {
         let until = now_ms.saturating_add(HOLD_24H_MS);
-        store.update_status("committed")?;
-        store.set_hold_until(Some(until))?;
+        store.mark_committed_with_hold(until)?;
         drop(store);
         Ok((false, None, Some(until)))
     } else {
+        // Mark committed before shredding so even a crash/error mid-shred causes the next
+        // sweep to shred immediately rather than waiting 24h.
+        let _ = store.update_status("committed");
         drop(store);
         let report: ShredReport = shred_hot_session(onboard_root, session_uuid)?;
         Ok((true, Some(report.elapsed_ms), None))

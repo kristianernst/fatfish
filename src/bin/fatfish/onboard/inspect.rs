@@ -221,7 +221,7 @@ pub(super) fn scene(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
         .map_err(|e| CmdFail::blocked("internal", e))?
         .is_empty()
     {
-        let _ = segment_and_align(&store);
+        segment_and_align(&store).map_err(|e| CmdFail::blocked("internal", e))?;
     }
     let scene = store
         .scene_by_id(n)

@@ -633,3 +633,156 @@ None.
         "`recent` must sweep all stale exported PNGs and remove empty session dir"
     );
 }
+
+#[test]
+fn finish_honors_hold_24h_and_session_stop_clears_corrupt_state() {
+    let home = CliHome::new("hold-corrupt");
+    let (code, _, err) = home.run(&["init", "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = home.run(&["source", "enable", "notes"], "");
+    assert_eq!(code, 0, "{err}");
+
+    // 1. Corrupt session-state.json is recovered cleanly by `session stop`.
+    let onboard_dir = home.0.join("fatfish-onboard");
+    std::fs::create_dir_all(&onboard_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&onboard_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let state_path = onboard_dir.join("session-state.json");
+    std::fs::write(&state_path, b"{truncated").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let (code, _, err) = home.run(&["session", "stop", "--json"], "");
+    assert_eq!(code, 0, "session stop must clear corrupt state: {err}");
+    assert!(!state_path.exists());
+    let (code, out, err) = home.run(&["session", "status", "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    let st: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(st["active"], false);
+
+    // 2. `onboard finish --hold 24h` persists hold_until_ms so subsequent `confirm` holds hot store.
+    let (code, out, err) = home.run(
+        &[
+            "onboard",
+            "start",
+            "--slug",
+            "hold-test",
+            "--mode",
+            "walkthrough",
+            "--repo",
+            home.0.to_str().unwrap(),
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let started: Value = serde_json::from_str(out.trim()).unwrap();
+    let session_uuid = started["session_uuid"].as_str().unwrap().to_owned();
+
+    let (code, out) = home.run_in_tty(&["session", "start", "--duration", "15m", "--json"], "");
+    assert_eq!(code, 0, "{out}");
+
+    let f1 = synthetic_png_b64(31);
+    let pipe_stream = [
+        json!({"type":"frame","ts_ms":1000,"trigger":"visual","app":"Cursor","window_title":"hold.rs","png_b64":f1,"force_keep":true}),
+        json!({"type":"stop","ts_ms":2000}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let (code, _, err) = home.run(
+        &[
+            "onboard",
+            "record",
+            "--slug",
+            "hold-test",
+            "--holdback-ms",
+            "0",
+            "--json",
+        ],
+        &pipe_stream,
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let brief_md = "\
+## Goal
+Verify finish --hold 24h is preserved by confirm.
+
+## Why
+Users explicitly requesting a 24h hold must not lose hot.db on confirm.
+
+## Decisions
+Persist hold_until_ms during finish and commit atomically with committed status.
+
+## Constraints
+None.
+
+## Open questions
+None.
+
+## Anchors
+- repo:hold-test
+";
+    let (code, _, err) = home.run(
+        &[
+            "onboard",
+            "brief",
+            "--slug",
+            "hold-test",
+            "--stdin",
+            "--json",
+        ],
+        brief_md,
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let (code, out, err) = home.run(
+        &[
+            "onboard",
+            "finish",
+            "--slug",
+            "hold-test",
+            "--hold",
+            "24h",
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let fin: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(fin["hold_24h"], true);
+
+    let (code, out) = home.run_in_tty(
+        &["onboard", "confirm", "--slug", "hold-test", "--json"],
+        "yes\n",
+    );
+    assert_eq!(code, 0, "{out}");
+    let conf = last_json_line(&out);
+    assert_eq!(conf["receipt"]["hot_shredded"], false);
+    assert!(conf["receipt"]["hold_until_ms"].as_i64().is_some());
+    assert!(
+        onboard_dir.join(&session_uuid).join("hot.db").exists(),
+        "hot.db must remain held 24h when requested via `finish --hold 24h`"
+    );
+
+    // 3. Negative --holdback-ms must exit 64 instead of silently clamping.
+    let (code, _, _) = home.run(
+        &[
+            "onboard",
+            "record",
+            "--slug",
+            "hold-test",
+            "--holdback-ms",
+            "-5",
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 64);
+}

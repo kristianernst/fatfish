@@ -17,6 +17,12 @@ use crate::storage::host::fill_random;
 pub const ORPHAN_TTL_MS: i64 = 24 * 3600 * 1000;
 pub const HOLD_24H_MS: i64 = 24 * 3600 * 1000;
 pub const VIEW_TTL_SECS: u64 = 15 * 60;
+/// Grace window before an incomplete session directory (missing `salt.bin`/`hot.db`) can be
+/// considered an abandoned orphan. Protects in-flight creations even without staging.
+pub const CREATION_GRACE_MS: i64 = 60 * 1000;
+/// Grace window before abandoned `.creating-*` staging dirs from a crashed `HotStore::create`
+/// are cleaned up by the sweep.
+const STAGING_ORPHAN_TTL_MS: i64 = 5 * 60 * 1000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShredReport {
@@ -200,10 +206,23 @@ pub fn sweep_expired_sessions(
     for entry in fs::read_dir(&root).map_err(|_| "onboard_dir_unreadable")? {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
-        let Some(uuid) = name.to_str() else { continue };
-        if validate_session_uuid(uuid).is_err() {
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(".creating-") {
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir())
+                && verify_private_dir(&path).is_ok()
+                && is_older_than(&path, STAGING_ORPHAN_TTL_MS)
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
             continue;
         }
+        if validate_session_uuid(name_str).is_err() {
+            continue;
+        }
+        let uuid = name_str;
         let should_shred = match HotStore::open(&root, agents_key, uuid, true) {
             Ok(store) => match store.meta() {
                 Ok(meta) => {
@@ -216,13 +235,11 @@ pub fn sweep_expired_sessions(
                         now_ms.saturating_sub(meta.created_at_ms) >= ORPHAN_TTL_MS
                     }
                 }
-                Err(_) => is_older_than(&entry.path(), ORPHAN_TTL_MS),
+                Err(e) => {
+                    is_structural_corrupt_err(&e) && is_older_than(&entry.path(), ORPHAN_TTL_MS)
+                }
             },
-            Err(_) => {
-                // Missing salt.bin (partial shred) or corrupt orphan older than 24h.
-                !entry.path().join("salt.bin").exists()
-                    || is_older_than(&entry.path(), ORPHAN_TTL_MS)
-            }
+            Err(e) => should_shred_unopenable(&entry.path(), &e),
         };
         if should_shred && shred_hot_session(&root, uuid).is_ok() {
             shredded += 1;
@@ -304,6 +321,23 @@ pub fn sweep_stale_views(onboard_root: &Path, max_age_secs: u64) -> Result<usize
         }
     }
     Ok(removed)
+}
+
+fn is_structural_corrupt_err(err: &str) -> bool {
+    matches!(err, "sqlite_query_11" | "hot_meta_missing" | "invalid_salt")
+}
+
+/// Decides whether an unopenable session directory is safe to shred.
+/// NEVER shreds on transient errors (`SQLITE_BUSY`/`SQLITE_LOCKED`, `EMFILE`/`SQLITE_CANTOPEN`,
+/// `SQLITE_IOERR`, `salt_read_failed`), key mismatches (`SQLITE_NOTADB`), or permission/symlink
+/// errors; only shreds genuinely incomplete directories past `CREATION_GRACE_MS` or verified
+/// structural corruption past `ORPHAN_TTL_MS`.
+fn should_shred_unopenable(dir: &Path, err: &str) -> bool {
+    if err == "private_file_missing" {
+        let missing_core = !dir.join("salt.bin").exists() || !dir.join("hot.db").exists();
+        return missing_core && is_older_than(dir, CREATION_GRACE_MS);
+    }
+    is_structural_corrupt_err(err) && is_older_than(dir, ORPHAN_TTL_MS)
 }
 
 fn is_older_than(path: &Path, ttl_ms: i64) -> bool {

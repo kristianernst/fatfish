@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -15,7 +15,9 @@ use super::detector::{
 };
 use super::hot::{HotEventInsert, HotFrameInsert, HotStore};
 use super::segment;
-use super::session::{BoundedSessionState, app_allowed, load_state};
+use super::session::{
+    BoundedSessionState, app_allowed_with_mono, load_state, now_mono_ms, session_remaining_ms,
+};
 use super::{
     MAX_PNG_BYTES, base64_decode, contains_secret_anywhere, decode_png_rgba, encode_stripped_png,
     is_keystroke_event, now_wall_ms,
@@ -204,6 +206,8 @@ fn is_busy_error(err: &str) -> bool {
 pub struct PipeRecorder<'a> {
     store: &'a HotStore,
     session_root: Option<PathBuf>,
+    session_cache: Option<(Option<SystemTime>, Option<BoundedSessionState>)>,
+    session_mono_cap: Option<(Instant, Duration)>,
     detector: VisualDetector,
     ring: PngPreClickRing,
     holdback: HoldbackBuffer,
@@ -225,6 +229,8 @@ impl<'a> PipeRecorder<'a> {
         Self {
             store,
             session_root: None,
+            session_cache: None,
+            session_mono_cap: None,
             detector: VisualDetector::default(),
             ring: PngPreClickRing::new(),
             holdback: HoldbackBuffer::new(holdback_ms),
@@ -291,28 +297,66 @@ impl<'a> PipeRecorder<'a> {
         self
     }
 
-    fn load_active_session(&self) -> Result<Option<BoundedSessionState>, String> {
+    fn refresh_session_state(&mut self) -> Result<Option<&BoundedSessionState>, String> {
         let Some(ref root) = self.session_root else {
             return Ok(None);
         };
-        let state = load_state(root)?;
+        let state_path = root.join("session-state.json");
+        let mtime = std::fs::symlink_metadata(&state_path)
+            .and_then(|m| m.modified())
+            .ok();
+        let needs_reload = match &self.session_cache {
+            Some((cached_mtime, _)) => *cached_mtime != mtime,
+            None => true,
+        };
+        if needs_reload {
+            let loaded = load_state(root)?;
+            self.session_cache = Some((mtime, loaded));
+        }
+        Ok(self.session_cache.as_ref().and_then(|(_, s)| s.as_ref()))
+    }
+
+    fn monotonic_cap_expired(&self) -> bool {
+        self.session_mono_cap
+            .is_some_and(|(started, budget)| started.elapsed() >= budget)
+    }
+
+    fn load_active_session(&mut self) -> Result<Option<BoundedSessionState>, String> {
+        if self.session_root.is_none() {
+            return Ok(None);
+        }
+        if self.monotonic_cap_expired() {
+            return Err("session_not_active".into());
+        }
         let now = now_wall_ms();
+        let mono = now_mono_ms();
+        let state = self.refresh_session_state()?.cloned();
         match state {
-            Some(s) if s.active && !s.paused && now < s.expires_at_ms => Ok(Some(s)),
+            Some(s) if s.active && !s.paused && session_remaining_ms(&s, now, mono) > 0 => {
+                if self.session_mono_cap.is_none() {
+                    let rem_ms = session_remaining_ms(&s, now, mono) as u64;
+                    self.session_mono_cap = Some((Instant::now(), Duration::from_millis(rem_ms)));
+                }
+                Ok(Some(s))
+            }
             _ => Err("session_not_active".into()),
         }
     }
 
-    fn check_session_app(&self, app: &str, bundle: &str) -> Result<bool, String> {
-        let Some(ref root) = self.session_root else {
+    fn check_session_app(&mut self, app: &str, bundle: &str) -> Result<bool, String> {
+        if self.session_root.is_none() {
             return Ok(true);
-        };
-        let Some(state) = load_state(root)? else {
+        }
+        if self.monotonic_cap_expired() {
+            return Ok(false);
+        }
+        let Some(state) = self.refresh_session_state()?.cloned() else {
             return Ok(false);
         };
         let now = now_wall_ms();
-        Ok(app_allowed(&state, app, now)
-            || (!bundle.is_empty() && app_allowed(&state, bundle, now)))
+        let mono = now_mono_ms();
+        Ok(app_allowed_with_mono(&state, app, now, mono)
+            || (!bundle.is_empty() && app_allowed_with_mono(&state, bundle, now, mono)))
     }
 
     pub fn run_stream<R: BufRead>(&mut self, mut reader: R) -> Result<RecordStats, String> {
@@ -434,6 +478,7 @@ impl<'a> PipeRecorder<'a> {
             .taint(taint.ts_ms, taint.window_ms, &taint.reason);
         self.purge_retry_batch(out.t0_ms, out.t1_ms);
         self.ring.purge_range(out.t0_ms, out.t1_ms);
+        self.detector.purge_range(out.t0_ms, out.t1_ms);
         self.retry_busy(|| self.store.taint_range(out.t0_ms, out.t1_ms))
     }
 
@@ -473,6 +518,17 @@ impl<'a> PipeRecorder<'a> {
         );
         if dirty_raw.len() > MAX_DETAIL_FIELD_BYTES {
             self.stats.oversize_drops += 1;
+            return Ok(());
+        }
+        if crate::appshot::redact::check_window_exclusion_with_app(
+            &msg.bundle,
+            &msg.app,
+            &msg.window_title,
+            false,
+        )
+        .is_some()
+        {
+            self.stats.secret_drops += 1;
             return Ok(());
         }
         self.last_ts_ms = self.last_ts_ms.max(ts_ms);
@@ -674,6 +730,17 @@ impl<'a> PipeRecorder<'a> {
             self.stats.oversize_drops += 1;
             return Ok(());
         }
+        if crate::appshot::redact::check_window_exclusion_with_app(
+            &msg.bundle,
+            &msg.app,
+            &msg.window_title,
+            false,
+        )
+        .is_some()
+        {
+            self.stats.secret_drops += 1;
+            return Ok(());
+        }
         self.last_ts_ms = self.last_ts_ms.max(msg.ts_ms);
         let _ = self.holdback.push_event(PendingEvent {
             ts_ms: msg.ts_ms,
@@ -758,6 +825,7 @@ impl<'a> PipeRecorder<'a> {
             let out = self.holdback.taint(msg.end_ms, win, "transcript_secret");
             self.purge_retry_batch(out.t0_ms, out.t1_ms);
             self.ring.purge_range(out.t0_ms, out.t1_ms);
+            self.detector.purge_range(out.t0_ms, out.t1_ms);
             self.retry_busy(|| self.store.taint_range(out.t0_ms, out.t1_ms))?;
             self.clear_rolling_utterance();
             return Ok(());
