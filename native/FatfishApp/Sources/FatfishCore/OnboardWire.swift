@@ -109,52 +109,6 @@ public enum OnboardWireMessage: Hashable, Sendable {
         return line
     }
 
-    /// Reads a line as record.rs does, with its defaults. Nil for what it counts as malformed.
-    public init?(line: Data) {
-        guard let wire = try? JSONDecoder().decode(Wire.self, from: line) else { return nil }
-        switch wire.type {
-        case "frame":
-            guard let tsMs = wire.tsMs, let png = wire.pngB64.flatMap({ Data(base64Encoded: $0) }) else { return nil }
-            var frame = Frame(tsMs: tsMs, png: png)
-            frame.trigger = wire.trigger ?? "visual"
-            frame.app = wire.app ?? ""
-            frame.bundle = wire.bundle ?? ""
-            frame.windowTitle = wire.windowTitle ?? ""
-            frame.url = wire.url ?? ""
-            frame.cursorX = wire.cursorX
-            frame.cursorY = wire.cursorY
-            frame.dirtyRect = wire.dirtyRect
-            frame.axDiff = wire.axDiff ?? ""
-            frame.axDelta = wire.axDelta ?? 0
-            frame.forceKeep = wire.forceKeep ?? false
-            frame.userPinned = wire.userPinned ?? false
-            self = .frame(frame)
-        case "event":
-            guard let tsMs = wire.tsMs, let kind = wire.kind else { return nil }
-            var event = Event(tsMs: tsMs, kind: kind)
-            event.app = wire.app ?? ""
-            event.bundle = wire.bundle ?? ""
-            event.windowTitle = wire.windowTitle ?? ""
-            event.url = wire.url ?? ""
-            event.x = wire.x
-            event.y = wire.y
-            event.detail = wire.detail ?? [:]
-            self = .event(event)
-        case "transcript_word":
-            guard let startMs = wire.startMs, let endMs = wire.endMs, let word = wire.word else { return nil }
-            self = .transcriptWord(startMs: startMs, endMs: endMs, word: word, confidence: wire.confidence ?? 0.95, pass: wire.pass ?? 1)
-        case "taint":
-            guard let tsMs = wire.tsMs else { return nil }
-            // The recorder keeps no reason, so one this app doesn't know is still a taint.
-            self = .taint(tsMs: tsMs, windowMs: wire.windowMs ?? Self.taintWindowMs, reason: wire.reason.flatMap(TaintReason.init) ?? .removed)
-        case "pin": self = .pin(tsMs: wire.tsMs, frameSeq: wire.frameSeq)
-        case "pause": self = .pause
-        case "resume": self = .resume
-        case "stop": self = .stop(tsMs: wire.tsMs)
-        default: return nil
-        }
-    }
-
     private var wire: Wire {
         switch self {
         case .frame(let frame):
@@ -230,7 +184,7 @@ public enum OnboardWireMessage: Hashable, Sendable {
     }
 
     /// Every field any message carries, under record.rs's names. A nil is left off the line.
-    private struct Wire: Codable {
+    private struct Wire: Encodable {
         var type: String
         var tsMs: Int64?
         var trigger: String?
@@ -287,21 +241,9 @@ public struct OnboardStart: Decodable, Hashable, Sendable {
         public let repo: String
         public let branch: String?
         public let dirtyFiles: [String]
-        public let recentCommits: [String]
-        public let recentContext2h: [String]
-        public let guess: String
-
-        private enum CodingKeys: String, CodingKey {
-            case repo, branch, dirtyFiles, recentCommits, guess
-            // What the decoder's snake-case conversion makes of `recent_context_2h`.
-            case recentContext2h = "recentContext2H"
-        }
     }
 
-    public let sessionUuid: String
     public let slug: String
-    public let mode: String
-    public let status: String
     public let initialGuess: Guess
 }
 
@@ -310,84 +252,35 @@ public struct OnboardStart: Decodable, Hashable, Sendable {
 public struct OnboardSessionStatus: Decodable, Hashable, Sendable {
     public let active: Bool
     public let paused: Bool
-    public let expired: Bool
-    public let sessionId: String?
-    public let durationSecs: Int
-    public let remainingSecs: Int
-    public let allowApps: [String]
-    public let autoPausedReason: String?
 }
 
-/// `onboard poll`: what the recorder stored after `cursor`, and what was said.
+/// `onboard poll`: the cursor and any turns recorded after it.
 public struct OnboardPoll: Decodable, Hashable, Sendable {
-    public struct Frame: Decodable, Hashable, Sendable {
-        public let seq: Int64
-        public let tsMs: Int64
-        public let trigger: String
-        public let app: String
-        public let windowTitle: String
-        public let width: Int
-        public let height: Int
-        public let tainted: Bool
-        public let userPinned: Bool
-    }
-
-    public struct Event: Decodable, Hashable, Sendable {
-        public let seq: Int64
-        public let tsMs: Int64
-        public let kind: String
-        public let app: String
-    }
-
-    public struct Word: Decodable, Hashable, Sendable {
-        public let seq: Int64
-        public let startMs: Int64
-        public let endMs: Int64
-        public let word: String
-        public let confidence: Double
-        public let pass: Int
-    }
-
     public struct Turn: Decodable, Hashable, Sendable {
         public let seq: Int64
-        public let tsMs: Int64
         /// `agent` or `human`.
         public let role: String
         public let text: String
     }
 
-    public let sessionUuid: String
-    public let slug: String
-    public let status: String
     public let cursor: Int64
-    public let frames: [Frame]
-    public let events: [Event]
-    public let transcriptWords: [Word]
     public let turns: [Turn]
 }
 
 /// `onboard say`.
 public struct OnboardSay: Decodable, Hashable, Sendable {
     public let seq: Int64
-    public let role: String
 }
 
 /// `onboard brief`.
 public struct OnboardBriefSaved: Decodable, Hashable, Sendable {
     public let slug: String
-    public let anchors: [String]
-    public let bytes: Int
 }
 
 /// `onboard confirm`: the brief is in the journal.
 public struct OnboardConfirm: Decodable, Hashable, Sendable {
     public struct Receipt: Decodable, Hashable, Sendable {
-        public let slug: String
         public let briefItemId: String
-        public let scenesCommitted: Int
-        public let framesCommitted: Int
-        public let anchorsLinked: Int
-        public let hotShredded: Bool
     }
 
     public let receipt: Receipt
@@ -395,25 +288,15 @@ public struct OnboardConfirm: Decodable, Hashable, Sendable {
 
 /// `onboard discard`: the draft and its frames are shredded.
 public struct OnboardDiscard: Decodable, Hashable, Sendable {
-    public struct Shred: Decodable, Hashable, Sendable {
-        public let sessionUuid: String
-        public let elapsedMs: Double
-        public let filesRemoved: Int
-    }
-
     public let slug: String
-    public let shred: Shred
 }
 
 /// What `onboard record` prints when its stdin closes: what it kept and what it refused.
 public struct OnboardRecordStats: Decodable, Hashable, Sendable {
     public let linesRead: Int
-    public let malformedLines: Int
     public let framesAccepted: Int
-    public let framesDroppedVisual: Int
     public let eventsAccepted: Int
     public let wordsAccepted: Int
-    public let audioChunksAccepted: Int
     public let keystrokeRejects: Int
     public let secretDrops: Int
     public let taintEvents: Int

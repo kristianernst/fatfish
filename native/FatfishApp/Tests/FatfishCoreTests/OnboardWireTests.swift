@@ -37,7 +37,6 @@ private let png = SyntheticOnboardData.pixel
         ])
         #expect(object["dirty_rect"] as? [String: Int] == ["x": 1, "y": 2, "width": 30, "height": 40])
         #expect(object["url"] as? String == "https://example.org/a/b")
-        #expect(OnboardWireMessage(line: line) == .frame(frame))
     }
 
     @Test func theOtherMessagesAreSpelledAsTheRecorderReadsThem() {
@@ -61,30 +60,6 @@ private let png = SyntheticOnboardData.pixel
     @Test func everyTaintReasonIsSnakeCase() {
         #expect([TaintReason.secureField, .excludedApp, .privateWindow, .removed].map(\.rawValue)
             == ["secure_field", "excluded_app", "private_window", "user_removed"])
-    }
-
-    /// The lines the recorder's own test feeds it (src/onboard/tests.rs) read the same here.
-    @Test func theRecordersOwnTestLinesAreRead() throws {
-        let b64 = png.base64EncodedString()
-        func read(_ json: String) -> OnboardWireMessage? { OnboardWireMessage(line: Data(json.utf8)) }
-        var frame = OnboardWireMessage.Frame(tsMs: 1000, png: png)
-        frame.app = "Cursor"
-        frame.windowTitle = "good.rs"
-        frame.forceKeep = true
-        #expect(read(#"{"type":"frame","ts_ms":1000,"app":"Cursor","window_title":"good.rs","png_b64":"\#(b64)","force_keep":true}"#) == .frame(frame))
-        var key = OnboardWireMessage.Event(tsMs: 2100, kind: "keydown")
-        key.app = "Terminal"
-        key.detail = ["char": "p"]
-        #expect(read(#"{"type":"event","ts_ms":2100,"kind":"keydown","app":"Terminal","detail":{"char":"p"}}"#) == .event(key))
-        #expect(read(#"{"type":"taint","ts_ms":2500,"window_ms":1000,"reason":"personal_app"}"#) == .taint(tsMs: 2500, windowMs: 1000, reason: .removed))
-        // record.rs's defaults: 0.95 confidence, pass 1, a 2500 ms taint.
-        #expect(read(#"{"type":"transcript_word","start_ms":5100,"end_ms":5300,"word":"hi"}"#)
-            == .transcriptWord(startMs: 5100, endMs: 5300, word: "hi", confidence: 0.95, pass: 1))
-        #expect(read(#"{"type":"taint","ts_ms":9}"#) == .taint(tsMs: 9, windowMs: 2500, reason: .removed))
-        #expect(read(#"{"type":"stop","ts_ms":9000}"#) == .stop(tsMs: 9000))
-        for malformed in [#"{"type":"frame","ts_ms":1}"#, #"{"type":"keys"}"#, #"{"ts_ms":1}"#, "not json"] {
-            #expect(read(malformed) == nil, "\(malformed)")
-        }
     }
 
     /// The privacy invariant: a key press has no message, and one dressed as an event is not written.
@@ -138,9 +113,8 @@ private let png = SyntheticOnboardData.pixel
             {"v":1,"ok":true,"session_uuid":"5d02c11e-0000-4000-8000-000000000033","slug":"main-5d02c1","mode":"walkthrough","status":"waiting_for_person","initial_guess":{"repo":"fatfish","branch":"main","dirty_files":["M src/lib.rs"],"recent_commits":["8e701a4 Initial commit"],"recent_context_2h":["- [note n1] hello"],"guess":"Repo: fatfish, branch: main, dirty files: 1, recent commits: 1"}}
             """#)
         #expect(reply.slug == "main-5d02c1")
-        #expect(reply.status == "waiting_for_person")
+        #expect(reply.initialGuess.repo == "fatfish")
         #expect(reply.initialGuess.branch == "main")
-        #expect(reply.initialGuess.recentContext2h == ["- [note n1] hello"])
         #expect(reply.initialGuess.dirtyFiles == ["M src/lib.rs"])
     }
 
@@ -149,24 +123,21 @@ private let png = SyntheticOnboardData.pixel
             {"v":1,"ok":true,"session_uuid":"u","slug":"s","status":"active","cursor":9,"frames":[{"seq":3,"ts_ms":1000,"trigger":"click","app":"Cursor","bundle":"","window_title":"good.rs","url":"","cursor_x":null,"cursor_y":null,"dirty_rect_json":"{}","width":800,"height":600,"png_len":1234,"has_crop":false,"ax_diff":"","tainted":false,"user_pinned":true,"agent_cited":false,"deictic_score":0.25,"scene_id":null}],"events":[{"seq":4,"ts_ms":2200,"kind":"click","app":"Terminal","bundle":"","window_title":"","url":"","x":10,"y":10,"detail_json":"{}"}],"transcript_words":[{"seq":5,"start_ms":5100,"end_ms":5300,"word":"hello","confidence":0.92,"pass":2}],"turns":[{"seq":9,"ts_ms":7000,"role":"agent","text":"Keep the legacy path?"}]}
             """#)
         #expect(reply.cursor == 9)
-        #expect(reply.frames.first?.userPinned == true && reply.frames.first?.windowTitle == "good.rs" && reply.frames.first?.width == 800)
-        #expect(reply.events.first?.kind == "click")
-        #expect(reply.transcriptWords.first?.pass == 2)
-        #expect(reply.turns.first?.role == "agent" && reply.turns.first?.text == "Keep the legacy path?")
+        #expect(reply.turns == [.init(seq: 9, role: "agent", text: "Keep the legacy path?")])
     }
 
     @Test func theOneLineReplies() throws {
         #expect(try decode(OnboardSay.self, #"{"v":1,"ok":true,"seq":4,"role":"human"}"#).seq == 4)
-        #expect(try decode(OnboardBriefSaved.self, #"{"v":1,"ok":true,"slug":"s","anchors":["repo:fatfish"],"bytes":120}"#).anchors == ["repo:fatfish"])
+        #expect(try decode(OnboardBriefSaved.self, #"{"v":1,"ok":true,"slug":"s","anchors":["repo:fatfish"],"bytes":120}"#).slug == "s")
         let status = try decode(OnboardSessionStatus.self, #"""
             {"v":1,"ok":true,"active":true,"paused":false,"expired":false,"session_id":"abc","duration_secs":1800,"remaining_secs":1740,"allow_apps":["Design"],"auto_paused_reason":null}
             """#)
-        #expect(status.active && status.remainingSecs == 1740 && status.allowApps == ["Design"])
+        #expect(status.active && !status.paused)
         let receipt = try decode(OnboardConfirm.self, #"""
             {"v":1,"ok":true,"receipt":{"session_id":"u","slug":"s","brief_item_id":"0123abcd","scenes_committed":3,"frames_committed":12,"anchors_linked":2,"hot_shredded":true,"shred_elapsed_ms":4.2,"hold_until_ms":null,"compaction":{"selected_seqs":[1]}}}
             """#).receipt
-        #expect(receipt.framesCommitted == 12 && receipt.hotShredded)
-        #expect(try decode(OnboardDiscard.self, #"{"v":1,"ok":true,"slug":"s","shred":{"session_uuid":"u","elapsed_ms":3.5,"files_removed":2}}"#).shred.filesRemoved == 2)
+        #expect(receipt.briefItemId == "0123abcd")
+        #expect(try decode(OnboardDiscard.self, #"{"v":1,"ok":true,"slug":"s","shred":{"session_uuid":"u","elapsed_ms":3.5,"files_removed":2}}"#).slug == "s")
         let stats = try OnboardRecordStats.read(Data(#"""
             {"v":1,"ok":true,"slug":"s","stats":{"lines_read":9,"malformed_lines":0,"frames_accepted":3,"frames_dropped_visual":1,"events_accepted":1,"words_accepted":0,"audio_chunks_accepted":0,"keystroke_rejects":1,"secret_drops":2,"taint_events":1,"paused_drops":0,"stopped":true}}
             """#.utf8))

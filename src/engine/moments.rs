@@ -45,6 +45,7 @@ struct ParsedHit<'a> {
 /// Adjacent items join the same moment when on the same local calendar day and
 /// within `<= 12 min` (or `<= 20 min` when sharing the moment's lead app/locator).
 /// Never fabricates fixed 15-minute clock buckets or raw feeder jargon.
+#[cfg(test)]
 pub fn group_moments(
     hits: &[Hit],
     now: OffsetDateTime,

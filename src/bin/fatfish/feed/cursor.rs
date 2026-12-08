@@ -6,12 +6,12 @@ use std::time::{Duration, SystemTime};
 
 use fatfish::engine::looks_secret;
 use fatfish::ids::Feeder;
-use serde_json::{Value, json};
+use serde_json::Value;
 use time::{
     Date, Month, OffsetDateTime, Time, UtcOffset, Weekday, format_description::well_known::Rfc3339,
 };
 
-use super::{DAYS, FeedGate, MAX_TEXT, clean, cut, home, rfc3339};
+use super::{DAYS, MAX_TEXT, SkipCounts, clean, cut, home, ingest_line, rfc3339};
 use crate::{Cli, Fail};
 
 /// Harness-injected `<user_query>` prefixes (CursorDump parser.rs INJECTED_QUERY_PREFIXES,
@@ -23,52 +23,6 @@ const CURSOR_INJECTED_QUERY_PREFIXES: &[&str] = &[
     "The background shell command",
     "Briefly inform the user about the task result",
 ];
-
-#[derive(Default, Debug, PartialEq)]
-struct CursorSkip {
-    unknown_role: usize,
-    unknown_shape: usize,
-    bad_timestamp: usize,
-    /// Birth older than the 30-day window: whole session (no parsed times), or
-    /// the leading untagged run before the first harness tag.
-    old_session: usize,
-}
-
-impl CursorSkip {
-    fn total(&self) -> usize {
-        self.unknown_role + self.unknown_shape + self.bad_timestamp + self.old_session
-    }
-
-    fn report(&self) {
-        let n = self.total();
-        if n == 0 {
-            return;
-        }
-        let s = if n == 1 { "" } else { "s" };
-        let label = if self.old_session == n {
-            "old session"
-        } else if self.bad_timestamp == n {
-            "bad timestamp"
-        } else {
-            "unknown shape"
-        };
-        eprintln!("skipped {n} line{s} ({label})");
-        let parts = [
-            ("unknown role", self.unknown_role),
-            ("unknown shape", self.unknown_shape),
-            ("bad timestamp", self.bad_timestamp),
-            ("old session", self.old_session),
-        ];
-        let detail: Vec<String> = parts
-            .into_iter()
-            .filter(|(_, c)| *c > 0)
-            .map(|(name, c)| format!("{c} {name}"))
-            .collect();
-        if detail.len() > 1 {
-            eprintln!("  ({})", detail.join(", "));
-        }
-    }
-}
 
 /// Inner text of the first `<tag>…</tag>` pair, if any.
 fn cursor_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
@@ -329,9 +283,9 @@ fn cursor_lines(
     file_mtime: OffsetDateTime,
     file_birth: Option<OffsetDateTime>,
     now: OffsetDateTime,
-) -> (Vec<String>, usize, CursorSkip) {
+) -> (Vec<String>, usize, SkipCounts) {
     let since = now - time::Duration::days(DAYS);
-    let (mut secret, mut skip) = (0, CursorSkip::default());
+    let (mut secret, mut skip) = (0, SkipCounts::default());
     let mut prompts: Vec<(CursorPrompt, bool)> = Vec::new();
     for raw in bytes.split(|b| *b == b'\n') {
         if raw.iter().all(|b| b.is_ascii_whitespace()) {
@@ -406,12 +360,15 @@ fn cursor_lines(
             secret += 1;
             continue;
         }
-        let reference = cut(&format!("{session_id}:{prompt_n}"), 200).to_owned();
-        lines.push(
-            json!({"v": 1, "feeder": "cursor", "text": prompt.text, "ref": reference,
-                "locator": locator, "captured": rfc3339(at.to_offset(UtcOffset::UTC))})
-            .to_string(),
-        );
+        let raw_ref = format!("{session_id}:{prompt_n}");
+        let captured = rfc3339(at.to_offset(UtcOffset::UTC));
+        lines.push(ingest_line(
+            "cursor",
+            &prompt.text,
+            cut(&raw_ref, 200),
+            locator,
+            Some(&captured),
+        ));
     }
     (lines, secret, skip)
 }
@@ -502,69 +459,53 @@ fn cursor_files(root: &Path) -> Vec<(PathBuf, String, String)> {
 
 impl Cli {
     pub(crate) fn feed_cursor(&self, wait: Duration) -> Result<u8, Fail> {
-        match self.args.words.as_slice() {
-            [] | [_] => {}
-            _ => {
-                return Err(Fail::Usage(
-                    "feed-cursor takes at most one folder. See fatfish feed-cursor --help".into(),
-                ));
-            }
-        };
-        let mut engine = match self.open_admitted_feed(Feeder::Cursor, wait)? {
-            FeedGate::Ready(engine) => engine,
-            FeedGate::Done(code) => return Ok(code),
-        };
-        let root = match self.args.words.as_slice() {
-            [] => cursor_projects_dir(),
-            [dir] => {
-                let path = PathBuf::from(dir);
-                // Accept CURSOR_CONFIG_DIR / ~/.cursor or its projects/ folder.
-                if path.join("projects").is_dir() {
-                    Some(path.join("projects"))
-                } else {
-                    Some(path)
+        self.feed_dir(
+            Feeder::Cursor,
+            "feed-cursor",
+            "No Cursor CLI transcripts found. Pass the folder, for example ~/.cursor/projects",
+            wait,
+            |arg| match arg {
+                None => cursor_projects_dir(),
+                Some(dir) => {
+                    let path = PathBuf::from(dir);
+                    // Accept CURSOR_CONFIG_DIR / ~/.cursor or its projects/ folder.
+                    Some(if path.join("projects").is_dir() {
+                        path.join("projects")
+                    } else {
+                        path
+                    })
                 }
-            }
-            _ => unreachable!(),
-        };
-        let Some(root) = root.filter(|root| root.is_dir()) else {
-            eprintln!(
-                "No Cursor CLI transcripts found. Pass the folder, for example ~/.cursor/projects"
-            );
-            return Ok(1);
-        };
-        let (mut lines, mut secret, mut skip) = (Vec::new(), 0, CursorSkip::default());
-        let now = OffsetDateTime::now_utc();
-        for (file, session_id, locator) in cursor_files(&root) {
-            let Ok(bytes) = fs::read(&file) else {
-                continue;
-            };
-            let meta = fs::metadata(&file).ok();
-            let system_to_odt = |st: SystemTime| {
-                let secs = st.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
-                OffsetDateTime::from_unix_timestamp(secs).ok()
-            };
-            let file_mtime = meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(system_to_odt)
-                .unwrap_or(now);
-            // Birth time (statx btime / macOS creation): gates mtime-only sessions.
-            let file_birth = meta
-                .as_ref()
-                .and_then(|m| m.created().ok())
-                .and_then(system_to_odt);
-            let (more, skipped, more_skip) =
-                cursor_lines(&bytes, &session_id, &locator, file_mtime, file_birth, now);
-            lines.extend(more);
-            secret += skipped;
-            skip.unknown_role += more_skip.unknown_role;
-            skip.unknown_shape += more_skip.unknown_shape;
-            skip.bad_timestamp += more_skip.bad_timestamp;
-            skip.old_session += more_skip.old_session;
-        }
-        skip.report();
-        self.feed_into(&mut engine, &lines, secret, "prompt")
+            },
+            |root, now| {
+                let (mut lines, mut secret, mut skip) = (Vec::new(), 0, SkipCounts::default());
+                let system_to_odt = |st: SystemTime| {
+                    let secs = st.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+                    OffsetDateTime::from_unix_timestamp(secs).ok()
+                };
+                for (file, session_id, locator) in cursor_files(root) {
+                    let Ok(bytes) = fs::read(&file) else {
+                        continue;
+                    };
+                    let meta = fs::metadata(&file).ok();
+                    let file_mtime = meta
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(system_to_odt)
+                        .unwrap_or(now);
+                    // Birth time (statx btime / macOS creation): gates mtime-only sessions.
+                    let file_birth = meta
+                        .as_ref()
+                        .and_then(|m| m.created().ok())
+                        .and_then(system_to_odt);
+                    let (more, skipped, more_skip) =
+                        cursor_lines(&bytes, &session_id, &locator, file_mtime, file_birth, now);
+                    lines.extend(more);
+                    secret += skipped;
+                    skip.add(more_skip);
+                }
+                (lines, secret, skip)
+            },
+        )
     }
 }
 

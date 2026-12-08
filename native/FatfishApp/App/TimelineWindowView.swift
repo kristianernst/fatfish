@@ -155,7 +155,7 @@ struct TimelineContent: View {
         Group {
             if model.showsTimelineSplit {
                 HStack(spacing: 0) {
-                    TimelineColumn(showsScopes: searchActive || model.isFiltered) {
+                    TimelineColumn(searchActive: searchActive) {
                         pane = .timeline
                         hasKeyboard = true
                     }
@@ -242,12 +242,12 @@ private struct TimelineColumn: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isSnapshot) private var isSnapshot
-    let showsScopes: Bool
+    let searchActive: Bool
     let takeKeyboard: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
-            if showsScopes { ScopeBar() }
+            if searchActive || model.isFiltered { ScopeBar() }
             if isSnapshot {
                 rows.fixedSize(horizontal: false, vertical: true).frame(minHeight: 0, maxHeight: .infinity, alignment: .top).clipped()
             } else {

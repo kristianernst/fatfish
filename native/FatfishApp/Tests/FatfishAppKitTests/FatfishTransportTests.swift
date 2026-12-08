@@ -237,6 +237,45 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
         #expect(fake.spawns == ["rpc"])
         await #expect(throws: FatfishError.self) { try await client.moments() }
     }
+
+    /// One-shot runs execute off the serial rpc executor, so a slow run cannot block rpc.
+    @Test func slowOneShotRunDoesNotBlockRPC() async throws {
+        let script = #"""
+            if [ "$1" = rpc ]; then
+              while IFS= read -r line; do
+                id=${line#*\"id\":}; id=${id%%[,\}]*}
+                printf '{"id":%s,"ok":true,"result":{}}\n' "$id"
+              done
+              exit 0
+            fi
+            sleep 0.35
+            printf 'ok\n'
+            """#
+        let fake = try FakeFatfish(script)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        defer { transport.shutdown() }
+        _ = try await transport.rpc(line(1), id: 1)
+
+        let clock = ContinuousClock()
+        async let slow: Data = transport.run(["show"], stdin: nil)
+        try await Task.sleep(for: .milliseconds(30))
+        let waited = try await clock.measure {
+            _ = try await transport.rpc(line(2), id: 2)
+        }
+        #expect(try await slow == Data("ok\n".utf8))
+        #expect(waited < .milliseconds(150))
+    }
+
+    /// Shutdown fails subsequent one-shot runs fast with `.busy`.
+    @Test func runAfterShutdownFailsFastWithBusy() async throws {
+        let fake = try FakeFatfish("printf 'ok\\n'")
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        transport.shutdown()
+        await #expect(throws: FatfishError.busy) { _ = try await transport.run(["status"], stdin: nil) }
+        #expect(fake.spawns.isEmpty)
+    }
 }
 
 @Suite struct SecureImageLoaderTests {

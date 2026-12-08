@@ -259,9 +259,9 @@ fn a_mid_batch_admit_fault_is_a_per_line_source_state_unreadable() {
     let home = Home::new();
     let mut engine = home.init();
     let note = |text: &str| format!(r#"{{"v":1,"feeder":"note","text":"{text}"}}"#);
-    // Line 1: outer admit + store's inner admit = 2 consent reads. Fail on the 3rd
-    // (line 2's outer admit), after the batch is already open.
-    engine.journal.inject_consent_read_fault_on(3);
+    // Each line reads consent once in `ingest`: fail on the 2nd read (line 2's
+    // admit), after line 1 has already opened the batch.
+    engine.journal.inject_consent_read_fault_on(2);
     let _ = take_ingest_diag();
     let batch = [note("keep_a"), note("drop_b"), note("keep_c")].join("\n");
     let statuses = engine.ingest(batch.as_bytes()).unwrap();
@@ -820,7 +820,11 @@ fn ingest_rejects_lines_by_code_and_stores_no_secret() {
     let secrets = [
         "-----BEGIN RSA PRIVATE KEY-----".to_owned(),
         "ghp_x".into(),
+        "ghu_x".into(),
+        "ghr_x".into(),
         "github_pat_x".into(),
+        format!("Bearer {}", long(20)),
+        format!("bearer {}", long(20)),
         format!("sk-{}", long(20)),
         "sk-ant-x".into(),
         format!("AKIA{}", "A".repeat(16)),

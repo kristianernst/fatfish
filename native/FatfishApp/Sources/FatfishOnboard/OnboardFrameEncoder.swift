@@ -26,7 +26,7 @@ public enum OnboardFrameEncoder {
                 data: nil, width: size.width, height: size.height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
         else { return nil }
-        context.interpolationQuality = .high
+        context.interpolationQuality = (size.width == image.width && size.height == image.height) ? .none : .high
         context.draw(image, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
         let data = NSMutableData()
         guard let plain = context.makeImage(),

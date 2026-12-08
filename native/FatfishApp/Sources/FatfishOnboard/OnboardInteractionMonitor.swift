@@ -35,6 +35,17 @@ public final class OnboardInteractionMonitor {
         let identity: AppIdentity
     }
 
+    private struct BrowserSnapshot: Sendable {
+        let pid: pid_t
+        let bundleID: String
+        let name: String
+    }
+
+    private struct SharedSnapshots: Sendable {
+        let targets: [TargetSnapshot]
+        let browsers: [BrowserSnapshot]
+    }
+
     /// Browsers shared whole. A private window of one is in the frame even behind another window,
     /// so while one is open nothing is captured.
     public var sharedBrowsers: Set<String> = []
@@ -146,14 +157,23 @@ public final class OnboardInteractionMonitor {
     }
 
     private func evaluateFront(reobserve: Bool) {
-        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else {
-            if reobserve, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        guard let app = frontApp, app.processIdentifier != getpid() else {
+            let generation = bumpGeneration()
+            if reobserve, frontApp?.processIdentifier == getpid() {
+                front = (AppIdentity(name: ""), nil)
+            }
+            guard AXIsProcessTrusted() else {
+                applyGate(.blocked(.secureField, app: ""), moved: false)
+                return
+            }
+            let shared = sharedSnapshots()
+            if reobserve, frontApp?.processIdentifier == getpid() {
                 // While fatfish.app is frontmost (e.g. typing into OnboardView beside a shared window),
                 // keep observing and evaluating the shared target PID(s) and shared browsers.
-                front = (AppIdentity(name: ""), nil)
-                observeSharedTargets()
+                observeSharedTargets(shared)
             }
-            readSharedTargets(generation: bumpGeneration())
+            readSharedTargets(shared, generation: generation)
             return
         }
         let identity = AppIdentity(name: app.localizedName ?? "", bundleID: app.bundleIdentifier)
@@ -163,66 +183,68 @@ public final class OnboardInteractionMonitor {
             decide(identity, windowTitle: nil, secureFieldFocused: false, sharedBlock: nil, recordFront: true)
             return
         }
+        let generation = bumpGeneration()
+        guard AXIsProcessTrusted() else {
+            // Accessibility was taken away: a password field can no longer be seen coming, so the gate shuts.
+            decide(identity, windowTitle: nil, secureFieldFocused: true, sharedBlock: nil, recordFront: true)
+            return
+        }
+        let shared = sharedSnapshots()
         if reobserve {
-            observeSharedTargets(including: app.processIdentifier)
+            observeSharedTargets(shared, including: app.processIdentifier)
         }
-        read(identity, pid: app.processIdentifier)
+        read(identity, pid: app.processIdentifier, shared: shared, generation: generation)
     }
 
-    private func sharedBrowserSnapshots() -> [(pid: pid_t, bundleID: String, name: String)] {
-        var result: [(pid: pid_t, bundleID: String, name: String)] = []
-        var seen: Set<pid_t> = []
-        for app in NSWorkspace.shared.runningApplications {
-            guard let bundleID = app.bundleIdentifier, sharedBrowsers.contains(bundleID) else { continue }
-            if seen.insert(app.processIdentifier).inserted {
-                result.append((pid: app.processIdentifier, bundleID: bundleID, name: app.localizedName ?? ""))
-            }
-        }
-        if let pid = sharedTargetPID, let app = NSRunningApplication(processIdentifier: pid),
-            let bundleID = app.bundleIdentifier, WindowExclusion.isBrowserBundle(bundleID),
-            seen.insert(pid).inserted
-        {
-            result.append((pid: pid, bundleID: bundleID, name: app.localizedName ?? ""))
-        }
-        return result
-    }
-
-    private func sharedTargetSnapshots() -> [TargetSnapshot] {
+    private func sharedSnapshots() -> SharedSnapshots {
         var targets: [TargetSnapshot] = []
-        var seen: Set<pid_t> = []
-        if let pid = sharedTargetPID, let app = NSRunningApplication(processIdentifier: pid) {
-            seen.insert(pid)
+        var seenTargets: Set<pid_t> = []
+        var browsers: [BrowserSnapshot] = []
+        var seenBrowsers: Set<pid_t> = []
+        let selfPID = getpid()
+
+        let targetApp = sharedTargetPID.flatMap { NSRunningApplication(processIdentifier: $0) }
+        if let pid = sharedTargetPID, let app = targetApp {
+            seenTargets.insert(pid)
             targets.append(TargetSnapshot(pid: pid, identity: AppIdentity(name: app.localizedName ?? "", bundleID: app.bundleIdentifier)))
         }
-        for app in NSWorkspace.shared.runningApplications {
-            guard let bundleID = app.bundleIdentifier, sharedBundleIDs.contains(bundleID) else { continue }
-            guard app.processIdentifier != getpid(), seen.insert(app.processIdentifier).inserted else { continue }
-            targets.append(TargetSnapshot(pid: app.processIdentifier, identity: AppIdentity(name: app.localizedName ?? "", bundleID: bundleID)))
+
+        if !sharedBundleIDs.isEmpty || !sharedBrowsers.isEmpty {
+            for app in NSWorkspace.shared.runningApplications {
+                guard let bundleID = app.bundleIdentifier else { continue }
+                let pid = app.processIdentifier
+                if sharedBrowsers.contains(bundleID), seenBrowsers.insert(pid).inserted {
+                    browsers.append(BrowserSnapshot(pid: pid, bundleID: bundleID, name: app.localizedName ?? ""))
+                }
+                if sharedBundleIDs.contains(bundleID), pid != selfPID, seenTargets.insert(pid).inserted {
+                    targets.append(TargetSnapshot(pid: pid, identity: AppIdentity(name: app.localizedName ?? "", bundleID: bundleID)))
+                }
+            }
         }
-        return targets
+
+        if let pid = sharedTargetPID, let app = targetApp,
+            let bundleID = app.bundleIdentifier, WindowExclusion.isBrowserBundle(bundleID),
+            seenBrowsers.insert(pid).inserted
+        {
+            browsers.append(BrowserSnapshot(pid: pid, bundleID: bundleID, name: app.localizedName ?? ""))
+        }
+        return SharedSnapshots(targets: targets, browsers: browsers)
     }
 
-    private func observeSharedTargets(including extraPID: pid_t? = nil) {
-        guard AXIsProcessTrusted() else { return }
+    private func observeSharedTargets(_ shared: SharedSnapshots, including extraPID: pid_t? = nil) {
         var pids: Set<pid_t> = []
         if let extraPID { pids.insert(extraPID) }
-        for target in sharedTargetSnapshots() { pids.insert(target.pid) }
-        for browser in sharedBrowserSnapshots() { pids.insert(browser.pid) }
+        for target in shared.targets { pids.insert(target.pid) }
+        for browser in shared.browsers { pids.insert(browser.pid) }
         for pid in pids { observe(pid) }
     }
 
     /// Evaluates shared target windows & shared browsers when `fatfish.app` itself is frontmost.
-    private func readSharedTargets(generation: Int) {
-        guard AXIsProcessTrusted() else {
-            applyGate(.blocked(.secureField, app: ""), moved: false)
-            return
-        }
-        let targets = sharedTargetSnapshots()
-        let browsers = sharedBrowserSnapshots()
+    private func readSharedTargets(_ shared: SharedSnapshots, generation: Int) {
         axQueue.async { [weak self] in
             guard let self, self.latestGeneration.withLock({ $0 }) == generation else { return }
             let resolved = Self.evaluateSharedContext(
-                targets: targets, browsers: browsers, skipFocusPID: nil
+                targets: shared.targets, browsers: shared.browsers, skipFocusPID: nil
             ) { self.latestGeneration.withLock({ $0 }) == generation }
             guard let resolved else { return }
             DispatchQueue.main.async {
@@ -236,21 +258,13 @@ public final class OnboardInteractionMonitor {
 
     /// Reads the focus and window titles of the frontmost app AND all shared targets/browsers
     /// on a dedicated serial AX queue, skipping stale bursts.
-    private func read(_ identity: AppIdentity, pid: pid_t) {
-        let generation = bumpGeneration()
-        guard AXIsProcessTrusted() else {
-            // Accessibility was taken away: a password field can no longer be seen coming, so the gate shuts.
-            decide(identity, windowTitle: nil, secureFieldFocused: true, sharedBlock: nil, recordFront: true)
-            return
-        }
-        let targets = sharedTargetSnapshots()
-        let browsers = sharedBrowserSnapshots()
+    private func read(_ identity: AppIdentity, pid: pid_t, shared: SharedSnapshots, generation: Int) {
         axQueue.async { [weak self] in
             guard let self, self.latestGeneration.withLock({ $0 }) == generation else { return }
             let focus = Self.focus(of: pid)
             guard self.latestGeneration.withLock({ $0 }) == generation else { return }
             let sharedGate = Self.evaluateSharedContext(
-                targets: targets, browsers: browsers, skipFocusPID: pid
+                targets: shared.targets, browsers: shared.browsers, skipFocusPID: pid
             ) { self.latestGeneration.withLock({ $0 }) == generation }
             guard let sharedGate else { return }
             let sharedBlock: ShareGate? = sharedGate.isOpen ? nil : sharedGate
@@ -292,7 +306,7 @@ public final class OnboardInteractionMonitor {
     /// app is frontmost). Returns nil if superseded (`stillCurrent()` becomes false).
     private nonisolated static func evaluateSharedContext(
         targets: [TargetSnapshot],
-        browsers: [(pid: pid_t, bundleID: String, name: String)],
+        browsers: [BrowserSnapshot],
         skipFocusPID: pid_t?,
         stillCurrent: () -> Bool
     ) -> ShareGate? {

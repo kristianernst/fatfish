@@ -140,27 +140,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Dismisses non-blocking sheets (Settings / New note) before terminating so neither `⌘Q`,
     /// the menu bar Quit item, nor System Settings' "Quit & Reopen" ever plays a modal error beep.
-    func quitApp() {
+    @discardableResult
+    private func requestQuit() -> Bool {
         guard model.onboard.mayQuit() else {
             model.isShowingOnboard = true
             showTimeline()
-            return
+            return false
         }
         model.sheet = nil
         RelaunchHelper.dismissModalSheets(in: NSApp.windows)
         NSApp.terminate(nil)
+        return true
+    }
+
+    func quitApp() {
+        requestQuit()
     }
 
     @objc private func handleQuitAppleEvent(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
-        guard model.onboard.mayQuit() else {
-            model.isShowingOnboard = true
-            showTimeline()
+        if !requestQuit() {
             reply.setParam(NSAppleEventDescriptor(int32: Int32(userCanceledErr)), forKeyword: AEKeyword(keyErrorNumber))
-            return
         }
-        model.sheet = nil
-        RelaunchHelper.dismissModalSheets(in: NSApp.windows)
-        NSApp.terminate(nil)
     }
 
     func openSettings(_ tab: AppModel.SettingsTab = .sources) {
@@ -329,6 +329,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// Constructs the real timeline `NSWindow` shared by `TimelineWindowController` and `QACapture`
+/// so QA invariants always exercise the exact production window configuration.
+@MainActor
+func makeTimelineWindow(model: AppModel) -> (window: NSWindow, sizingOptions: NSHostingSizingOptions) {
+    let hosting = NSHostingController(rootView: TimelineWindowView().environment(model))
+    // Keep NSWindow's explicit default content size (1080x720) rather than letting SwiftUI's
+    // minSize shrink the initial window down to ~800pt.
+    hosting.sizingOptions = []
+    let window = NSWindow(contentViewController: hosting)
+    window.title = "fatfish"
+    window.titleVisibility = .hidden
+    window.setContentSize(Metric.window)
+    window.minSize = Metric.minWindow
+    window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+    window.toolbarStyle = .unified
+    // Clear, so the behind-window vibrancy WindowBackdrop paints shows the desktop through.
+    // WindowBackdrop paints the solid canvas itself under Reduce Transparency or Increase Contrast.
+    window.isOpaque = false
+    window.backgroundColor = .clear
+    // Swift ARC owns the window via TimelineWindowController; false prevents unbalanced autorelease.
+    window.isReleasedWhenClosed = false
+    return (window, hosting.sizingOptions)
+}
+
 /// On-demand AppKit window controller hosting `TimelineWindowView`. Tears down the window,
 /// `NSHostingController`, toolbar, and backing buffers completely on close so menu-bar idle
 /// `phys_footprint` drops cleanly.
@@ -338,23 +362,7 @@ private final class TimelineWindowController: NSWindowController, NSWindowDelega
 
     init(model: AppModel, onClose: @escaping () -> Void) {
         self.onClose = onClose
-        let hosting = NSHostingController(rootView: TimelineWindowView().environment(model))
-        // Keep NSWindow's explicit default content size (1080x720) rather than letting SwiftUI's
-        // minSize shrink the initial window down to ~800pt.
-        hosting.sizingOptions = []
-        let window = NSWindow(contentViewController: hosting)
-        window.title = "fatfish"
-        window.titleVisibility = .hidden
-        window.setContentSize(Metric.window)
-        window.minSize = Metric.minWindow
-        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
-        window.toolbarStyle = .unified
-        // Clear, so the behind-window vibrancy WindowBackdrop paints shows the desktop through.
-        // WindowBackdrop paints the solid canvas itself under Reduce Transparency or Increase Contrast.
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        // Swift ARC owns the window via TimelineWindowController; false prevents unbalanced autorelease.
-        window.isReleasedWhenClosed = false
+        let (window, _) = makeTimelineWindow(model: model)
         window.center()
         super.init(window: window)
         window.delegate = self

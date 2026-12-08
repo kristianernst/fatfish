@@ -208,7 +208,7 @@ fn format(at: OffsetDateTime) -> String {
 }
 
 fn feeder(name: &str) -> Result<Feeder, Error> {
-    serde_json::from_value(serde_json::json!(name)).map_err(|_| Error {
+    Feeder::parse(name).ok_or_else(|| Error {
         feeder: Some(name.to_owned()),
         ..Error::of("journal_gap_feeder_unknown")
     })

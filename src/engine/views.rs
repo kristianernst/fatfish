@@ -218,25 +218,31 @@ pub(super) fn surface_one_hop_onboard_briefs(
     if !filter.feeders.is_empty() && !filter.feeders.contains(&Feeder::Note) {
         return Ok(BTreeMap::new());
     }
-    let existing_ids: BTreeSet<String> = records
-        .iter()
-        .filter_map(|r| r.envelope["observation_id"].as_str().map(str::to_owned))
-        .collect();
-    let cand_ids: Vec<&str> = existing_ids.iter().map(String::as_str).collect();
-    let cand_locators: Vec<String> = records
-        .iter()
-        .filter_map(|r| r.envelope["item"]["locator"].as_str().map(str::to_owned))
-        .collect();
-    let loc_refs: Vec<&str> = cand_locators.iter().map(String::as_str).collect();
-    let matched =
-        crate::onboard::compact::lookup_one_hop_briefs(journal, words, &cand_ids, &loc_refs)?;
-    let mut boosts = BTreeMap::new();
-    let ws = agents();
-    for (brief_id, count) in matched {
-        boosts.insert(brief_id.clone(), count);
-        if existing_ids.contains(&brief_id) {
-            continue;
+    let (boosts, missing_ids) = {
+        let existing_ids: BTreeSet<&str> = records
+            .iter()
+            .filter_map(|r| r.envelope["observation_id"].as_str())
+            .collect();
+        let cand_ids: Vec<&str> = existing_ids.iter().copied().collect();
+        let cand_locators: BTreeSet<&str> = records
+            .iter()
+            .filter_map(|r| r.envelope["item"]["locator"].as_str())
+            .collect();
+        let loc_refs: Vec<&str> = cand_locators.iter().copied().collect();
+        let matched =
+            crate::onboard::compact::lookup_one_hop_briefs(journal, words, &cand_ids, &loc_refs)?;
+        let mut boosts = BTreeMap::new();
+        let mut missing_ids = Vec::new();
+        for (brief_id, count) in matched {
+            if !existing_ids.contains(brief_id.as_str()) {
+                missing_ids.push(brief_id.clone());
+            }
+            boosts.insert(brief_id, count);
         }
+        (boosts, missing_ids)
+    };
+    let ws = agents();
+    for brief_id in missing_ids {
         if let Some(record) = journal.item(&ws, &brief_id)? {
             let within_since = match filter.since.as_deref() {
                 Some(since) => record.envelope["time"]["wall_start"]
