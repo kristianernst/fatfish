@@ -7,7 +7,7 @@
 //! window captures or high bigram overlap), Leskovec–Krause 2-pass monotone
 //! submodular knapsack greedy packing (`max(unit-gain, gain/cost)` over
 //! facility-location token/bigram coverage) selects diverse, high-relevance
-//! bullets in O(K^2) (< 0.20 ms for K <= 100) without ML.
+//! bullets in O(K^2) without ML.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -190,18 +190,59 @@ fn needs_submodular(unique: &[(&Item<'_>, String)]) -> bool {
     if unique.iter().any(|(item, _)| item.feeder == Feeder::Window) {
         return true;
     }
-    let bigrams: Vec<Vec<u64>> = unique
-        .iter()
-        .map(|(_, snippet)| bigram_hashes(snippet))
-        .collect();
-    for i in 0..bigrams.len() {
-        for j in (i + 1)..bigrams.len() {
-            if jaccard(&bigrams[i], &bigrams[j]) >= NEAR_DUP_BIGRAM_JACCARD {
-                return true;
+    let k = unique.len();
+    let (lengths, inter) = pairwise_intersections(unique, false);
+    for i in 0..k {
+        let row_off = i * k;
+        for j in (i + 1)..k {
+            let ov = inter[row_off + j];
+            if ov > 0 {
+                let union = lengths[i] + lengths[j] - ov;
+                if (ov as f64) / (union as f64) >= NEAR_DUP_BIGRAM_JACCARD {
+                    return true;
+                }
             }
         }
     }
     false
+}
+
+/// Computes per-document feature counts and upper-triangular K x K intersection
+/// counts via sorted inverted postings (zero per-document Vec/HashMap allocs).
+fn pairwise_intersections(
+    unique: &[(&Item<'_>, String)],
+    include_unigrams: bool,
+) -> (Vec<u32>, Vec<u32>) {
+    let k = unique.len();
+    let mut lengths = vec![0u32; k];
+    let mut postings: Vec<(u64, u32)> = Vec::with_capacity(k * 32);
+    let mut scratch = Vec::with_capacity(64);
+    for (doc, (_, snippet)) in unique.iter().enumerate() {
+        token_hashes_into(snippet, include_unigrams, &mut scratch);
+        lengths[doc] = scratch.len() as u32;
+        for &h in &scratch {
+            postings.push((h, doc as u32));
+        }
+    }
+    postings.sort_unstable();
+
+    let mut inter = vec![0u32; k * k];
+    let mut p = 0;
+    while p < postings.len() {
+        let h = postings[p].0;
+        let start = p;
+        while p < postings.len() && postings[p].0 == h {
+            p += 1;
+        }
+        let run = &postings[start..p];
+        for a_idx in 0..run.len() {
+            let row_off = (run[a_idx].1 as usize) * k;
+            for b_item in &run[a_idx + 1..] {
+                inter[row_off + (b_item.1 as usize)] += 1;
+            }
+        }
+    }
+    (lengths, inter)
 }
 
 /// Strict rank-order prefix packing when all candidates are already distinct.
@@ -266,34 +307,7 @@ fn pack_submodular(
     let costs: Vec<isize> = lines.iter().map(|line| line.len() as isize + 1).collect();
 
     // Build exact Jaccard similarity matrix via sorted inverted postings (zero HashMap/String allocs).
-    let mut lengths = vec![0u32; k];
-    let mut postings: Vec<(u64, u16)> = Vec::with_capacity(k * 32);
-    let mut scratch = Vec::with_capacity(64);
-    for (doc, (_, snippet)) in unique.iter().enumerate() {
-        feature_hashes_into(snippet, &mut scratch);
-        lengths[doc] = scratch.len() as u32;
-        for &h in &scratch {
-            postings.push((h, doc as u16));
-        }
-    }
-    postings.sort_unstable();
-
-    let mut inter = vec![0u32; k * k];
-    let mut p = 0;
-    while p < postings.len() {
-        let h = postings[p].0;
-        let start = p;
-        while p < postings.len() && postings[p].0 == h {
-            p += 1;
-        }
-        let run = &postings[start..p];
-        for a_idx in 0..run.len() {
-            let row_off = (run[a_idx].1 as usize) * k;
-            for b_item in &run[a_idx + 1..] {
-                inter[row_off + (b_item.1 as usize)] += 1;
-            }
-        }
-    }
+    let (lengths, inter) = pairwise_intersections(unique, true);
 
     let mut sim = vec![0.0f32; k * k];
     for i in 0..k {
@@ -466,12 +480,24 @@ fn pack_submodular(
 
 fn fnv1a_chars(tag: u8, a: &str, b: Option<&str>) -> u64 {
     fn feed(hash: &mut u64, s: &str) {
+        if s.is_ascii() {
+            for &byte in s.as_bytes() {
+                *hash ^= u64::from(byte.to_ascii_lowercase());
+                *hash = hash.wrapping_mul(0x100000001b3);
+            }
+            return;
+        }
         for ch in s.chars() {
-            for low in ch.to_lowercase() {
-                let mut buf = [0u8; 4];
-                for &byte in low.encode_utf8(&mut buf).as_bytes() {
-                    *hash ^= u64::from(byte);
-                    *hash = hash.wrapping_mul(0x100000001b3);
+            if ch.is_ascii() {
+                *hash ^= u64::from((ch as u8).to_ascii_lowercase());
+                *hash = hash.wrapping_mul(0x100000001b3);
+            } else {
+                for low in ch.to_lowercase() {
+                    let mut buf = [0u8; 4];
+                    for &byte in low.encode_utf8(&mut buf).as_bytes() {
+                        *hash ^= u64::from(byte);
+                        *hash = hash.wrapping_mul(0x100000001b3);
+                    }
                 }
             }
         }
@@ -493,11 +519,16 @@ fn fnv1a_char_pair(tag: u8, c1: char, c2: char) -> u64 {
     hash ^= u64::from(tag);
     hash = hash.wrapping_mul(0x100000001b3);
     for ch in [c1, c2] {
-        for low in ch.to_lowercase() {
-            let mut buf = [0u8; 4];
-            for &byte in low.encode_utf8(&mut buf).as_bytes() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x100000001b3);
+        if ch.is_ascii() {
+            hash ^= u64::from((ch as u8).to_ascii_lowercase());
+            hash = hash.wrapping_mul(0x100000001b3);
+        } else {
+            for low in ch.to_lowercase() {
+                let mut buf = [0u8; 4];
+                for &byte in low.encode_utf8(&mut buf).as_bytes() {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
             }
         }
         hash ^= 0xfe;
@@ -525,71 +556,62 @@ fn push_non_ascii_char_bigrams(word: &str, out: &mut Vec<u64>) {
     }
 }
 
-fn bigram_hashes(text: &str) -> Vec<u64> {
-    let mut words = text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty());
-    let mut hashes = Vec::new();
-    let Some(mut prev) = words.next() else {
-        return hashes;
-    };
-    push_non_ascii_char_bigrams(prev, &mut hashes);
-    let mut saw_pair = false;
-    for next in words {
-        hashes.push(fnv1a_chars(b'b', prev, Some(next)));
-        push_non_ascii_char_bigrams(next, &mut hashes);
-        prev = next;
-        saw_pair = true;
-    }
-    if !saw_pair && hashes.is_empty() {
-        hashes.push(fnv1a_chars(b'u', prev, None));
-    }
-    hashes.sort_unstable();
-    hashes.dedup();
-    hashes
-}
-
-fn feature_hashes_into(text: &str, out: &mut Vec<u64>) {
+/// Extracts sorted, deduplicated token hashes into `out`.
+/// Always emits word bigrams (`b`) and non-ASCII character bigrams (`c`).
+/// When `include_unigrams` is true, also emits every word unigram (`u`); when false,
+/// falls back to a single unigram (`u`) only when a single word produced no other hash.
+fn token_hashes_into(text: &str, include_unigrams: bool, out: &mut Vec<u64>) {
     out.clear();
     let mut prev: Option<&str> = None;
-    for w in text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-    {
-        out.push(fnv1a_chars(b'u', w, None));
-        push_non_ascii_char_bigrams(w, out);
-        if let Some(p) = prev {
-            out.push(fnv1a_chars(b'b', p, Some(w)));
+    let mut saw_pair = false;
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if start < i {
+                let w = &text[start..i];
+                if include_unigrams {
+                    out.push(fnv1a_chars(b'u', w, None));
+                }
+                if let Some(p) = prev {
+                    out.push(fnv1a_chars(b'b', p, Some(w)));
+                    saw_pair = true;
+                }
+                prev = Some(w);
+            }
         }
-        prev = Some(w);
+    } else {
+        for w in text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+        {
+            if include_unigrams {
+                out.push(fnv1a_chars(b'u', w, None));
+            }
+            push_non_ascii_char_bigrams(w, out);
+            if let Some(p) = prev {
+                out.push(fnv1a_chars(b'b', p, Some(w)));
+                saw_pair = true;
+            }
+            prev = Some(w);
+        }
+    }
+    if !include_unigrams
+        && !saw_pair
+        && out.is_empty()
+        && let Some(only) = prev
+    {
+        out.push(fnv1a_chars(b'u', only, None));
     }
     out.sort_unstable();
     out.dedup();
-}
-
-/// Exact Jaccard similarity on sorted, deduplicated hash sets in O(|a| + |b|).
-fn jaccard(a: &[u64], b: &[u64]) -> f64 {
-    if a.is_empty() && b.is_empty() {
-        return 0.0;
-    }
-    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                inter += 1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    let union = a.len() + b.len() - inter;
-    if union == 0 {
-        0.0
-    } else {
-        inter as f64 / union as f64
-    }
 }
 
 /// A commit's short sha, a note's ref cut to 24 bytes, else the item id's start.
@@ -1446,20 +1468,7 @@ mod tests {
                 has_image: false,
             })
             .collect();
-        for _ in 0..5 {
-            let _ = pack(&[], Some("1d"), &items, true, false, 800);
-        }
-        let t0 = std::time::Instant::now();
-        let mut out = String::new();
-        for _ in 0..50 {
-            out = pack(&[], Some("1d"), &items, true, false, 800);
-        }
-        let avg_us = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
-        eprintln!(
-            "H5 submodular pack K=100 budget=800: {avg_us:.1} us ({:.3} ms, {} bytes)",
-            avg_us / 1000.0,
-            out.len()
-        );
+        let out = pack(&[], Some("1d"), &items, true, false, 800);
         assert!(out.len() <= 800 * 4);
     }
 }
