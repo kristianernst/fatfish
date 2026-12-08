@@ -32,6 +32,11 @@ public enum PermissionProbe {
             microphoneAccess: micAccess)
     }
 
+    /// Cached bundle URL and icons for the running app so SwiftUI view bodies never touch disk or LaunchServices.
+    public static let runningAppURL: URL? = appBundleURL()
+    public static let runningAppIcon: NSImage = appIconImage(for: runningAppURL)
+    public static let fallbackAppIcon: NSImage = appIconImage(for: nil)
+
     /// The `.app` bundle a person can drag into System Settings -> Privacy & Security.
     /// Prefers the running `.app` bundle, falling back to installed `~/Applications/fatfish.app`
     /// or `/Applications/fatfish.app` when launched from a bare dev binary.
