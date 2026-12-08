@@ -1420,7 +1420,7 @@ impl Engine {
         }
         let key = read_key(paths)?;
         let mut validated_workspace = false;
-        journal::backfill_installed_with(&journal::model_dir(&paths.key), || {
+        journal::backfill_installed_with(&journal::model_dir(&paths.key), wait, || {
             let journal = open_waiting(paths, &key, &clock, wait)?;
             if !validated_workspace {
                 if journal.workspaces()?.iter().any(|w| w != WORKSPACE) {

@@ -426,6 +426,109 @@ impl Journal {
         self.embed.borrow().encoder.is_some()
     }
 
+    /// Temporarily releases `writer.lock` while an encoder runs during `backfill_batches`,
+    /// keeping SQLCipher and its page/statement caches warm without blocking writers.
+    #[cfg(any(feature = "embed-ort", test))]
+    pub(super) fn release_writer_lock(&mut self) {
+        debug_assert!(
+            self.db.is_autocommit(),
+            "cannot release writer.lock inside an open transaction"
+        );
+        self._lock = None;
+    }
+
+    /// Re-acquires the exclusive `writer.lock` with jittered backoff up to `wait`.
+    #[cfg(any(feature = "embed-ort", test))]
+    pub(super) fn acquire_writer_lock_waiting(
+        &mut self,
+        wait: std::time::Duration,
+    ) -> Result<(), String> {
+        if self._lock.is_some() {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let mut delay = std::time::Duration::from_millis(5);
+        loop {
+            match WriterLock::take(&self.directory, false) {
+                Ok(lock) => {
+                    self._lock = Some(lock);
+                    return Ok(());
+                }
+                Err(code)
+                    if code == "journal_writer_already_open" && start.elapsed() + delay <= wait =>
+                {
+                    let mut jitter = [0u8];
+                    let _ = crate::storage::host::fill_random(&mut jitter);
+                    std::thread::sleep(delay + delay * u32::from(jitter[0]) / 512);
+                    delay = (delay * 2).min(std::time::Duration::from_millis(50));
+                }
+                Err(code) => return Err(code),
+            }
+        }
+    }
+
+    /// Captures `(dev, ino, data_version, schema_version)` of `journal.db` so a single-open
+    /// backfill can detect external writes or file replacement across unlocked intervals.
+    #[cfg(any(feature = "embed-ort", test))]
+    pub(super) fn db_state_stamp(&self) -> Result<(u64, u64, i64, i64), String> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(self.directory.join("journal.db"))
+            .map_err(|_| "journal_missing_no_reset")?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("journal_missing_no_reset".into());
+        }
+        let (dv, sv) = db_versions(&self.db)?;
+        Ok((meta.dev(), meta.ino(), dv, sv))
+    }
+
+    /// Re-synchronizes a writer `Journal` after re-acquiring `writer.lock`. Returns `Ok(false)`
+    /// if `journal.db` was replaced (new inode/dev) so the caller can drop and reopen cleanly.
+    #[cfg(any(feature = "embed-ort", test))]
+    pub(super) fn sync_writer_after_unlock(
+        &self,
+        expected_dev: u64,
+        expected_ino: u64,
+        last_data_version: &mut i64,
+        last_schema_version: &mut i64,
+    ) -> Result<bool, String> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(self.directory.join("journal.db"))
+            .map_err(|_| "journal_missing_no_reset")?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("journal_missing_no_reset".into());
+        }
+        if meta.dev() != expected_dev || meta.ino() != expected_ino {
+            return Ok(false);
+        }
+        let wal = self.directory.join("journal.db-wal");
+        match fs::symlink_metadata(&wal) {
+            Ok(wal_meta) if !wal_meta.is_file() => {
+                return Err("journal_file_unavailable_no_reset".into());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("journal_file_unavailable_no_reset".into()),
+        }
+        let dv = integer(self.db.scalar("PRAGMA data_version", &[])?)?;
+        if dv != *last_data_version {
+            *last_data_version = dv;
+            let sv = integer(self.db.scalar("PRAGMA schema_version", &[])?)?;
+            if sv != *last_schema_version {
+                *last_schema_version = sv;
+                self.db.clear_statement_cache();
+            }
+            if !supported_format(&self.db.scalar(
+                "SELECT value FROM schema_meta WHERE key='schema_version'",
+                &[],
+            )?) {
+                return Err("journal_schema_version_blocked".into());
+            }
+            verify_control_state(&self.db)?;
+            self.invalidate_vectors();
+        }
+        Ok(true)
+    }
+
     fn assemble(
         db: Connection,
         directory: PathBuf,

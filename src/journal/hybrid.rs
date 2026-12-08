@@ -997,7 +997,7 @@ pub fn backfill_installed_at(
 }
 
 #[cfg(any(feature = "embed-ort", test))]
-trait EncoderHandle {
+pub(super) trait EncoderHandle {
     fn as_encoder(&self) -> &dyn Encoder;
 }
 
@@ -1019,6 +1019,7 @@ impl EncoderHandle for Arc<dyn Encoder> {
 /// lock-wait backoff and workspace checks without a redundant open/drop round trip).
 pub(crate) fn backfill_installed_with<Err: From<String>>(
     model: &Path,
+    wait: std::time::Duration,
     open: impl FnMut() -> Result<Journal, Err>,
 ) -> Result<u64, Err> {
     #[cfg(feature = "embed-ort")]
@@ -1028,11 +1029,11 @@ pub(crate) fn backfill_installed_with<Err: From<String>>(
             EmbedLock::Busy => return Ok(0),
             EmbedLock::Unavailable => None,
         };
-        backfill_batches(MODEL_ID, open, || load_installed_encoder(model))
+        backfill_batches(MODEL_ID, wait, open, || load_installed_encoder(model))
     }
     #[cfg(not(feature = "embed-ort"))]
     {
-        let _ = model;
+        let _ = (model, wait);
         let mut open = open;
         drop(open()?);
         Ok(0)
@@ -1048,7 +1049,7 @@ fn backfill_installed_clocked(
     #[cfg(feature = "embed-ort")]
     {
         let cipher = VerifiedCipher::linked()?;
-        backfill_installed_with(model, || {
+        backfill_installed_with(model, std::time::Duration::ZERO, || {
             let open_clock = clock.map(|c| Box::new(c.clone()) as Box<dyn WallClock>);
             Journal::open_clocked(&cipher, directory, key, false, open_clock, None)
         })
@@ -1123,6 +1124,7 @@ pub(crate) fn backfill_with(
 ) -> Result<u64, String> {
     backfill_batches(
         encoder.model_id(),
+        std::time::Duration::ZERO,
         || {
             let open_clock = clock.map(|c| Box::new(c.clone()) as Box<dyn WallClock>);
             Journal::open_clocked(cipher, directory, key, false, open_clock, None)
@@ -1132,20 +1134,23 @@ pub(crate) fn backfill_with(
 }
 
 #[cfg(any(feature = "embed-ort", test))]
-fn backfill_batches<E: EncoderHandle, Err: From<String>>(
+pub(super) fn backfill_batches<E: EncoderHandle, Err: From<String>>(
     model_id: &str,
+    wait: std::time::Duration,
     mut open: impl FnMut() -> Result<Journal, Err>,
     load_encoder: impl FnOnce() -> Result<E, String>,
 ) -> Result<u64, Err> {
-    let (mut batch, mut after_rowid) = {
-        let journal = open()?;
-        journal
-            .missing_batch_after(model_id, 0)
-            .map_err(Err::from)?
-    };
+    let mut journal = open()?;
+    let (mut dev, mut ino, mut dv, mut sv) = journal.db_state_stamp().map_err(Err::from)?;
+    let (mut batch, mut after_rowid) = journal
+        .missing_batch_after(model_id, 0)
+        .map_err(Err::from)?;
     if batch.is_empty() {
         return Ok(0);
     }
+    // Keep SQLCipher open across batches while releasing writer.lock whenever the encoder runs,
+    // so concurrent writers never stall behind inference and per-batch write locks stay short.
+    journal.release_writer_lock();
     let encoder = load_encoder().map_err(Err::from)?;
     let encoder = encoder.as_encoder();
     let enc_model_id = encoder.model_id();
@@ -1156,14 +1161,24 @@ fn backfill_batches<E: EncoderHandle, Err: From<String>>(
         if vecs.len() != batch.len() {
             return Err(Err::from("embedding_batch_mismatch".into()));
         }
-        let journal = open()?;
+        journal
+            .acquire_writer_lock_waiting(wait)
+            .map_err(Err::from)?;
+        let same_db = journal
+            .sync_writer_after_unlock(dev, ino, &mut dv, &mut sv)
+            .map_err(Err::from)?;
+        if !same_db {
+            drop(journal);
+            journal = open()?;
+            (dev, ino, dv, sv) = journal.db_state_stamp().map_err(Err::from)?;
+        }
         stored += journal
             .store_embeddings_batch(&batch, enc_model_id, &vecs)
             .map_err(Err::from)?;
         let (next_batch, next_rowid) = journal
             .missing_batch_after(enc_model_id, after_rowid)
             .map_err(Err::from)?;
-        drop(journal);
+        journal.release_writer_lock();
         batch = next_batch;
         after_rowid = next_rowid;
     }

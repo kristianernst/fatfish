@@ -983,6 +983,95 @@ fn linear_backfill_encodes_multi_batch_backlog_once_per_payload() {
 }
 
 #[test]
+fn backfill_batches_opens_sqlcipher_once_and_releases_lock_during_encoding() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let f = Fixture::new();
+    let mut j = f.create();
+    let first = submitted(&j, "single-open-0", "personal", DATE, false);
+    register(&mut j, &first);
+    j.begin_batch(4 * 1024 * 1024).unwrap();
+    commit(&mut j, first);
+    for i in 1..40usize {
+        let s = submitted(&j, &format!("single-open-{i}"), "personal", DATE, false);
+        commit(&mut j, s);
+    }
+    j.commit_batch().unwrap();
+    drop(j);
+
+    let opens = AtomicUsize::new(0);
+    let concurrent_locks = Arc::new(AtomicUsize::new(0));
+    let concurrent_locks_ref = Arc::clone(&concurrent_locks);
+    let dir = f.directory.clone();
+    let key = *f.key;
+    let enc = FnEncoder::new(MODEL_ID, move |text: &str| {
+        // Prove writer.lock is NOT held while the encoder runs (a concurrent writer can open).
+        if text == "single-open-0" || text == "single-open-16" || text == "single-open-32" {
+            let other = Journal::open_clocked(
+                &VerifiedCipher::test_fixture().unwrap(),
+                &dir,
+                &key,
+                false,
+                None,
+                None,
+            )
+            .expect("writer.lock must be released while encoder runs");
+            drop(other);
+            concurrent_locks_ref.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(super::super::hybrid::fake_vec(text))
+    });
+    let enc_ref: &dyn Encoder = &enc;
+    let stored = super::super::hybrid::backfill_batches(
+        MODEL_ID,
+        Duration::ZERO,
+        || {
+            opens.fetch_add(1, Ordering::Relaxed);
+            Journal::open_clocked(&f.cipher, &f.directory, f.key.as_ref(), false, None, None)
+        },
+        || Ok(enc_ref),
+    )
+    .unwrap();
+    assert_eq!(stored, 40);
+    assert_eq!(
+        opens.load(Ordering::Relaxed),
+        1,
+        "backfill_batches must open SQLCipher once across multi-batch backfill"
+    );
+    assert_eq!(
+        concurrent_locks.load(Ordering::Relaxed),
+        3,
+        "writer.lock must be free during every batch encode"
+    );
+
+    // Mid-backfill encoder error stops cleanly and leaves writer.lock free.
+    let mut j = f.reopen();
+    for i in 40..60usize {
+        note(&mut j, &format!("cancel-item-{i}"));
+    }
+    drop(j);
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_ref = Arc::clone(&seen);
+    let failing = FnEncoder::new(MODEL_ID, move |text: &str| {
+        if seen_ref.fetch_add(1, Ordering::Relaxed) >= 16 {
+            return Err("synthetic_encoder_cancelled".into());
+        }
+        Ok(super::super::hybrid::fake_vec(text))
+    });
+    let failing_ref: &dyn Encoder = &failing;
+    let err = super::super::hybrid::backfill_batches(
+        MODEL_ID,
+        Duration::ZERO,
+        || Journal::open_clocked(&f.cipher, &f.directory, f.key.as_ref(), false, None, None),
+        || Ok(failing_ref),
+    )
+    .unwrap_err();
+    assert_eq!(err, "synthetic_encoder_cancelled");
+    // First batch of 16 committed; writer.lock is released so reopen succeeds immediately.
+    assert_eq!(count(&f.reopen(), "embedding"), 56);
+}
+
+#[test]
 fn file_matches_pin_streams_across_multiple_1mib_chunks() {
     use sha2::Digest;
 
