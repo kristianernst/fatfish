@@ -1077,3 +1077,92 @@ fn concurrent_readers_succeed_when_rows_are_due() {
     assert_eq!(gaps2, ["g-kept"]);
     assert_eq!(status2.sources.len(), 3);
 }
+
+/// `recent_moments` accepts limits 51..=100 while `recent` and `search` stay capped at 50.
+#[test]
+fn recent_moments_accepts_limits_up_to_100() {
+    let (_home, mut engine) = home_at("2026-10-08T12:00:00Z");
+    assert!(matches!(
+        engine.ingest(note("first moment item").as_bytes()).unwrap()[..],
+        [Status::Ok(_)]
+    ));
+    let now = OffsetDateTime::parse("2026-10-08T12:00:00Z", &Rfc3339).unwrap();
+    let utc = |_: i64| time::UtcOffset::UTC;
+
+    for ok_limit in [1, 50, 51, 100] {
+        let q = Query {
+            limit: ok_limit,
+            ..Query::default()
+        };
+        let moments = engine.recent_moments(&q, now, &utc).unwrap();
+        assert_eq!(moments.len(), 1, "limit={ok_limit}");
+    }
+    for bad_limit in [0, 101] {
+        let q = Query {
+            limit: bad_limit,
+            ..Query::default()
+        };
+        assert_eq!(
+            code(engine.recent_moments(&q, now, &utc)),
+            "usage",
+            "limit={bad_limit}"
+        );
+    }
+    // `recent` stays capped at 50.
+    assert_eq!(
+        code(engine.recent(&Query {
+            limit: 51,
+            ..Query::default()
+        })),
+        "usage"
+    );
+}
+
+/// `engine::since()` canonicalizes RFC 3339 timestamps (both whole-second UTC and non-UTC
+/// offsets) to canonical UTC `YYYY-MM-DDTHH:MM:SS.NNNNNNNNNZ` so string comparisons in
+/// `views.rs` never drop items within the boundary second or across timezone offsets.
+#[test]
+fn since_canonicalizes_rfc3339_timestamps_to_utc() {
+    let (_home, engine) = home_at("2026-10-08T12:00:00Z");
+    let whole_utc = super::since(&engine.journal, "2026-10-08T10:00:00Z").unwrap();
+    assert_eq!(whole_utc, "2026-10-08T10:00:00.000000000Z");
+    assert!(
+        "2026-10-08T10:00:00.500000000Z" >= whole_utc.as_str(),
+        "sub-second timestamp must compare >= whole-second --since"
+    );
+
+    let offset_plus_2 = super::since(&engine.journal, "2026-10-08T12:00:00+02:00").unwrap();
+    assert_eq!(offset_plus_2, "2026-10-08T10:00:00.000000000Z");
+
+    let offset_minus_5 = super::since(&engine.journal, "2026-10-08T05:00:00-05:00").unwrap();
+    assert_eq!(offset_minus_5, "2026-10-08T10:00:00.000000000Z");
+}
+
+/// Read-only `status` readers share LOCK_SH concurrently without requiring LOCK_EX when
+/// nothing is due, including on a read-only `0500` journal directory.
+#[test]
+fn concurrent_status_readers_never_block_each_other() {
+    let (home, mut engine) = home_at("2026-10-08T12:00:00Z");
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T12:00:00Z",
+        &note("steady state"),
+    );
+    drop(engine);
+
+    fs::set_permissions(&home.paths.journal, fs::Permissions::from_mode(0o500)).unwrap();
+    let r1 = Reader::open(&home.paths, home.clock(), Duration::ZERO).unwrap();
+    let r2 = Reader::open(&home.paths, home.clock(), Duration::ZERO).unwrap();
+    assert!(matches!(
+        r1.status().unwrap().continuity,
+        Continuity::Healthy { .. }
+    ));
+    assert!(matches!(
+        r2.status().unwrap().continuity,
+        Continuity::Healthy { .. }
+    ));
+    drop(r2);
+    drop(r1);
+    fs::set_permissions(&home.paths.journal, fs::Permissions::from_mode(0o700)).unwrap();
+}

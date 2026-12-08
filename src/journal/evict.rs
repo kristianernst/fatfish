@@ -4,10 +4,15 @@
 use super::*;
 
 const QUERY_PAGE: usize = 1000;
+/// Maximum due observations (or payload refs) purged per bounded automatic expiry step so
+/// opens and reads never stall behind an unbounded FTS5 secure-delete backlog.
+pub(super) const EXPIRE_CHUNK_LIMIT: usize = 100;
+/// Maximum observations deleted per committed transaction during scoped bulk `forget`.
+pub(super) const FORGET_CHUNK_LIMIT: usize = 250;
 /// Minimum interval between automatic physical expiry sweeps on open/write.
 /// Reads always filter `expires_at_utc > now` immediately with zero visibility lag.
 const EXPIRY_CADENCE_SECS: i64 = 3600;
-const LAST_EXPIRY_KEY: &str = "last_expiry_at";
+pub(super) const LAST_EXPIRY_KEY: &str = "last_expiry_at";
 
 /// Live image payload total driven from the refs covering index, reading `length(data)` from
 /// the record header instead of walking overflow pages for `encoded_bytes`.
@@ -26,14 +31,18 @@ pub(super) const RING_ROWS_SQL: &str = "SELECT r.observation_id, r.payload_id, l
      ORDER BY o.wall_start_utc ASC, o.device_sequence ASC, r.observation_id ASC \
      LIMIT 1000";
 
-/// Keyset-paged expired observation ids whose materialized views must be unlinked.
-/// `INDEXED BY` keeps SQLite on the expiry indexes rather than scanning every live row
-/// by `observation_id` to satisfy `ORDER BY observation_id LIMIT 1000`.
-pub(super) const EXPIRED_IDS_SQL: &str = "SELECT observation_id FROM (\
-     SELECT observation_id FROM observation_payloads INDEXED BY payload_refs_by_expiry WHERE modality='image' AND expires_at_utc<=?1 \
-     UNION \
-     SELECT observation_id FROM observations INDEXED BY observations_by_expiry WHERE expires_at_utc<=?1\
-     ) WHERE observation_id>?2 ORDER BY observation_id LIMIT 1000";
+/// Bounded batch of expired observations driven directly from `observations_by_expiry`.
+pub(super) const EXPIRED_OBS_BATCH_SQL: &str = "SELECT observation_id FROM observations \
+     INDEXED BY observations_by_expiry WHERE expires_at_utc<=?1 LIMIT ?2";
+
+/// Bounded batch of expired payload refs (e.g. 7-day images on 30-day observations)
+/// driven directly from `payload_refs_by_expiry`.
+pub(super) const EXPIRED_REFS_BATCH_SQL: &str = "SELECT rowid, observation_id, modality \
+     FROM observation_payloads INDEXED BY payload_refs_by_expiry WHERE expires_at_utc<=?1 LIMIT ?2";
+
+/// Index-backed existence probe for 7-day cold `session_frames` expiry (`session_frames_by_created`).
+pub(super) const EXPIRED_SESSION_FRAMES_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM session_frames WHERE created_at<=?1)";
 
 /// Index-only sweep for orphaned payloads (`SCAN p USING COVERING INDEX` + `SEARCH r USING COVERING INDEX`).
 pub(super) const ORPHAN_PAYLOADS_SQL: &str = "SELECT p.payload_id, p.workspace_id, p.modality \
@@ -181,9 +190,41 @@ impl Journal {
             }
             return Ok(());
         }
-        expire_due(&self.db, self.views_dir.as_deref(), &now)?;
-        self.invalidate_vectors();
-        let _ = self.checkpoint();
+        if throttled {
+            let more = expire_due_chunk(
+                &self.db,
+                self.views_dir.as_deref(),
+                &now,
+                EXPIRE_CHUNK_LIMIT,
+            )?;
+            self.invalidate_vectors();
+            if more {
+                // Keep `cleanup_pending=1` so later opens continue draining, while keeping
+                // the WAL bounded below `WAL_CEILING`.
+                if self.wal_len() >= wal_ceiling() / 2 {
+                    let _ = self.truncate_wal();
+                }
+            } else {
+                let _ = self.checkpoint();
+            }
+        } else {
+            loop {
+                let more = expire_due_chunk(
+                    &self.db,
+                    self.views_dir.as_deref(),
+                    &now,
+                    EXPIRE_CHUNK_LIMIT,
+                )?;
+                if !more {
+                    break;
+                }
+                if self.wal_len() >= wal_ceiling() / 2 {
+                    let _ = self.truncate_wal();
+                }
+            }
+            self.invalidate_vectors();
+            let _ = self.checkpoint();
+        }
         Ok(())
     }
 
@@ -201,7 +242,7 @@ impl Journal {
         Ok(complete)
     }
 
-    fn truncate_wal(&self) -> Result<bool, String> {
+    pub(super) fn truncate_wal(&self) -> Result<bool, String> {
         let rows = self.db.query("PRAGMA wal_checkpoint(TRUNCATE)", &[])?;
         Ok(rows.first().and_then(|r| r.first()) == Some(&Cell::Integer(0)))
     }
@@ -238,10 +279,8 @@ pub(super) fn expired(db: &Connection, now: &str) -> Result<(bool, bool), String
     )? != Cell::Integer(0);
     let seven_days_ago = expiry(now, -7)?;
     if !records {
-        records = db.scalar(
-            "SELECT EXISTS(SELECT 1 FROM session_frames WHERE created_at<=?1)",
-            &[Param::Text(&seven_days_ago)],
-        )? != Cell::Integer(0);
+        records = db.scalar(EXPIRED_SESSION_FRAMES_SQL, &[Param::Text(&seven_days_ago)])?
+            != Cell::Integer(0);
     }
     let gaps = db.scalar(
         "SELECT EXISTS(SELECT 1 FROM coverage_gaps WHERE wall_end_utc<=?1)",
@@ -250,34 +289,104 @@ pub(super) fn expired(db: &Connection, now: &str) -> Result<(bool, bool), String
     Ok((records, gaps))
 }
 
-/// What expiry does once rows are due: the DELETE, then view unlinks.
-pub(super) fn expire_due(
+/// Drops and recreates `text_search` with the exact Format 6 DDL and `'secure-delete'` config.
+/// Page-level `PRAGMA secure_delete=ON` zeroes every freed FTS shadow page without paying
+/// per-token `fts5FlushSecureDelete` seeks on full-journal wipes (`Forget::All`).
+pub(super) fn rebuild_fts_table(db: &Connection) -> Result<(), String> {
+    db.execute("DROP TABLE text_search", &[])?;
+    db.execute(
+        "CREATE VIRTUAL TABLE text_search USING fts5(\
+         payload_id UNINDEXED, workspace_id UNINDEXED, body, tokenize='unicode61')",
+        &[],
+    )?;
+    db.execute(
+        "INSERT INTO text_search(text_search,rank) VALUES('secure-delete',1)",
+        &[],
+    )
+}
+
+/// Deletes at most `limit` due observations/payload refs (plus up to `limit` due coverage gaps
+/// and cold `session_frames`) in one committed transaction, then unlinks their materialized
+/// views. Returns `true` when additional due rows remain, leaving `cleanup_pending=1` and
+/// omitting `last_expiry_at` so subsequent opens continue draining without throttling.
+pub(super) fn expire_due_chunk(
     db: &Connection,
     views_dir: Option<&Path>,
     now: &str,
-) -> Result<(), String> {
-    let mut expired_ids = Vec::new();
-    if views_dir.is_some() {
-        let mut last = String::new();
-        loop {
-            let rows = db.query(EXPIRED_IDS_SQL, &[Param::Text(now), Param::Text(&last)])?;
-            let count = rows.len();
-            expired_ids.reserve(count);
-            for row in rows {
-                let id = text(&row[0])?.to_owned();
-                last.clone_from(&id);
-                expired_ids.push(id);
-            }
-            if count < QUERY_PAGE {
-                break;
+    limit: usize,
+) -> Result<bool, String> {
+    let gaps_before = expiry(now, -7)?;
+    let limit_i64 = i64::try_from(limit).unwrap_or(QUERY_PAGE as i64);
+    let mut expired_view_ids = Vec::new();
+    let more = transaction(db, || {
+        let obs_rows = db.query(
+            EXPIRED_OBS_BATCH_SQL,
+            &[Param::Text(now), Param::Integer(limit_i64)],
+        )?;
+        let mut obs_ids = Vec::with_capacity(obs_rows.len());
+        for row in obs_rows {
+            obs_ids.push(text(&row[0])?.to_owned());
+        }
+        if !obs_ids.is_empty() {
+            let ids_json = serde_json::to_string(&obs_ids).map_err(|_| "journal_expiry_failed")?;
+            db.execute(
+                "DELETE FROM observations WHERE observation_id IN (SELECT value FROM json_each(?1))",
+                &[Param::Text(&ids_json)],
+            )?;
+            if views_dir.is_some() {
+                expired_view_ids.extend(obs_ids.iter().cloned());
             }
         }
+        let rem = limit.saturating_sub(obs_ids.len());
+        if rem > 0 {
+            let ref_rows = db.query(
+                EXPIRED_REFS_BATCH_SQL,
+                &[Param::Text(now), Param::Integer(rem as i64)],
+            )?;
+            if !ref_rows.is_empty() {
+                let mut rowids = Vec::with_capacity(ref_rows.len());
+                for row in ref_rows {
+                    rowids.push(integer(row[0].clone())?);
+                    if views_dir.is_some() && text(&row[2])? == "image" {
+                        expired_view_ids.push(text(&row[1])?.to_owned());
+                    }
+                }
+                let rowids_json =
+                    serde_json::to_string(&rowids).map_err(|_| "journal_expiry_failed")?;
+                db.execute(
+                    "DELETE FROM observation_payloads WHERE rowid IN (SELECT value FROM json_each(?1))",
+                    &[Param::Text(&rowids_json)],
+                )?;
+            }
+        }
+        db.execute(
+            "DELETE FROM coverage_gaps WHERE rowid IN (\
+             SELECT rowid FROM coverage_gaps WHERE wall_end_utc<=?1 LIMIT ?2)",
+            &[Param::Text(&gaps_before), Param::Integer(limit_i64)],
+        )?;
+        // Enforce fatfish's 7-day image retention rule on cold session_frames PNGs.
+        db.execute(
+            "DELETE FROM session_frames WHERE rowid IN (\
+             SELECT rowid FROM session_frames WHERE created_at<=?1 LIMIT ?2)",
+            &[Param::Text(&gaps_before), Param::Integer(limit_i64)],
+        )?;
+        collect_orphans(db)?;
+        let more = expired(db, now)? != (false, false);
+        if !more {
+            db.execute(
+                "INSERT INTO schema_meta VALUES(?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                &[Param::Text(LAST_EXPIRY_KEY), Param::Text(now)],
+            )?;
+        }
+        Ok(more)
+    })?;
+    if let Some(dir) = views_dir
+        && !expired_view_ids.is_empty()
+    {
+        unlink_views(dir, &expired_view_ids, false);
     }
-    delete_expired(db, now)?;
-    if let Some(dir) = views_dir {
-        unlink_views(dir, &expired_ids, false);
-    }
-    Ok(())
+    Ok(more)
 }
 
 /// Atomically unlinks materialized view files in `<cache>/views/` for expired, evicted, or
@@ -330,36 +439,6 @@ pub(crate) fn unlink_views(views_dir: &Path, ids: &[String], all: bool) {
     if removed {
         let _ = File::open(views_dir).and_then(|d| d.sync_all());
     }
-}
-
-/// The expiry DELETE, in its own transaction; secure_delete scrubs the freed pages.
-pub(super) fn delete_expired(db: &Connection, now: &str) -> Result<(), String> {
-    let gaps_before = expiry(now, -7)?;
-    transaction(db, || {
-        db.execute(
-            "DELETE FROM observation_payloads WHERE expires_at_utc<=?1",
-            &[Param::Text(now)],
-        )?;
-        db.execute(
-            "DELETE FROM observations WHERE expires_at_utc<=?1",
-            &[Param::Text(now)],
-        )?;
-        db.execute(
-            "DELETE FROM coverage_gaps WHERE wall_end_utc<=?1",
-            &[Param::Text(&gaps_before)],
-        )?;
-        // Enforce fatfish's 7-day image retention rule on cold session_frames PNGs.
-        db.execute(
-            "DELETE FROM session_frames WHERE created_at<=?1",
-            &[Param::Text(&gaps_before)],
-        )?;
-        db.execute(
-            "INSERT INTO schema_meta VALUES(?1, ?2) \
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            &[Param::Text(LAST_EXPIRY_KEY), Param::Text(now)],
-        )?;
-        collect_orphans(db)
-    })
 }
 
 pub(super) fn collect_orphans(db: &Connection) -> Result<(), String> {

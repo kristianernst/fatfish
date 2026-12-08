@@ -24,7 +24,18 @@ pub fn error(code: &str) -> &'static str {
         "key_missing" => "Journal found but no key",
         "key_permissions_too_open" => "Key file is readable by others",
         "key_invalid" => "Key file is not a 32-byte file you own. Restore the original",
+        "key_unreadable" => {
+            "Cannot read key file (permission denied). Check permissions on agents.key"
+        }
         "wrong_key" => "This key does not open the journal. Restore the matching key",
+        "storage_full" => {
+            "Not enough free disk space or storage quota reached. Free space or forget old items"
+        }
+        "journal_read_only" => "Journal is read-only. Check directory and file permissions",
+        "journal_corrupt" => {
+            "Journal database appears corrupted. Restore from backup or start a new --home"
+        }
+        "journal_io_error" => "Disk I/O error reading or writing the journal",
         "journal_schema_version_blocked" => {
             "This build can't open this journal format. See fatfish version"
         }
@@ -51,6 +62,7 @@ pub fn error(code: &str) -> &'static str {
         "image_not_found" => "This item has no retained image",
         "view_exists" => "Output path already exists; choose a new --out path",
         "view_unsafe" => "Refused unsafe output path or symlink",
+        "storage_quota_exceeded" => "Storage quota exceeded; free disk space or forget old items",
         _ => "fatfish hit an internal error. Run fatfish version to report it",
     }
 }
@@ -88,6 +100,7 @@ pub fn rejected(reject: &Reject) -> String {
             "window images are off. Run fatfish source enable window --images"
         }
         "invalid_image" => "image failed validation (bad format, metadata or size)",
+        "storage_quota_exceeded" => "storage quota exceeded; free space or forget old items",
         _ => return reject.field.map_or_else(|| error("internal").into(), field),
     };
     line.into()
@@ -128,11 +141,13 @@ mod tests {
     #[test]
     fn every_refusal_has_its_own_line() {
         let internal = error("internal");
-        for code in "not_initialized key_missing key_permissions_too_open key_invalid wrong_key \
-            journal_schema_version_blocked \
+        for code in
+            "not_initialized key_missing key_permissions_too_open key_invalid key_unreadable \
+            wrong_key journal_schema_version_blocked \
             sqlcipher_build_not_verified workspace_mismatch journal_missing \
-            journal_snapshot_unavailable journal_gap_feeder_unknown"
-            .split_whitespace()
+            journal_snapshot_unavailable journal_gap_feeder_unknown \
+            storage_full journal_read_only journal_corrupt journal_io_error"
+                .split_whitespace()
         {
             assert_ne!(error(code), internal, "{code}");
         }

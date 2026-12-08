@@ -22,9 +22,9 @@ impl Journal {
         match result {
             Ok(value) => match self.db.execute(commit, &[]) {
                 Ok(()) => Ok(value),
-                Err(_) => {
+                Err(error) => {
                     self.rollback_item();
-                    Err(CommitError::Storage)
+                    Err(CommitError::StorageCause(error))
                 }
             },
             Err(error) => {
@@ -410,7 +410,7 @@ impl Journal {
         Ok(())
     }
 
-    fn wal_len(&self) -> u64 {
+    pub(super) fn wal_len(&self) -> u64 {
         fs::metadata(self.directory.join("journal.db-wal"))
             .map(|m| m.len())
             .unwrap_or(0)

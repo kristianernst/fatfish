@@ -72,14 +72,22 @@ pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
     }
     let newest = last.iter().filter_map(|(_, at, _)| *at).max();
     let gaps = journal.gaps()?;
+    let book = Book::decode(journal.read_source_consent()?.as_deref())
+        .map_err(|_| Error::of("internal"))?;
     // A gap is open while nothing from its feeder (any feeder, when the record names none)
-    // was committed after it started. Pauses are intended, never a fault.
+    // was committed after it started. Pauses are intended, never a fault, and gaps belonging
+    // to a source the user has since turned off or paused do not keep global continuity stuck.
     let mut open = Vec::new();
     for gap in gaps.iter().filter(|g| g.reason != "paused") {
         let feeder = match gap.feeder.as_deref() {
             Some(name) => Some(feeder(name)?),
             None => None,
         };
+        if let Some(f) = feeder
+            && matches!(book.get(f), Some(Consent::Off | Consent::Paused))
+        {
+            continue;
+        }
         let committed = match feeder {
             Some(f) => last.iter().find(|(l, ..)| *l == f).and_then(|l| l.1),
             None => newest,
@@ -89,8 +97,6 @@ pub(super) fn status(journal: &Journal) -> Result<Health, Error> {
             open.push((start, feeder, gap));
         }
     }
-    let book = Book::decode(journal.read_source_consent()?.as_deref())
-        .map_err(|_| Error::of("internal"))?;
     let failed_at = |f: Feeder| open.iter().find(|(_, of, _)| *of == Some(f)).map(|o| o.0);
     let mut sources = Vec::new();
     for &(feeder, at, locators) in &last {
@@ -157,6 +163,8 @@ pub(super) fn open_gap(journal: &Journal) -> Result<Option<(Gap, String)>, Error
     if active.is_empty() {
         return Ok(None);
     }
+    let book = Book::decode(journal.read_source_consent()?.as_deref())
+        .map_err(|_| Error::of("internal"))?;
     let parsed: Vec<_> = active
         .into_iter()
         .map(|gap| {
@@ -166,6 +174,11 @@ pub(super) fn open_gap(journal: &Journal) -> Result<Option<(Gap, String)>, Error
         .collect::<Result<_, Error>>()?;
     let mut latest: Vec<(Option<Feeder>, Option<OffsetDateTime>)> = Vec::new();
     for (gap, f) in parsed {
+        if let Some(feeder) = f
+            && matches!(book.get(feeder), Some(Consent::Off | Consent::Paused))
+        {
+            continue;
+        }
         let committed = match latest.iter().find(|(k, _)| *k == f) {
             Some((_, at)) => *at,
             None => {

@@ -163,7 +163,8 @@ pub fn payload<'a>(
 /// The status line, fields in contract order.
 /// `global_git_hook` is added only while `feed-git hook install --global` is in place.
 pub fn json(health: &Health, offset: &dyn Fn(i64) -> UtcOffset, global_hook: bool) -> String {
-    serde_json::to_string(&payload(health, offset, global_hook)).unwrap_or_default()
+    serde_json::to_string(&payload(health, offset, global_hook))
+        .expect("status JSON serialization is infallible")
 }
 
 /// The rows for git's global hook, shown only while it is installed. The

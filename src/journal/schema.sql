@@ -157,6 +157,7 @@ CREATE TABLE embedding (
   PRIMARY KEY(workspace_id, payload_id),
   FOREIGN KEY(payload_id) REFERENCES payloads(payload_id)
 ) WITHOUT ROWID, STRICT;
+CREATE INDEX IF NOT EXISTS embedding_by_payload ON embedding(payload_id);
 
 CREATE TABLE sessions (
   session_id TEXT PRIMARY KEY,
@@ -171,6 +172,7 @@ CREATE TABLE sessions (
   UNIQUE(workspace_id, slug)
 ) STRICT;
 CREATE INDEX sessions_by_workspace_updated ON sessions(workspace_id,updated_at);
+CREATE INDEX IF NOT EXISTS sessions_by_brief ON sessions(brief_item_id) WHERE brief_item_id IS NOT NULL;
 
 CREATE TABLE session_links (
   session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
@@ -198,6 +200,8 @@ CREATE TABLE session_frames (
   created_at TEXT NOT NULL
 ) STRICT;
 CREATE INDEX session_frames_by_session ON session_frames(session_id, seq);
+CREATE INDEX IF NOT EXISTS session_frames_by_item ON session_frames(item_id) WHERE item_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS session_frames_by_created ON session_frames(created_at);
 
 CREATE TABLE appshot_meta (observation_id TEXT PRIMARY KEY REFERENCES observations(observation_id) ON DELETE CASCADE, tiled_dhash BLOB CHECK(tiled_dhash IS NULL OR length(tiled_dhash)=128), pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1))) STRICT;
 
