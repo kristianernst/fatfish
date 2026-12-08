@@ -102,8 +102,6 @@ private struct ItemEntry: View {
                     AppshotFrame(item: item, picture: model.pictures[item.id])
                         .frame(maxWidth: Metric.pictureWidth, alignment: .leading)
                         .padding(.vertical, 4)
-                        .onAppear { model.pictureAppeared(item.id) }
-                        .onDisappear { model.pictureDisappeared(item.id) }
                         .task(id: item.id) { await model.ensurePicture(for: item) }
                         .onHover { pictureHovered = $0 }
                         .overlay(alignment: .topTrailing) {

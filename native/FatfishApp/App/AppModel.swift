@@ -107,13 +107,7 @@ final class AppModel {
     @ObservationIgnored private let updater: ReleaseUpdater
 
     private(set) var sections: [MomentDaySection] = []
-    var selection: Moment.ID? {
-        didSet {
-            if selection != oldValue {
-                media.clearPictures()
-            }
-        }
-    }
+    var selection: Moment.ID?
     /// The item the reading column has the keyboard on.
     var itemSelection: MomentItem.ID?
     var query = ""
@@ -332,6 +326,20 @@ final class AppModel {
             sections = []
         }
         if selected == nil { selection = sections.first?.moments.first?.id }
+        if !isSynthetic {
+            var seen: Set<String> = []
+            var apps: [String] = []
+            for section in sections {
+                for moment in section.moments {
+                    for item in moment.items where item.kind == .appshot && seen.insert(item.app.name).inserted {
+                        apps.append(item.app.name)
+                    }
+                }
+            }
+            if !apps.isEmpty {
+                await media.ensureIcons(for: apps)
+            }
+        }
     }
 
     /// Reads status and (when the timeline window is open or in synthetic mode) the timeline.
@@ -375,9 +383,6 @@ final class AppModel {
         cancelForget()
         inspect(nil)
     }
-
-    func pictureAppeared(_ id: MomentItem.ID) { media.pictureAppeared(id) }
-    func pictureDisappeared(_ id: MomentItem.ID) { media.pictureDisappeared(id) }
 
     func move(_ delta: Int) {
         let moments = moments

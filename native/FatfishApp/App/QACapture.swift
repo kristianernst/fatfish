@@ -12,21 +12,16 @@ enum QACapture {
         let model = AppModel(options: .current)
         await model.refresh()
 
-        // 1. Assert live AppKit NSWindow geometry invariants (catches the 804x706 shrink bug
-        //    and the 780pt Settings-taller-than-window overflow bug).
-        let hosting = NSHostingController(rootView: TimelineWindowView().environment(model))
-        hosting.sizingOptions = []
-        let window = NSWindow(contentViewController: hosting)
-        window.title = "fatfish"
-        window.titleVisibility = .hidden
-        window.setContentSize(Metric.window)
-        window.minSize = Metric.minWindow
-        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
-        window.toolbarStyle = .unified
-        window.isReleasedWhenClosed = false
+        // 1. Assert live AppKit NSWindow geometry invariants on the real production window builder
+        //    (catches the 804x706 shrink bug and the 780pt Settings-taller-than-window overflow bug).
+        let (window, sizingOptions) = makeTimelineWindow(model: model)
         window.layoutIfNeeded()
         defer { window.close() }
 
+        guard sizingOptions.isEmpty else {
+            print("QA FAIL: NSHostingController.sizingOptions must be [] so SwiftUI cannot shrink the initial window")
+            return 1
+        }
         let contentSize = window.contentView?.bounds.size ?? .zero
         guard Int(contentSize.width.rounded()) == Int(Metric.window.width),
             Int(contentSize.height.rounded()) == Int(Metric.window.height)
@@ -54,151 +49,75 @@ enum QACapture {
         model.sheet = nil
 
         // 2. Render every critical layout at real window dimensions for visual QA inspection.
-        let stage = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1), styleMask: .borderless, backing: .buffered, defer: false)
-        stage.isReleasedWhenClosed = false
-        stage.contentView = NSHostingView(rootView: Text(""))
-        defer { stage.close() }
-
         let nextRelease = ReleaseUpdate(version: AppVersion(major: 0, minor: 2, patch: 3)!)
+        let minSetup = AnyView(FirstRunSetupView().frame(width: Metric.minWindow.width, height: Metric.minWindow.height))
 
-        let cases: [(name: String, scheme: ColorScheme, size: CGSize, view: AnyView, setup: () async -> Void)] = [
-            ("01-empty-1080x720-dark", .dark, Metric.window, AnyView(WindowStandIn(size: Metric.window)), {
+        func both(
+            _ prefix: String, size: CGSize, view: AnyView, before: @escaping () async -> Void
+        ) -> [Snapshot.RenderCase] {
+            [
+                Snapshot.RenderCase(name: "\(prefix)-dark", scheme: .dark, expectedSize: size, view: view, before: before),
+                Snapshot.RenderCase(name: "\(prefix)-light", scheme: .light, expectedSize: size, view: view, before: before),
+            ]
+        }
+
+        let cases: [Snapshot.RenderCase] =
+            both("01-empty-1080x720", size: Metric.window, view: AnyView(WindowStandIn(size: Metric.window))) {
                 model.clearSearch()
                 model.setSyntheticEmptyTimeline()
-            }),
-            ("01-empty-1080x720-light", .light, Metric.window, AnyView(WindowStandIn(size: Metric.window)), {
+            }
+            + [Snapshot.RenderCase(name: "02-empty-820x520-dark", scheme: .dark, expectedSize: Metric.minWindow, view: AnyView(WindowStandIn(size: Metric.minWindow))) {
                 model.clearSearch()
                 model.setSyntheticEmptyTimeline()
-            }),
-            ("02-empty-820x520-dark", .dark, Metric.minWindow, AnyView(WindowStandIn(size: Metric.minWindow)), {
-                model.clearSearch()
-                model.setSyntheticEmptyTimeline()
-            }),
-            ("03-search-no-matches-1080x720-dark", .dark, Metric.window, AnyView(WindowStandIn(size: Metric.window)), {
+            }]
+            + both("03-search-no-matches-1080x720", size: Metric.window, view: AnyView(WindowStandIn(size: Metric.window))) {
                 model.query = "nonexistent-query-term"
                 model.setSyntheticEmptyTimeline()
-            }),
-            ("03-search-no-matches-1080x720-light", .light, Metric.window, AnyView(WindowStandIn(size: Metric.window)), {
-                model.query = "nonexistent-query-term"
-                model.setSyntheticEmptyTimeline()
-            }),
-            ("04-populated-1080x720-dark", .dark, Metric.window, AnyView(WindowStandIn(size: Metric.window)), {
+            }
+            + both("04-populated-1080x720", size: Metric.window, view: AnyView(WindowStandIn(size: Metric.window))) {
                 model.clearSearch()
                 await model.refresh()
                 model.setSyntheticUpdateState(.available(nextRelease))
-            }),
-            ("04-populated-1080x720-light", .light, Metric.window, AnyView(WindowStandIn(size: Metric.window)), {
-                model.clearSearch()
-                await model.refresh()
-                model.setSyntheticUpdateState(.available(nextRelease))
-            }),
-            ("05-settings-in-window-1080x720-dark", .dark, Metric.window, AnyView(WindowWithSheetStandIn(size: Metric.window)), {
+            }
+            + both("05-settings-in-window-1080x720", size: Metric.window, view: AnyView(WindowWithSheetStandIn(size: Metric.window))) {
                 model.settingsTab = .sources
-            }),
-            ("05-settings-in-window-1080x720-light", .light, Metric.window, AnyView(WindowWithSheetStandIn(size: Metric.window)), {
-                model.settingsTab = .sources
-            }),
-            ("06-settings-in-window-820x520-dark", .dark, Metric.minWindow, AnyView(WindowWithSheetStandIn(size: Metric.minWindow)), {
+            }
+            + both("06-settings-in-window-820x520", size: Metric.minWindow, view: AnyView(WindowWithSheetStandIn(size: Metric.minWindow))) {
                 model.settingsTab = .permissions
-            }),
-            ("06-settings-in-window-820x520-light", .light, Metric.minWindow, AnyView(WindowWithSheetStandIn(size: Metric.minWindow)), {
-                model.settingsTab = .permissions
-            }),
-            ("07-settings-tab-updates-available-dark", .dark, Metric.window, AnyView(WindowWithSheetStandIn(size: Metric.window)), {
+            }
+            + both("07-settings-tab-updates-available", size: Metric.window, view: AnyView(WindowWithSheetStandIn(size: Metric.window))) {
                 model.settingsTab = .updates
                 model.setSyntheticUpdateState(.available(nextRelease))
-            }),
-            ("07-settings-tab-updates-available-light", .light, Metric.window, AnyView(WindowWithSheetStandIn(size: Metric.window)), {
-                model.settingsTab = .updates
-                model.setSyntheticUpdateState(.available(nextRelease))
-            }),
-            ("08-settings-tab-updates-idle-dark", .dark, Metric.window, AnyView(WindowWithSheetStandIn(size: Metric.window)), {
+            }
+            + [Snapshot.RenderCase(name: "08-settings-tab-updates-idle-dark", scheme: .dark, expectedSize: Metric.window, view: AnyView(WindowWithSheetStandIn(size: Metric.window))) {
                 model.settingsTab = .updates
                 model.setSyntheticUpdateState(.idle)
-            }),
-            ("09-settings-tab-data-confirm-dark", .dark, Metric.window, AnyView(WindowWithSheetStandIn(size: Metric.window)), {
+            }]
+            + both("09-settings-tab-data-confirm", size: Metric.window, view: AnyView(WindowWithSheetStandIn(size: Metric.window))) {
                 model.settingsTab = .data
                 await model.previewForget()
                 model.confirmForget(immediate: true)
-            }),
-            ("09-settings-tab-data-confirm-light", .light, Metric.window, AnyView(WindowWithSheetStandIn(size: Metric.window)), {
-                model.settingsTab = .data
-                await model.previewForget()
-                model.confirmForget(immediate: true)
-            }),
-            ("10-setup-permissions-820x520-dark", .dark, Metric.minWindow, AnyView(FirstRunSetupView().frame(width: Metric.minWindow.width, height: Metric.minWindow.height)), {
-                model.cancelForget()
-                model.setupStep = .permissions
-            }),
-            ("10-setup-permissions-820x520-light", .light, Metric.minWindow, AnyView(FirstRunSetupView().frame(width: Metric.minWindow.width, height: Metric.minWindow.height)), {
-                model.cancelForget()
-                model.setupStep = .permissions
-            }),
-            ("11-setup-sources-820x520-dark", .dark, Metric.minWindow, AnyView(FirstRunSetupView().frame(width: Metric.minWindow.width, height: Metric.minWindow.height)), {
-                model.setupStep = .sources
-            }),
-            ("11-setup-sources-820x520-light", .light, Metric.minWindow, AnyView(FirstRunSetupView().frame(width: Metric.minWindow.width, height: Metric.minWindow.height)), {
-                model.setupStep = .sources
-            }),
-            ("12-setup-journal-820x520-dark", .dark, Metric.minWindow, AnyView(FirstRunSetupView().frame(width: Metric.minWindow.width, height: Metric.minWindow.height)), {
-                model.setupStep = .journal
-            }),
-            ("12-setup-journal-820x520-light", .light, Metric.minWindow, AnyView(FirstRunSetupView().frame(width: Metric.minWindow.width, height: Metric.minWindow.height)), {
-                model.setupStep = .journal
-            }),
-            ("13-settings-sources-820x520-dark", .dark, Metric.minWindow, AnyView(WindowWithSheetStandIn(size: Metric.minWindow)), {
-                model.setupStep = nil
-                model.settingsTab = .sources
-            }),
-            ("13-settings-sources-820x520-light", .light, Metric.minWindow, AnyView(WindowWithSheetStandIn(size: Metric.minWindow)), {
-                model.setupStep = nil
-                model.settingsTab = .sources
-            }),
-        ]
-
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            for item in cases {
-                await item.setup()
-                let renderer = ImageRenderer(
-                    content: item.view
-                        .environment(model)
-                        .environment(\.colorScheme, item.scheme)
-                        .environment(\.isSnapshot, true))
-                renderer.scale = 2
-                guard let image = renderer.cgImage,
-                    let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
-                else {
-                    print("QA FAIL: \(item.name) rendered empty")
-                    return 1
-                }
-                let expectedW = Int(item.size.width * 2)
-                let expectedH = Int(item.size.height * 2)
-                guard image.width == expectedW, image.height == expectedH else {
-                    print("QA FAIL: \(item.name) size \(image.width)x\(image.height) != expected \(expectedW)x\(expectedH)")
-                    return 1
-                }
-                try png.write(to: directory.appendingPathComponent("\(item.name).png"))
-                print("QA OK \(item.name).png \(image.width)x\(image.height)")
             }
+            + both("10-setup-permissions-820x520", size: Metric.minWindow, view: minSetup) {
+                model.cancelForget()
+                model.setupStep = .permissions
+            }
+            + both("11-setup-sources-820x520", size: Metric.minWindow, view: minSetup) {
+                model.setupStep = .sources
+            }
+            + both("12-setup-journal-820x520", size: Metric.minWindow, view: minSetup) {
+                model.setupStep = .journal
+            }
+            + both("13-settings-sources-820x520", size: Metric.minWindow, view: AnyView(WindowWithSheetStandIn(size: Metric.minWindow))) {
+                model.setupStep = nil
+                model.settingsTab = .sources
+            }
+
+        let status = await Snapshot.render(cases: cases, model: model, to: directory, okPrefix: "QA OK ", failPrefix: "QA FAIL: ")
+        if status == 0 {
             print("QA PASS: all \(cases.count) layout checks and assertions succeeded")
-            return 0
-        } catch {
-            print("QA FAIL: \(error.localizedDescription)")
-            return 1
         }
-    }
-}
-
-private struct WindowStandIn: View {
-    let size: CGSize
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ToolbarStandIn()
-            TimelineContent(searchActive: false)
-        }
-        .frame(width: size.width, height: size.height)
+        return status
     }
 }
 

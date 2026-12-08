@@ -7,51 +7,40 @@ import Observation
 /// loaded asynchronously off `@MainActor`.
 @Observable
 final class MediaCache {
-    private static let maxCachedPictures = 8
+    private static let maxCachedPictures = 12
     private static let maxCachedIcons = 64
 
-    /// Downsampled thumbnails of the selected moment's windows.
+    /// Downsampled thumbnails of recently visited moments' windows.
     private(set) var pictures: [MomentItem.ID: NSImage] = [:]
     /// Rasterized 36x36 app icons.
     private(set) var icons: [String: NSImage] = [:]
 
     @ObservationIgnored private var pictureGeneration = 0
     @ObservationIgnored private var iconGeneration = 0
-    @ObservationIgnored private var pictureOrder: [MomentItem.ID] = []
+    @ObservationIgnored private var pictureCache = BoundedLRU<MomentItem.ID, NSImage>(capacity: maxCachedPictures)
     @ObservationIgnored private var pictureLoading: Set<MomentItem.ID> = []
-    @ObservationIgnored private var mountedPictures: Set<MomentItem.ID> = []
+    @ObservationIgnored private var iconCache = BoundedLRU<String, NSImage?>(capacity: maxCachedIcons)
     @ObservationIgnored private var iconAttempted: Set<String> = []
-    @ObservationIgnored private var iconOrder: [String] = []
 
     func clearPictures() {
         pictureGeneration += 1
+        pictureCache.removeAll()
         pictures = [:]
-        pictureOrder = []
         pictureLoading = []
-        mountedPictures = []
     }
 
     func clearAll() {
         clearPictures()
         iconGeneration += 1
+        iconCache.removeAll()
         icons = [:]
         iconAttempted = []
-        iconOrder = []
-    }
-
-    func pictureAppeared(_ id: MomentItem.ID) {
-        mountedPictures.insert(id)
-    }
-
-    func pictureDisappeared(_ id: MomentItem.ID) {
-        mountedPictures.remove(id)
     }
 
     /// Lazily loads a single visible card's downsampled thumbnail off MainActor, unlinking the
     /// materialized view file immediately after `fstat` and maintaining a bounded LRU cache.
     func ensurePicture(for item: MomentItem, fetchURL: () async -> URL?) async {
-        if pictures[item.id] != nil {
-            touchPictureLRU(item.id)
+        if pictureCache.touch(item.id) != nil {
             return
         }
         guard !pictureLoading.contains(item.id) else { return }
@@ -68,51 +57,76 @@ final class MediaCache {
         let decoded = await SecureImageLoader.loadAndUnlinkThumbnail(atPath: url.path, maxPixelSize: 960)
         guard generation == pictureGeneration else { return }
         if let decoded {
-            storePicture(decoded, for: item.id)
+            pictureCache.insert(decoded, for: item.id)
+            pictures = pictureCache.storage
         }
     }
 
-    /// Asynchronously resolves and caches a 36x36 rasterized icon for `app` off MainActor.
+    /// Asynchronously resolves and caches 36x36 rasterized icons for `apps` in one batch off MainActor.
     /// Guarded by `iconGeneration` (not `Task.isCancelled`) so a scrolled-away row still delivers
-    /// its decoded icon to remaining rows without poisoning `iconAttempted`. Tracks misses in LRU
-    /// order so `iconAttempted` stays strictly bounded to `maxCachedIcons`.
-    func ensureIcon(for app: String) async {
-        guard !iconAttempted.contains(app) else { return }
-        let generation = iconGeneration
-        iconAttempted.insert(app)
-        iconOrder.removeAll { $0 == app }
-        iconOrder.append(app)
-        while iconOrder.count > Self.maxCachedIcons {
-            let evicted = iconOrder.removeFirst()
-            icons.removeValue(forKey: evicted)
-            iconAttempted.remove(evicted)
-        }
-        guard SecureImageLoader.isSafeAppName(app) else { return }
-        let runningBundleURL = NSWorkspace.shared.runningApplications.first { $0.localizedName == app }?.bundleURL
-        guard let image = await SecureImageLoader.loadAppIcon(named: app, runningBundleURL: runningBundleURL) else { return }
-        guard generation == iconGeneration, iconAttempted.contains(app) else { return }
-        icons[app] = image
-    }
-
-    private func touchPictureLRU(_ id: MomentItem.ID) {
-        pictureOrder.removeAll { $0 == id }
-        pictureOrder.append(id)
-    }
-
-    private func storePicture(_ image: NSImage, for id: MomentItem.ID) {
-        pictures[id] = image
-        touchPictureLRU(id)
-        // Prefer evicting unmounted off-screen thumbnails first so still-mounted cards never blank.
-        while pictureOrder.count > Self.maxCachedPictures {
-            if let unmountedIdx = pictureOrder.firstIndex(where: { !mountedPictures.contains($0) && $0 != id }) {
-                let evicted = pictureOrder.remove(at: unmountedIdx)
-                pictures.removeValue(forKey: evicted)
-            } else if pictureOrder.count > Self.maxCachedPictures * 2 {
-                let evicted = pictureOrder.removeFirst()
-                pictures.removeValue(forKey: evicted)
+    /// its decoded icons without poisoning `iconAttempted`. Tracks misses in LRU order so
+    /// `iconAttempted` stays strictly bounded to `maxCachedIcons`.
+    func ensureIcons(for apps: [String]) async {
+        var missing: [String] = []
+        for app in apps {
+            if iconAttempted.contains(app) {
+                iconCache.touch(app)
             } else {
-                break
+                iconAttempted.insert(app)
+                missing.append(app)
             }
         }
+        guard !missing.isEmpty else { return }
+        let generation = iconGeneration
+        var evictedIcons = false
+        var nextIcons = icons
+        for app in missing {
+            for evicted in iconCache.insert(nil, for: app) {
+                iconAttempted.remove(evicted)
+                if nextIcons.removeValue(forKey: evicted) != nil {
+                    evictedIcons = true
+                }
+            }
+        }
+        if evictedIcons {
+            icons = nextIcons
+        }
+
+        let safe = missing.filter { iconAttempted.contains($0) && SecureImageLoader.isSafeAppName($0) }
+        guard !safe.isEmpty else { return }
+        let safeSet = Set(safe)
+        var runningBundles: [String: URL] = [:]
+        for running in NSWorkspace.shared.runningApplications {
+            if let name = running.localizedName, safeSet.contains(name), runningBundles[name] == nil, let url = running.bundleURL {
+                runningBundles[name] = url
+            }
+        }
+
+        var loaded: [(String, NSImage)] = []
+        for app in safe {
+            if let image = await SecureImageLoader.loadAppIcon(named: app, runningBundleURL: runningBundles[app]) {
+                loaded.append((app, image))
+            }
+        }
+        guard generation == iconGeneration, !loaded.isEmpty else { return }
+
+        var updated = icons
+        var changed = false
+        for (app, image) in loaded where iconAttempted.contains(app) {
+            for evicted in iconCache.insert(image, for: app) {
+                iconAttempted.remove(evicted)
+                updated.removeValue(forKey: evicted)
+            }
+            updated[app] = image
+            changed = true
+        }
+        if changed {
+            icons = updated
+        }
+    }
+
+    /// Single-app fallback for views whose app name wasn't prefetched from the timeline.
+    func ensureIcon(for app: String) async {
+        await ensureIcons(for: [app])
     }
 }
