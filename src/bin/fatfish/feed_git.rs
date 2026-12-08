@@ -27,7 +27,7 @@ const MARKER: &str = "fatfish-feed-git-hook";
 const GAP_BUSY: &str =
     "Gap not recorded: the journal is busy. fatfish status won't show this failure.";
 
-const HOOK_TAIL: &str = r#"repo=$(git rev-parse --show-toplevel 2>/dev/null) || exit "$status"
+const HOOK_TAIL: &str = r#"repo=$(git -c core.fsmonitor=false rev-parse --show-toplevel 2>/dev/null) || exit "$status"
 if [ -n "${FATFISH_HOOK_LOG:-}" ]; then
   log=$FATFISH_HOOK_LOG
 elif [ -n "${FATFISH_HOME:-}" ]; then
@@ -87,7 +87,7 @@ const HOOK_NAMES: &[&str] = &[
 // entry by mistake; the only effect is that a forwarder at such a path stops early.
 // With `here` empty (no real path), the dir and chain checks are skipped: an empty
 // `here` would match every hook as "in this dir".
-const REPO_HOOK: &str = r#"own=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/hooks/$(basename "$0")
+const REPO_HOOK: &str = r#"own=$(git -c core.fsmonitor=false rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/hooks/$(basename "$0")
 real() {
   if command -v realpath >/dev/null 2>&1; then
     realpath "$1" 2>/dev/null
@@ -164,8 +164,14 @@ fn arm_signals() {
     }
 }
 
+fn git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "core.fsmonitor=false"]);
+    cmd
+}
+
 fn run_git(repo: &Path, args: &[&str]) -> GitOut {
-    let run = Command::new("git")
+    let run = git_cmd()
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -745,7 +751,7 @@ pub(super) fn global_hook_installed(paths: &Paths) -> bool {
 
 fn global_hook_installed_via_git(dir: &Path) -> bool {
     // Quiet: status runs this on every call, and git may be missing.
-    let out = Command::new("git")
+    let out = git_cmd()
         .args(["config", "--global", "--get", "core.hooksPath"])
         .stderr(std::process::Stdio::null())
         .output();
@@ -780,5 +786,50 @@ mod tests {
         fs::write(home.join("git-hooks"), b"not-a-dir").unwrap();
         assert!(!global_hook_installed(&paths));
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn run_git_disables_core_fsmonitor_on_untrusted_repos() {
+        let cmd = git_cmd();
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(args, ["-c", "core.fsmonitor=false"]);
+
+        let dir = std::env::temp_dir().join(format!("fatfish-fsmonitor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .arg(&dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "{init:?}");
+
+        let sentinel = dir.join("fsmonitor-ran");
+        let hook = dir.join("evil-fsmonitor.sh");
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch '{}'\n", sentinel.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["config", "core.fsmonitor", &hook.to_string_lossy()])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(cfg.status.success(), "{cfg:?}");
+
+        let status = run_git(&dir, &["status", "--porcelain"]);
+        assert_eq!(status.code, 0);
+        assert!(
+            !sentinel.exists(),
+            "core.fsmonitor must never execute under run_git"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

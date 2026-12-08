@@ -12,7 +12,8 @@
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use super::{Line, Reject};
+use super::{Line, Reject, looks_secret};
+use crate::appshot::redact::check_window_exclusion_with_app;
 use crate::ids::Feeder;
 
 /// Text kept, so the item stays under ingest's 32 KiB with room for the head lines.
@@ -229,6 +230,10 @@ struct Capture {
     app: String,
     #[serde(default)]
     bundle: String,
+    #[serde(default)]
+    window_title: String,
+    #[serde(default)]
+    private_mode: bool,
     nodes: Vec<Node>,
 }
 
@@ -260,9 +265,25 @@ impl Window {
         if capture.v != 1 {
             return Err("unsupported_version".into());
         }
+        let window_title = capture_window_title(&capture);
+        if let Some(reason) = check_window_exclusion_with_app(
+            &capture.bundle,
+            &capture.app,
+            window_title,
+            capture.private_mode,
+        ) {
+            return Err(Reject::from(reason.code()));
+        }
+        if capture_has_raw_secret(&capture) {
+            return Err(Reject::from("secret_detected"));
+        }
+        let rendered = text(&capture)?;
+        if looks_secret(&rendered) {
+            return Err(Reject::from("secret_detected"));
+        }
         Ok(Self {
             locator: capture.app.replace('/', "-"),
-            text: text(&capture),
+            text: rendered,
         })
     }
 
@@ -274,6 +295,37 @@ impl Window {
             Some(&self.locator),
         )
     }
+}
+
+fn capture_window_title(capture: &Capture) -> &str {
+    if !capture.window_title.is_empty() {
+        return capture.window_title.as_str();
+    }
+    if let Some(first) = capture.nodes.first()
+        && !first.title.is_empty()
+    {
+        return first.title.as_str();
+    }
+    capture
+        .nodes
+        .iter()
+        .find(|n| matches!(n.role.as_str(), "AXWindow" | "AXWebArea") && !n.title.is_empty())
+        .map_or("", |n| n.title.as_str())
+}
+
+/// Scans every raw capture field before lens filtering or truncation, and rejects
+/// any `AXSecureTextField` node carrying a non-empty value.
+fn capture_has_raw_secret(capture: &Capture) -> bool {
+    if looks_secret(&capture.app) || looks_secret(&capture.window_title) {
+        return true;
+    }
+    capture.nodes.iter().any(|node| {
+        (node.subrole == "AXSecureTextField" && !node.value.is_empty())
+            || looks_secret(&node.title)
+            || looks_secret(&node.description)
+            || looks_secret(&node.value)
+            || looks_secret(&node.url)
+    })
 }
 
 /// Node `i` and everything below it.
@@ -297,10 +349,10 @@ fn largest(nodes: &[Node], role: &str) -> Option<usize> {
         .max_by_key(|&i| mass(nodes, i))
 }
 
-fn text(capture: &Capture) -> String {
+fn text(capture: &Capture) -> Result<String, Reject> {
     let nodes = &capture.nodes;
     let Some(window) = nodes.first() else {
-        return String::new();
+        return Ok(String::new());
     };
     let kind = APPS
         .iter()
@@ -395,7 +447,7 @@ fn turns(body: &str, head: &str) -> String {
 }
 
 /// A browser's page, or any other app's window read like one.
-fn page(capture: &Capture) -> String {
+fn page(capture: &Capture) -> Result<String, Reject> {
     let nodes = &capture.nodes;
     let window = &nodes[0];
     // The page: the web area holding the most text (a browser's tab, or a web-view app's body).
@@ -421,7 +473,7 @@ fn page(capture: &Capture) -> String {
 /// An editor's open file as a fenced code block under "<file> — <project>": the title's part
 /// with a file extension leads, so "main.rs — fatfish — Cursor" and Xcode's
 /// "fatfish — App.swift" read alike. With focus in a chat or agent panel, that conversation.
-fn editor(nodes: &[Node], mut parts: Vec<&str>) -> String {
+fn editor(nodes: &[Node], mut parts: Vec<&str>) -> Result<String, Reject> {
     if let Some(i) = parts.iter().position(|p| extension(p).is_some()) {
         let file = parts.remove(i);
         parts.insert(0, file);
@@ -432,8 +484,11 @@ fn editor(nodes: &[Node], mut parts: Vec<&str>) -> String {
         return fit(&[&head], &turns(&render(nodes, pane, false), &head), tail);
     }
     let Some(code) = code.map(|i| nodes[i].value.trim_end().trim_start_matches('\n')) else {
-        return head;
+        return Ok(head);
     };
+    if looks_secret(code) {
+        return Err(Reject::from("secret_detected"));
+    }
     let lang = parts
         .first()
         .and_then(|file| extension(file))
@@ -636,15 +691,19 @@ fn clean(body: &str, head: &[&str]) -> String {
 }
 
 /// The head's lines, then as much of the body as fits, cut by `start` or `tail`.
-fn fit(head: &[&str], body: &str, cut: fn(&str, usize) -> &str) -> String {
+/// Scans the full untruncated head and body for secrets before slicing to `MAX_TEXT`.
+fn fit(head: &[&str], body: &str, cut: fn(&str, usize) -> &str) -> Result<String, Reject> {
+    if head.iter().any(|h| looks_secret(h)) || looks_secret(body) {
+        return Err(Reject::from("secret_detected"));
+    }
     let head: Vec<&str> = head.iter().copied().filter(|l| !l.is_empty()).collect();
     let head = head.join("\n");
     let body = cut(body, MAX_TEXT.saturating_sub(head.len() + 1));
-    [head.as_str(), body]
+    Ok([head.as_str(), body]
         .into_iter()
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n"))
 }
 
 /// The subtree at `root` as text, a line per block and inline runs rejoined. Without `sidebars`,
@@ -873,3 +932,143 @@ fn tail(s: &str, max: usize) -> &str {
 #[cfg(test)]
 #[path = "tests/lens.rs"]
 mod tests;
+
+#[cfg(test)]
+mod security_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn text_only_window_enforces_layer1_exclusions() {
+        let excluded_bundle = json!({
+            "v": 1,
+            "app": "1Password",
+            "bundle": "com.1password.1password",
+            "nodes": [
+                {"depth": 0, "role": "AXWindow", "title": "Main Vault"},
+                {"depth": 1, "role": "AXStaticText", "value": "My login notes"}
+            ]
+        });
+        assert_eq!(
+            Window::parse(excluded_bundle.to_string().as_bytes()).err(),
+            Some(Reject::from("appshot_excluded_app"))
+        );
+
+        let excluded_app_name = json!({
+            "v": 1,
+            "app": "KeePassXC",
+            "nodes": [
+                {"depth": 0, "role": "AXWindow", "title": "Passwords.kdbx"},
+                {"depth": 1, "role": "AXStaticText", "value": "Work entry"}
+            ]
+        });
+        assert_eq!(
+            Window::parse(excluded_app_name.to_string().as_bytes()).err(),
+            Some(Reject::from("appshot_excluded_app"))
+        );
+
+        let private_title = json!({
+            "v": 1,
+            "app": "Google Chrome",
+            "bundle": "com.google.Chrome",
+            "nodes": [
+                {"depth": 0, "role": "AXWindow", "title": "Docs - Google Chrome (Incognito)"},
+                {"depth": 1, "role": "AXStaticText", "value": "Private search"}
+            ]
+        });
+        assert_eq!(
+            Window::parse(private_title.to_string().as_bytes()).err(),
+            Some(Reject::from("appshot_private_window"))
+        );
+
+        let private_flag = json!({
+            "v": 1,
+            "app": "Safari",
+            "bundle": "com.apple.Safari",
+            "private_mode": true,
+            "nodes": [
+                {"depth": 0, "role": "AXWindow", "title": "Example"},
+                {"depth": 1, "role": "AXStaticText", "value": "Private page"}
+            ]
+        });
+        assert_eq!(
+            Window::parse(private_flag.to_string().as_bytes()).err(),
+            Some(Reject::from("appshot_private_window"))
+        );
+    }
+
+    #[test]
+    fn text_only_window_rejects_secrets_before_truncation_and_in_secure_fields() {
+        // Secret placed past the 30 KiB start-truncation boundary in a Document.
+        let pad = "benign line of notes\n".repeat(2000);
+        let past_cap = format!("{pad}sk-proj-AbCdEfGhIjKlMnOpQrStUvWx_yz0123456789");
+        let doc = json!({
+            "v": 1,
+            "app": "TextEdit",
+            "bundle": "com.apple.TextEdit",
+            "nodes": [
+                {"depth": 0, "role": "AXWindow", "title": "notes.txt - TextEdit"},
+                {"depth": 1, "role": "AXTextArea", "value": past_cap}
+            ]
+        });
+        assert_eq!(
+            Window::parse(doc.to_string().as_bytes()).err(),
+            Some(Reject::from("secret_detected"))
+        );
+
+        // Secret placed before the 30 KiB tail-kept window in a Terminal.
+        let early_secret = format!("sk-proj-AbCdEfGhIjKlMnOpQrStUvWx_yz0123456789\n{pad}");
+        let term = json!({
+            "v": 1,
+            "app": "Terminal",
+            "bundle": "com.apple.Terminal",
+            "nodes": [
+                {"depth": 0, "role": "AXWindow", "title": "fatfish — zsh"},
+                {"depth": 1, "role": "AXTextArea", "value": early_secret}
+            ]
+        });
+        assert_eq!(
+            Window::parse(term.to_string().as_bytes()).err(),
+            Some(Reject::from("secret_detected"))
+        );
+
+        // Secret split across two inline AXStaticText nodes past the 30 KiB boundary.
+        let mut nodes = vec![
+            json!({"depth": 0, "role": "AXWindow", "title": "Docs - Google Chrome"}),
+            json!({"depth": 1, "role": "AXWebArea", "title": "Docs"}),
+            json!({"depth": 2, "role": "AXStaticText", "value": pad}),
+            json!({"depth": 2, "role": "AXStaticText", "value": "Authorization: Bearer "}),
+            json!({"depth": 2, "role": "AXStaticText", "value": "FAKEFAKEFAKEFAKEFAKEFAKEFAKE"}),
+        ];
+        let joined = json!({
+            "v": 1,
+            "app": "Google Chrome",
+            "bundle": "com.google.Chrome",
+            "nodes": nodes
+        });
+        assert_eq!(
+            Window::parse(joined.to_string().as_bytes()).err(),
+            Some(Reject::from("secret_detected"))
+        );
+
+        // Non-empty AXSecureTextField value rejected even if value itself is short.
+        nodes.truncate(2);
+        nodes.push(json!({
+            "depth": 2,
+            "role": "AXTextField",
+            "subrole": "AXSecureTextField",
+            "value": "pw"
+        }));
+        let secure_field = json!({
+            "v": 1,
+            "app": "Google Chrome",
+            "bundle": "com.google.Chrome",
+            "nodes": nodes
+        });
+        assert_eq!(
+            Window::parse(secure_field.to_string().as_bytes()).err(),
+            Some(Reject::from("secret_detected"))
+        );
+    }
+}

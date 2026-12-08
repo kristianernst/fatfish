@@ -1,8 +1,12 @@
 //! `fatfish capture` and `fatfish capture-window`: window text/appshot capture
 //! and `fatfish-walker` invocation.
 
+use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::process::Command;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
 
 use fatfish::appshot;
 use fatfish::engine::{AppshotStore, Engine, Error, Hold, Reject, Status, Window};
@@ -13,8 +17,16 @@ use zeroize::Zeroizing;
 use super::{Cli, Fail, MAX_INPUT_BYTES, Ordered, copy, emit, say, terminal_stdin};
 
 const MAX_IMAGE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_WALKER_STDERR_BYTES: u64 = 256 * 1024;
 /// The walker's exit when nothing is in front.
 const WALKER_NO_WINDOW: i32 = 2;
+
+struct WalkerOutput {
+    status: ExitStatus,
+    stdout: Zeroizing<Vec<u8>>,
+    stderr: Vec<u8>,
+    stdout_overflow: bool,
+}
 
 impl Cli {
     /// The window in front (X11 or Wayland), via `fatfish-walker`, then the same store as `capture`.
@@ -22,21 +34,25 @@ impl Cli {
         &self,
         open: impl Fn() -> Result<Engine, Error>,
     ) -> Result<u8, Fail> {
-        // Off or paused: do not start a walk.
+        // Off or paused: do not start a walk or probe desktop D-Bus services.
         if let Some(line) = journal_window(&open()?)? {
             eprintln!("{line}");
-            notice_hold(&line);
             return Ok(1);
         }
-        let mut cmd = walker_cmd();
+        let mut cmd = walker_cmd().ok_or_else(|| {
+            Fail::Usage("Could not run fatfish-walker. See fatfish capture-window --help".into())
+        })?;
         if self.args.has("--grab") {
             cmd.arg("--grab");
         }
-        let out = cmd.output().map_err(|_| {
+        let out = run_walker(&mut cmd, MAX_INPUT_BYTES).map_err(|_| {
             Fail::Usage("Could not run fatfish-walker. See fatfish capture-window --help".into())
         })?;
         if !out.stderr.is_empty() {
             let _ = std::io::stderr().write_all(&out.stderr);
+        }
+        if out.stdout_overflow {
+            return self.store_window(&out.stdout, open);
         }
         if !out.status.success() {
             let code = out.status.code();
@@ -54,7 +70,6 @@ impl Cli {
         // Again before ingest, so a pause during the walk stores nothing.
         if let Some(line) = journal_window(&open()?)? {
             eprintln!("{line}");
-            notice_hold(&line);
             return Ok(1);
         }
         let code = self.store_window(&out.stdout, open)?;
@@ -219,14 +234,71 @@ fn notice(summary: &str, body: &str) {
     let _ = (summary, body);
 }
 
-fn notice_hold(line: &str) {
-    if off_notice(line) {
-        notice("Window capture is off", "Turn it on in fatfish sources");
+/// Every entry in a D-Bus address list must use a local `unix:` transport with a
+/// `path=` or `abstract=` target. Refuses `tcp:`, `nonce-tcp:`, `unixexec:`, `ibus:`,
+/// and any multi-entry list containing a non-`unix:` or malformed entry.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn unix_only_dbus_address(addr: &str) -> bool {
+    let addr = addr.trim();
+    if addr.is_empty() || addr.chars().any(char::is_control) {
+        return false;
     }
+    addr.split(';').all(|one| {
+        let Some(rest) = one.trim().strip_prefix("unix:") else {
+            return false;
+        };
+        if rest.is_empty() {
+            return false;
+        }
+        let mut has_target = false;
+        for pair in rest.split(',') {
+            let Some((key, value)) = pair.split_once('=') else {
+                return false;
+            };
+            if key.is_empty() || value.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return false;
+            }
+            if matches!(key, "path" | "abstract") {
+                has_target = true;
+            }
+        }
+        has_target
+    })
 }
 
-fn off_notice(line: &str) -> bool {
-    line == copy::source_line("window", false)
+/// Resolves validated `unix:` session bus addresses from `DBUS_SESSION_BUS_ADDRESS`,
+/// or `$XDG_RUNTIME_DIR/bus` when unset. Any explicit non-`unix:` value returns empty.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn session_bus_addresses_from(
+    env_addr: Option<&str>,
+    xdg_runtime_dir: Option<&Path>,
+) -> Vec<String> {
+    if let Some(raw) = env_addr {
+        if !unix_only_dbus_address(raw) {
+            return Vec::new();
+        }
+        return raw
+            .trim()
+            .split(';')
+            .map(|entry| entry.trim().to_owned())
+            .collect();
+    }
+    let Some(dir) = xdg_runtime_dir.filter(|dir| dir.is_absolute()) else {
+        return Vec::new();
+    };
+    let Some(bus) = dir.join("bus").to_str().map(str::to_owned) else {
+        return Vec::new();
+    };
+    if bus.contains([',', ';']) {
+        return Vec::new();
+    }
+    let candidate = format!("unix:path={bus}");
+    if unix_only_dbus_address(&candidate) {
+        vec![candidate]
+    } else {
+        Vec::new()
+    }
 }
 
 fn no_window_in_front(code: Option<i32>) -> bool {
@@ -246,7 +318,13 @@ fn captured_sentence(locator: &str, title: &str) -> String {
 fn quoted(title: &str) -> String {
     let clean: String = title
         .chars()
-        .map(|c| if hidden(c) { ' ' } else { c })
+        .map(|c| {
+            if crate::rows::is_terminal_hidden(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     match clean.chars().count() > 80 {
         true => {
@@ -258,21 +336,6 @@ fn quoted(title: &str) -> String {
     }
 }
 
-/// C0/C1 controls, plus bidi marks and the line and paragraph separators.
-fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{200E}'
-                | '\u{200F}'
-        )
-}
-
 /// The app name only. The window title stays in the journal.
 fn captured_body(raw: &[u8]) -> String {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(raw) else {
@@ -282,7 +345,17 @@ fn captured_body(raw: &[u8]) -> String {
 }
 
 fn flat(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let clean: String = s
+        .chars()
+        .map(|c| {
+            if crate::rows::is_terminal_hidden(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    clean.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn journal_window(engine: &Engine) -> Result<Option<String>, Fail> {
@@ -293,14 +366,77 @@ fn journal_window(engine: &Engine) -> Result<Option<String>, Fail> {
     })
 }
 
-fn walker_cmd() -> Command {
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(|dir| dir.join("fatfish-walker")));
-    match sibling.filter(|path| path.is_file()) {
-        Some(path) => Command::new(path),
-        None => Command::new("fatfish-walker"),
+fn walker_cmd() -> Option<Command> {
+    let exe = std::env::current_exe().ok()?;
+    let path = resolve_sibling_walker(&exe)?;
+    Some(Command::new(path))
+}
+
+/// Only runs a non-symlink, non-group/world-writable `fatfish-walker` sitting beside
+/// the `fatfish` binary (never falling back to ambient `PATH`).
+fn resolve_sibling_walker(current_exe: &Path) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = current_exe.parent() {
+        dirs.push(dir.to_path_buf());
     }
+    if let Ok(real) = fs::canonicalize(current_exe)
+        && let Some(dir) = real.parent()
+        && !dirs.iter().any(|existing| existing == dir)
+    {
+        dirs.push(dir.to_path_buf());
+    }
+    for dir in dirs {
+        let candidate = dir.join("fatfish-walker");
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_file() && meta.permissions().mode() & 0o022 == 0 {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Streams walker stdout up to `max_stdout + 1` bytes so a runaway or hostile walker
+/// cannot exhaust memory before the 8 MiB ceiling is enforced.
+fn run_walker(cmd: &mut Command, max_stdout: u64) -> std::io::Result<WalkerOutput> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout_pipe = child.stdout.take().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "missing walker stdout")
+    })?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(MAX_WALKER_STDERR_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let mut stdout = Zeroizing::new(Vec::new());
+    let read_res = stdout_pipe
+        .by_ref()
+        .take(max_stdout.saturating_add(1))
+        .read_to_end(&mut stdout);
+    drop(stdout_pipe);
+    let stdout_overflow = stdout.len() as u64 > max_stdout;
+    if stdout_overflow {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let stderr = stderr_handle.join().unwrap_or_default();
+    if !stdout_overflow {
+        read_res?;
+    }
+    Ok(WalkerOutput {
+        status,
+        stdout,
+        stderr,
+        stdout_overflow,
+    })
 }
 
 #[cfg(test)]
@@ -395,22 +531,130 @@ mod tests {
     }
 
     #[test]
-    fn the_window_off_line_is_the_off_notice() {
-        let off = copy::source_line("window", false);
+    fn dbus_session_bus_validator_allows_only_unix_transports() {
+        for good in [
+            "unix:path=/tmp/bus",
+            "unix:path=/run/user/1000/bus,guid=0123456789abcdef0123456789abcdef",
+            "unix:abstract=/tmp/dbus-abc123",
+            " unix:path=/a ; unix:path=/b ",
+            "unix:path=/tmp/bus\n",
+        ] {
+            assert!(
+                unix_only_dbus_address(good),
+                "expected valid unix address: {good:?}"
+            );
+        }
+        for bad in [
+            "",
+            "   ",
+            "unix:",
+            "unix:foo=bar",
+            "unix:path=",
+            "unix:path=/a;",
+            ";unix:path=/a",
+            "UNIX:path=/tmp/bus",
+            "unix:path=/tmp/bus\0extra",
+            "unix:path=/tmp/bus\nsecond",
+            "tcp:host=127.0.0.1,port=1",
+            "nonce-tcp:host=127.0.0.1,port=1,noncefile=/etc/passwd",
+            "unixexec:path=/bin/sh,argv1=-c,argv2=id",
+            "ibus:",
+            "autolaunch:",
+            "launchd:env=DBUS_LAUNCHD_SESSION_BUS_SOCKET",
+            "systemd:/run/dbus",
+            "unix:path=/a;tcp:host=127.0.0.1,port=1",
+            "unix:path=/a;nonce-tcp:host=127.0.0.1,port=1",
+            "unix:path=/a;unixexec:path=/bin/sh",
+            "unix:path=/a;ibus:",
+        ] {
+            assert!(
+                !unix_only_dbus_address(bad),
+                "expected refusal for non-unix address: {bad:?}"
+            );
+        }
         assert_eq!(
-            off,
+            session_bus_addresses_from(Some(" unix:path=/a ; unix:abstract=/b "), None),
+            vec!["unix:path=/a", "unix:abstract=/b"]
+        );
+        // An explicit non-unix DBUS_SESSION_BUS_ADDRESS must NOT fall back to XDG_RUNTIME_DIR.
+        assert!(
+            session_bus_addresses_from(
+                Some("tcp:host=127.0.0.1,port=1"),
+                Some(Path::new("/run/user/1000"))
+            )
+            .is_empty()
+        );
+        assert!(session_bus_addresses_from(Some(""), Some(Path::new("/run/user/1000"))).is_empty());
+        assert_eq!(
+            session_bus_addresses_from(None, Some(Path::new("/run/user/1000"))),
+            vec!["unix:path=/run/user/1000/bus"]
+        );
+        assert!(session_bus_addresses_from(None, Some(Path::new("relative/dir"))).is_empty());
+        assert!(session_bus_addresses_from(None, Some(Path::new("/run/user/a,b"))).is_empty());
+        assert!(session_bus_addresses_from(None, None).is_empty());
+    }
+
+    #[test]
+    fn resolve_sibling_walker_requires_safe_sibling_and_never_uses_path() {
+        let dir =
+            std::env::temp_dir().join(format!("fatfish-walker-resolve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fake_exe = dir.join("fatfish");
+        fs::write(&fake_exe, b"exe").unwrap();
+        assert_eq!(resolve_sibling_walker(&fake_exe), None);
+
+        let walker = dir.join("fatfish-walker");
+        fs::write(&walker, b"walker").unwrap();
+        fs::set_permissions(&walker, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            resolve_sibling_walker(&fake_exe).as_deref(),
+            Some(walker.as_path())
+        );
+
+        // Group- or world-writable walker is refused.
+        fs::set_permissions(&walker, fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(resolve_sibling_walker(&fake_exe), None);
+        fs::set_permissions(&walker, fs::Permissions::from_mode(0o757)).unwrap();
+        assert_eq!(resolve_sibling_walker(&fake_exe), None);
+
+        // Symlinked walker is refused.
+        fs::remove_file(&walker).unwrap();
+        let target = dir.join("real-walker");
+        fs::write(&target, b"real").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&target, &walker).unwrap();
+        assert_eq!(resolve_sibling_walker(&fake_exe), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_walker_caps_stdout_streaming_at_limit() {
+        let mut small = Command::new("/bin/sh");
+        small.args(["-c", "printf 'hello'"]);
+        let out = run_walker(&mut small, 64).unwrap();
+        assert!(out.status.success());
+        assert!(!out.stdout_overflow);
+        assert_eq!(out.stdout.as_slice(), b"hello");
+
+        let mut huge = Command::new("/bin/sh");
+        huge.args(["-c", "dd if=/dev/zero bs=1024 count=64 2>/dev/null"]);
+        let out = run_walker(&mut huge, 1024).unwrap();
+        assert!(out.stdout_overflow);
+        assert_eq!(out.stdout.len(), 1025);
+    }
+
+    #[test]
+    fn window_hold_lines_match_expected_copy() {
+        assert_eq!(
+            copy::source_line("window", false),
             "Window capture is off. Run fatfish source enable window."
         );
-        assert!(off_notice(&off));
-        assert!(!off_notice(&copy::source_line("window", true)));
         assert_eq!(
             copy::source_line("window", true),
             "Window capture is paused. Run fatfish source resume window."
         );
-        for feeder in ["note", "git", "shell", "transcript", "codex", "cursor"] {
-            assert!(!off_notice(&copy::source_line(feeder, false)));
-            assert!(!off_notice(&copy::source_line(feeder, true)));
-        }
     }
 
     #[test]
@@ -436,5 +680,40 @@ mod tests {
         engine.set_source(Feeder::Window, Ask::Disable).unwrap();
         assert_eq!(hold(&engine).as_deref(), Some(off));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_window_rejects_excluded_private_and_late_secret_before_opening_journal() {
+        let cli = Cli {
+            args: crate::Args::parse(&["capture".into(), "--json".into()])
+                .ok()
+                .unwrap(),
+            json: true,
+            paths: None,
+            stored: std::cell::Cell::new(0),
+        };
+        let never_open = || -> Result<Engine, Error> {
+            panic!("excluded, private, or secret captures must reject before opening the journal")
+        };
+
+        let excluded = br#"{"v":1,"app":"1Password","bundle":"com.1password.1password","nodes":[{"depth":0,"role":"AXWindow","title":"Vault"},{"depth":1,"role":"AXStaticText","value":"Entry"}]}"#;
+        assert_eq!(cli.store_window(excluded, never_open).ok(), Some(1));
+
+        let private = br#"{"v":1,"app":"Google Chrome","bundle":"com.google.Chrome","nodes":[{"depth":0,"role":"AXWindow","title":"Docs - Google Chrome (Incognito)"},{"depth":1,"role":"AXStaticText","value":"Private"}]}"#;
+        assert_eq!(cli.store_window(private, never_open).ok(), Some(1));
+
+        let pad = "benign text line\n".repeat(2500);
+        let late_secret = serde_json::to_vec(&serde_json::json!({
+            "v": 1,
+            "app": "TextEdit",
+            "bundle": "com.apple.TextEdit",
+            "nodes": [
+                {"depth": 0, "role": "AXWindow", "title": "notes.txt - TextEdit"},
+                {"depth": 1, "role": "AXTextArea", "value": format!("{pad}sk-proj-AbCdEfGhIjKlMnOpQrStUvWx_yz0123456789")}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(cli.store_window(&late_secret, never_open).ok(), Some(1));
+        assert_eq!(cli.stored.get(), 0);
     }
 }
