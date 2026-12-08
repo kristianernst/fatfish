@@ -215,6 +215,8 @@ pub struct Hit {
     pub locator: Option<String>,
     pub at: String,
     pub snippet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<bool>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1390,6 +1392,7 @@ fn hit(record: &Record, snippet_bytes: usize) -> Result<Hit, Error> {
             locator: text(&envelope["item"]["locator"]),
             at,
             snippet: journal::snippet(body, snippet_bytes),
+            image: (record.image_availability == "retained").then_some(true),
         }),
         _ => Err(Error::of("internal")),
     }
