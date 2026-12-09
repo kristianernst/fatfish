@@ -3706,3 +3706,408 @@ fn rpc_warm_reader_observes_external_cli_and_rpc_writes_immediately() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+/// `fatfish rpc` `"moments"` serves clustered moments over the warm reader with optional inline
+/// `"items"` (respecting `snippet_bytes`), feeder filters, limit bounds (1..=100), and immediate
+/// freshness across external CLI writes and `forget`.
+#[test]
+fn rpc_moments_serves_warm_moments_with_optional_items_and_freshness() {
+    use std::collections::BTreeSet;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use time::OffsetDateTime;
+    use time::format_description::well_known::Rfc3339;
+
+    let home = Home::new("rpc-moments");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    assert_eq!(home.run(&["source", "enable", "git"], "", false).code, 0);
+    assert_eq!(home.run(&["source", "enable", "notes"], "", false).code, 0);
+    assert_eq!(home.run(&["source", "enable", "window"], "", false).code, 0);
+
+    let mut cmd = home.command();
+    cmd.env("TZ", "UTC")
+        .arg("--home")
+        .arg(home.0.join("h"))
+        .arg("rpc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut call = |req: &str| -> Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad json {line:?}: {e}"))
+    };
+
+    // Empty journal: both without and with `include_items: true`.
+    let empty_plain = call(r#"{"id":1,"cmd":"moments"}"#);
+    assert_eq!(empty_plain["ok"], true, "{empty_plain}");
+    assert_eq!(empty_plain["result"]["schema_version"], 1);
+    assert_eq!(
+        empty_plain["result"]["moments"].as_array().unwrap().len(),
+        0
+    );
+    assert!(empty_plain["result"].get("items").is_none());
+
+    let empty_with_items = call(r#"{"id":2,"cmd":"moments","include_items":true}"#);
+    assert_eq!(empty_with_items["ok"], true, "{empty_with_items}");
+    assert_eq!(empty_with_items["result"]["schema_version"], 1);
+    assert_eq!(
+        empty_with_items["result"]["moments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        empty_with_items["result"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // External CLI ingest across multiple feeders and timestamps while rpc stays warm and idle.
+    let now = OffsetDateTime::now_utc();
+    let d_two = (now - time::Duration::days(2)).date();
+    let d_three = (now - time::Duration::days(3)).date();
+    let utc_at = |date: time::Date, h: u8, m: u8| {
+        date.with_hms(h, m, 0)
+            .unwrap()
+            .assume_utc()
+            .format(&Rfc3339)
+            .unwrap()
+    };
+    let long_body = format!(
+        "Implement warm rpc moments\n{}",
+        "detailed commit rationale ".repeat(20)
+    );
+    let lines = format!(
+        "{}\n{}\n{}\n",
+        serde_json::json!({
+            "v": 1, "feeder": "git", "ref": "rm-1", "locator": "fatfish",
+            "captured": utc_at(d_three, 10, 0),
+            "text": "Initial rpc schema draft"
+        }),
+        serde_json::json!({
+            "v": 1, "feeder": "git", "ref": "rm-2", "locator": "fatfish",
+            "captured": utc_at(d_two, 12, 0),
+            "text": long_body
+        }),
+        serde_json::json!({
+            "v": 1, "feeder": "git", "ref": "rm-3", "locator": "fatfish",
+            "captured": utc_at(d_two, 12, 10),
+            "text": "Keep snippets compact at snippet_bytes"
+        }),
+    );
+    let ext_git = home.raw(&["ingest", "--wait", "0"], &lines, false);
+    assert_eq!(ext_git.code, 0, "external git ingest blocked: {ext_git:?}");
+
+    // Also add a live note via RPC itself.
+    let note_res = call(
+        r#"{"id":3,"cmd":"note","text":"RPC note observed by moments","ref":"rm-note","locator":"fatfish"}"#,
+    );
+    assert_eq!(note_res["ok"], true, "{note_res}");
+    assert_eq!(note_res["result"]["status"], "ok");
+    let note_id = note_res["result"]["id"].as_str().unwrap().to_owned();
+
+    // Without `include_items`: matches `recent --moments --json` schema and omits `items`.
+    let plain = call(r#"{"id":4,"cmd":"moments","limit":50,"snippet_bytes":80}"#);
+    assert_eq!(plain["ok"], true, "{plain}");
+    assert_eq!(plain["result"]["schema_version"], 1);
+    assert!(plain["result"].get("items").is_none());
+    let plain_moments = plain["result"]["moments"].as_array().unwrap();
+    assert_eq!(plain_moments.len(), 3, "{plain_moments:#?}");
+
+    // Compare against cold CLI `recent --moments --json` under the same UTC timezone.
+    let mut cli_cmd = home.command();
+    cli_cmd
+        .env("TZ", "UTC")
+        .arg("--home")
+        .arg(home.0.join("h"))
+        .args([
+            "recent",
+            "--moments",
+            "--json",
+            "--limit",
+            "50",
+            "--snippet-bytes",
+            "80",
+        ]);
+    let cli_run = run(cli_cmd, "", true);
+    assert_eq!(cli_run.code, 0, "{cli_run:?}");
+    let cli_json: Value = serde_json::from_str(cli_run.out.trim()).unwrap();
+    assert_eq!(plain["result"], cli_json);
+
+    // With `include_items: true`: returns every unique referenced Hit, truncated to `snippet_bytes`.
+    let hydrated =
+        call(r#"{"id":5,"cmd":"moments","limit":100,"snippet_bytes":80,"include_items":true}"#);
+    assert_eq!(hydrated["ok"], true, "{hydrated}");
+    assert_eq!(hydrated["result"]["schema_version"], 1);
+    let hydrated_moments = hydrated["result"]["moments"].as_array().unwrap();
+    assert_eq!(hydrated_moments, plain_moments);
+    let items = hydrated["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4, "{items:#?}");
+    let expected_ids: BTreeSet<&str> = hydrated_moments
+        .iter()
+        .flat_map(|m| m["item_ids"].as_array().unwrap().iter())
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let returned_ids: BTreeSet<&str> = items.iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(returned_ids, expected_ids);
+    for item in items {
+        assert_eq!(item["v"], 1);
+        let snippet = item["snippet"].as_str().unwrap();
+        assert!(
+            snippet.len() <= 80,
+            "snippet must respect snippet_bytes=80, got len {}: {snippet:?}",
+            snippet.len()
+        );
+    }
+
+    // Feeder filtering: both `feeders` array and singular `feeder`.
+    let git_only = call(r#"{"id":6,"cmd":"moments","feeders":["git"],"include_items":true}"#);
+    assert_eq!(git_only["ok"], true, "{git_only}");
+    assert_eq!(git_only["result"]["moments"].as_array().unwrap().len(), 2);
+    let git_items = git_only["result"]["items"].as_array().unwrap();
+    assert_eq!(git_items.len(), 3);
+    assert!(git_items.iter().all(|i| i["feeder"] == "git"));
+
+    let note_only = call(r#"{"id":7,"cmd":"moments","feeder":"note","include_items":true}"#);
+    assert_eq!(note_only["ok"], true, "{note_only}");
+    assert_eq!(note_only["result"]["moments"].as_array().unwrap().len(), 1);
+    let note_items = note_only["result"]["items"].as_array().unwrap();
+    assert_eq!(note_items.len(), 1);
+    assert_eq!(note_items[0]["id"], note_id);
+
+    // Validation bounds: limit 0 / 101, snippet_bytes < 40, non-bool include_items -> usage.
+    for bad_req in [
+        r#"{"id":8,"cmd":"moments","limit":0}"#,
+        r#"{"id":9,"cmd":"moments","limit":101}"#,
+        r#"{"id":10,"cmd":"moments","snippet_bytes":10}"#,
+        r#"{"id":11,"cmd":"moments","include_items":"yes"}"#,
+    ] {
+        let err = call(bad_req);
+        assert_eq!(
+            (err["ok"].as_bool(), err["code"].as_str()),
+            (Some(false), Some("usage")),
+            "{bad_req} -> {err}"
+        );
+    }
+
+    // External CLI write while rpc stays warm is observed immediately in `moments`.
+    let ext_win = home.raw(
+        &["capture", "--wait", "0"],
+        &serde_json::json!({
+            "v": 1,
+            "app": "Firefox",
+            "bundle": "org.mozilla.firefox",
+            "nodes": [
+                {"depth": 0, "role": "AXWindow", "title": "External freshness tab — Mozilla Firefox"},
+                {"depth": 1, "role": "AXStaticText", "value": "Observed immediately by warm rpc moments"}
+            ]
+        })
+        .to_string(),
+        false,
+    );
+    assert_eq!(ext_win.code, 0, "external capture blocked: {ext_win:?}");
+    let win_id = ext_win.json()[0]["id"].as_str().unwrap().to_owned();
+
+    let after_ext = call(r#"{"id":12,"cmd":"moments","feeders":["window"],"include_items":true}"#);
+    assert_eq!(after_ext["ok"], true, "{after_ext}");
+    let win_items = after_ext["result"]["items"].as_array().unwrap();
+    assert_eq!(win_items.len(), 1);
+    assert_eq!(win_items[0]["id"], win_id);
+
+    // External `forget --all --yes --wait 0` is also observed immediately without blocking.
+    let forgot = home.raw(&["forget", "--all", "--yes", "--wait", "0"], "", false);
+    assert_eq!(forgot.code, 0, "external forget blocked: {forgot:?}");
+    let after_forget = call(r#"{"id":13,"cmd":"moments","include_items":true}"#);
+    assert_eq!(after_forget["ok"], true, "{after_forget}");
+    assert_eq!(
+        after_forget["result"]["moments"].as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(after_forget["result"]["items"].as_array().unwrap().len(), 0);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+/// `fatfish rpc` `"show_image"` materializes retained images over the warm reader and returns
+/// typed `image_not_found` / `not_found` / `usage` errors cleanly.
+#[test]
+fn rpc_show_image_materializes_over_warm_reader_and_reports_typed_errors() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Stdio;
+
+    use fatfish::appshot::encode_base64;
+    use fatfish::appshot::webp::synthetic_webp_vp8l;
+
+    let home = Home::new("rpc-show-image");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    assert_eq!(home.run(&["source", "enable", "notes"], "", false).code, 0);
+    assert_eq!(home.run(&["source", "enable", "window"], "", false).code, 0);
+    assert_eq!(
+        home.raw(&["source", "enable", "window", "--images"], "", false)
+            .code,
+        0
+    );
+
+    // 1. Note without image.
+    let note_run = home.raw(
+        &[
+            "ingest",
+            "--feeder",
+            "note",
+            "--text",
+            "Plain note no image",
+        ],
+        "",
+        false,
+    );
+    assert_eq!(note_run.code, 0, "{note_run:?}");
+    let note_id = note_run.json()[0]["id"].as_str().unwrap().to_owned();
+
+    // 2. Window capture without image.
+    let text_win = home.raw(
+        &["capture"],
+        &serde_json::json!({
+            "v": 1,
+            "app": "TextEdit",
+            "bundle": "com.apple.TextEdit",
+            "nodes": [
+                {"depth": 0, "role": "AXWindow", "title": "Text only"},
+                {"depth": 1, "role": "AXTextArea", "value": "No screenshot attached"}
+            ]
+        })
+        .to_string(),
+        false,
+    );
+    assert_eq!(text_win.code, 0, "{text_win:?}");
+    let text_win_id = text_win.json()[0]["id"].as_str().unwrap().to_owned();
+
+    // 3. Window capture WITH synthetic WebP image.
+    let webp = synthetic_webp_vp8l(320, 200);
+    let img_payload = serde_json::json!({
+        "v": 1,
+        "app": "SyntheticDesign",
+        "bundle": "dev.synthetic.design",
+        "window_title": "Design canvas",
+        "ax_text": "Design canvas\nPaired appshot for warm rpc show_image",
+        "image": {
+            "mime_type": "image/webp",
+            "data_base64": encode_base64(&webp),
+            "original_width": 640,
+            "original_height": 400
+        }
+    })
+    .to_string();
+    let img_win = home.raw(&["capture", "--image"], &img_payload, false);
+    assert_eq!(img_win.code, 0, "{img_win:?}");
+    let img_json = &img_win.json()[0];
+    assert_eq!(img_json["status"], "ok");
+    assert_eq!(img_json["image"], true);
+    let img_id = img_json["id"].as_str().unwrap().to_owned();
+
+    let mut cmd = home.command();
+    cmd.arg("--home")
+        .arg(home.0.join("h"))
+        .arg("rpc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut call = |req: &str| -> Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad json {line:?}: {e}"))
+    };
+
+    // Missing `item_id` must return `usage` (never fall back to correlation `id`).
+    let bad = call(&format!(r#"{{"id":"{img_id}","cmd":"show_image"}}"#));
+    assert_eq!(
+        (bad["ok"].as_bool(), bad["code"].as_str()),
+        (Some(false), Some("usage")),
+        "{bad}"
+    );
+
+    // Unknown ID returns `not_found`.
+    let missing = call(r#"{"id":2,"cmd":"show_image","item_id":"missing-item-id"}"#);
+    assert_eq!(
+        (missing["ok"].as_bool(), missing["code"].as_str()),
+        (Some(false), Some("not_found")),
+        "{missing}"
+    );
+
+    // Existing note and text-only window return `image_not_found`.
+    for (rpc_id, target_id) in [(3, &note_id), (4, &text_win_id)] {
+        let no_img = call(&format!(
+            r#"{{"id":{rpc_id},"cmd":"show_image","item_id":"{target_id}"}}"#
+        ));
+        assert_eq!(
+            (no_img["ok"].as_bool(), no_img["code"].as_str()),
+            (Some(false), Some("image_not_found")),
+            "{no_img}"
+        );
+    }
+
+    // Pictured window materializes owner-only view file and returns metadata.
+    let shown = call(&format!(
+        r#"{{"id":5,"cmd":"show_image","item_id":"{img_id}"}}"#
+    ));
+    assert_eq!(shown["ok"], true, "{shown}");
+    assert_eq!(shown["result"]["id"], img_id);
+    assert_eq!(shown["result"]["mime_type"], "image/webp");
+    assert_eq!(shown["result"]["width"], 320);
+    assert_eq!(shown["result"]["height"], 200);
+    let view_path = PathBuf::from(shown["result"]["image_path"].as_str().unwrap());
+    let views_dir = home.0.join("h/cache/views");
+    assert!(
+        view_path.starts_with(&views_dir),
+        "view must live under {}: {}",
+        views_dir.display(),
+        view_path.display()
+    );
+    let meta = fs::symlink_metadata(&view_path).unwrap();
+    assert!(meta.is_file() && !meta.file_type().is_symlink());
+    assert_eq!(meta.mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&view_path).unwrap(), webp);
+
+    // Unlink and re-materialize over the SAME warm rpc process.
+    fs::remove_file(&view_path).unwrap();
+    let again = call(&format!(
+        r#"{{"id":6,"cmd":"show_image","item_id":"{img_id}"}}"#
+    ));
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(
+        PathBuf::from(again["result"]["image_path"].as_str().unwrap()),
+        view_path
+    );
+    assert!(view_path.exists());
+
+    // `moments` with `include_items: true` surfaces `has_image: true` and `image: true` on the hit.
+    let moms = call(r#"{"id":7,"cmd":"moments","include_items":true}"#);
+    assert_eq!(moms["ok"], true, "{moms}");
+    let img_hit = moms["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == img_id)
+        .expect("pictured item in moments items");
+    assert_eq!(img_hit["image"], true);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}

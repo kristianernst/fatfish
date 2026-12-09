@@ -14,6 +14,11 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
                 == #"{"cmd":"search","feeders":["window"],"id":3,"limit":50,"snippet_bytes":2000,"terms":"auth token"}"# + "\n")
         #expect(text(RPCRequest.show(id: "5c2a9d40").line(id: 4)) == #"{"cmd":"show","id":4,"item_id":"5c2a9d40"}"# + "\n")
         #expect(text(RPCRequest.note(text: "Swapped the sleep").line(id: 5)) == #"{"cmd":"note","id":5,"text":"Swapped the sleep"}"# + "\n")
+        #expect(text(RPCRequest.moments(RPCQuery()).line(id: 6)) == #"{"cmd":"moments","id":6,"limit":50,"snippet_bytes":2000}"# + "\n")
+        #expect(
+            text(RPCRequest.moments(RPCQuery(feeders: [.window]), includeItems: true).line(id: 7))
+                == #"{"cmd":"moments","feeders":["window"],"id":7,"include_items":true,"limit":50,"snippet_bytes":2000}"# + "\n")
+        #expect(text(RPCRequest.showImage(id: "5c2a9d40").line(id: 8)) == #"{"cmd":"show_image","id":8,"item_id":"5c2a9d40"}"# + "\n")
     }
 
     @Test func aWindowTravelsAsOneLineWhateverItHolds() throws {
@@ -117,6 +122,23 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         let shown = try RPCCodec.result(ShownItem.self, stdout: Data(pictured.utf8))
         #expect(shown.text == "All of it")
         #expect(shown.imagePath == "/tmp/views/a.webp")
+    }
+
+    @Test func showImageReplyDecodesOverRpc() throws {
+        let reply = Data(
+            #"{"id":11,"ok":true,"result":{"id":"a","image_path":"/tmp/views/a.webp","mime_type":"image/webp","width":1568,"height":980}}"#
+                .utf8)
+        let image = try RPCCodec.result(ShownImage.self, rpcReply: reply)
+        #expect(image.id == "a")
+        #expect(image.imagePath == "/tmp/views/a.webp")
+        #expect(image.mimeType == "image/webp")
+        #expect(image.width == 1568)
+        #expect(image.height == 980)
+
+        let missing = Data(#"{"id":12,"ok":false,"code":"image_not_found","retryable":false}"#.utf8)
+        #expect(throws: FatfishError.refused(code: "image_not_found")) {
+            _ = try RPCCodec.result(ShownImage.self, rpcReply: missing)
+        }
     }
 
     @Test func timestampsAreRfc3339WithOrWithoutAFraction() {
@@ -275,6 +297,26 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
             #expect(throws: FatfishError.unreadable) { try Self.reply(line) }
         }
     }
+
+    @Test func hydratedMomentsDecodesInlineItemsOverRpc() throws {
+        let withItems = Data(
+            #"{"id":4,"ok":true,"result":{"schema_version":1,"moments":[{"id":"0b1c2d3e4f506172","day":"Today","display_time":"14:28","started_at":"2026-12-07T14:21:00Z","ended_at":"2026-12-07T14:28:00Z","title":"Checkout payment step","apps":["Design","checkout-web"],"item_ids":["a","b"],"has_image":true}],"items":[{"v":1,"id":"a","feeder":"window","ref":null,"locator":"Design","at":"2026-12-07T14:21:00Z","snippet":"Checkout redesign","image":true},{"v":1,"id":"b","feeder":"git","ref":"9c41e07","locator":"checkout-web","at":"2026-12-07T14:28:00Z","snippet":"Keep Apple Pay above the card form"}]}}"#
+                .utf8)
+        let moments = try RPCCodec.result(MomentsReply.self, rpcReply: withItems).hydratedMoments()
+        let moment = try #require(moments.first)
+        #expect(moments.count == 1)
+        #expect(moment.id == "0b1c2d3e4f506172")
+        #expect(moment.title == "Checkout payment step")
+        #expect(moment.items.map(\.id) == ["b", "a"])
+        #expect(moment.items[1].hasImage)
+
+        // Without inline `items`, `hydratedMoments()` fails closed as unreadable.
+        #expect(throws: FatfishError.unreadable) { try Self.reply(Self.line).hydratedMoments() }
+
+        // Empty moments + empty items returns an empty array cleanly.
+        let empty = Data(#"{"id":5,"ok":true,"result":{"schema_version":1,"moments":[],"items":[]}}"#.utf8)
+        #expect(try RPCCodec.result(MomentsReply.self, rpcReply: empty).hydratedMoments().isEmpty)
+    }
 }
 
 @Suite struct ProvenanceTests {
@@ -293,13 +335,13 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         }
     }
 
-    @Test func clientRejectsUnsafeIDsAndSkipsMomentsWhenRecentIsEmpty() async throws {
+    @Test func clientRejectsUnsafeIDsAndHandlesEmptyMomentsOverSingleRpc() async throws {
         actor CountingEmptyBackend: FatfishBackend {
             private(set) var rpcCalls = 0
             private(set) var runs: [[String]] = []
             func rpc(_ line: Data, id: Int) -> Data {
                 rpcCalls += 1
-                return Data(#"{"id":\#(id),"ok":true,"result":[]}"#.utf8)
+                return Data(#"{"id":\#(id),"ok":true,"result":{"schema_version":1,"moments":[],"items":[]}}"#.utf8)
             }
             func run(_ arguments: [String], stdin: Data?) -> Data {
                 runs.append(arguments)
@@ -316,6 +358,8 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         await #expect(throws: FatfishError.usage) { _ = try await client.text(of: "--all") }
         await #expect(throws: FatfishError.usage) { _ = try await client.forget(.item("-bad")) }
         #expect(await client.image(of: "--flag") == nil)
+        #expect(await backend.rpcCalls == 1)
+        #expect(await backend.runs.isEmpty)
     }
 
     @Test func forgetDetailedDecodesForgottenGaps() async throws {
@@ -330,39 +374,79 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         #expect(result == ForgetResult(items: 0, gaps: 3))
     }
 
-    @Test func momentsHydratesOlderItemIDsViaBatchShow() async throws {
-        actor PagedMomentsBackend: FatfishBackend {
-            private(set) var requestedShowIDs: [[String]] = []
+    @Test func momentsHydratesAllItemsInSingleWarmRpcWithZeroSubprocesses() async throws {
+        actor WarmMomentsBackend: FatfishBackend {
+            private(set) var rpcCommands: [String] = []
+            private(set) var runs: [[String]] = []
             func rpc(_ line: Data, id: Int) -> Data {
-                let text = String(decoding: line, as: UTF8.self)
-                if text.contains(#""cmd":"recent""#) {
-                    return Data(
-                        #"{"id":\#(id),"ok":true,"result":[{"v":1,"id":"new1","feeder":"note","ref":null,"locator":null,"at":"2026-12-07T14:21:00Z","snippet":"Recent note"}]}"#
-                            .utf8)
-                }
-                if text.contains(#""cmd":"show""#),
-                    let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                    let ids = obj["ids"] as? [String]
+                if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                    let cmd = obj["cmd"] as? String
                 {
-                    requestedShowIDs.append(ids)
-                    return Data(
-                        #"{"id":\#(id),"ok":true,"result":[{"v":1,"id":"old51","feeder":"window","ref":null,"locator":"Editor","at":"2026-12-06T11:00:00Z","text":"Older item\nRecovered body"}]}"#
-                            .utf8)
+                    rpcCommands.append(cmd)
+                    if cmd == "moments", obj["include_items"] as? Bool == true {
+                        return Data(
+                            #"{"id":\#(id),"ok":true,"result":{"schema_version":1,"moments":[{"id":"m-new","day":"Today","display_time":"14:21","started_at":"2026-12-07T14:21:00Z","ended_at":"2026-12-07T14:21:00Z","title":"Recent note","apps":[],"item_ids":["new1"],"has_image":false},{"id":"m-old","day":"Yesterday","display_time":"Yesterday 11:00","started_at":"2026-12-06T11:00:00Z","ended_at":"2026-12-06T11:00:00Z","title":"Older work","apps":["Editor"],"item_ids":["old51"],"has_image":false}],"items":[{"v":1,"id":"new1","feeder":"note","ref":null,"locator":null,"at":"2026-12-07T14:21:00Z","snippet":"Recent note"},{"v":1,"id":"old51","feeder":"window","ref":null,"locator":"Editor","at":"2026-12-06T11:00:00Z","snippet":"Older item\nRecovered body"}]}}"#
+                                .utf8)
+                    }
                 }
                 return Data(#"{"id":\#(id),"ok":false,"code":"usage","retryable":false}"#.utf8)
             }
             func run(_ arguments: [String], stdin: Data?) -> Data {
-                Data(
-                    #"{"schema_version":1,"moments":[{"id":"m-new","day":"Today","display_time":"14:21","started_at":"2026-12-07T14:21:00Z","ended_at":"2026-12-07T14:21:00Z","title":"Recent note","apps":[],"item_ids":["new1"],"has_image":false},{"id":"m-old","day":"Yesterday","display_time":"Yesterday 11:00","started_at":"2026-12-06T11:00:00Z","ended_at":"2026-12-06T11:00:00Z","title":"Older work","apps":["Editor"],"item_ids":["old51"],"has_image":false}]}"#
-                        .utf8 + [0x0A])
+                runs.append(arguments)
+                return Data()
             }
         }
-        let backend = PagedMomentsBackend()
+        let backend = WarmMomentsBackend()
         let client = FatfishClient(backend: backend)
         let moments = try await client.moments()
         #expect(moments.map(\.id) == ["m-new", "m-old"])
         #expect(moments[1].items.map(\.id) == ["old51"])
         #expect(moments[1].items.first?.title == "Older item")
-        #expect(await backend.requestedShowIDs == [["old51"]])
+        #expect(await backend.rpcCommands == ["moments"])
+        #expect(await backend.runs.isEmpty)
+    }
+
+    @Test func imageUsesWarmRpcAndValidatesPath() async {
+        actor WarmImageBackend: FatfishBackend {
+            private(set) var rpcCommands: [String] = []
+            private(set) var runs: [[String]] = []
+            func rpc(_ line: Data, id: Int) -> Data {
+                guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                    let cmd = obj["cmd"] as? String
+                else {
+                    return Data(#"{"id":\#(id),"ok":false,"code":"invalid_json","retryable":false}"#.utf8)
+                }
+                rpcCommands.append(cmd)
+                guard cmd == "show_image", let itemID = obj["item_id"] as? String else {
+                    return Data(#"{"id":\#(id),"ok":false,"code":"usage","retryable":false}"#.utf8)
+                }
+                switch itemID {
+                case "ok1":
+                    return Data(
+                        #"{"id":\#(id),"ok":true,"result":{"id":"ok1","image_path":"/tmp/views/ok1.webp","mime_type":"image/webp","width":640,"height":480}}"#
+                            .utf8)
+                case "unsafe1":
+                    return Data(
+                        #"{"id":\#(id),"ok":true,"result":{"id":"unsafe1","image_path":"/tmp/../etc/passwd","mime_type":"image/webp","width":640,"height":480}}"#
+                            .utf8)
+                case "noimg":
+                    return Data(#"{"id":\#(id),"ok":false,"code":"image_not_found","retryable":false}"#.utf8)
+                default:
+                    return Data(#"{"id":\#(id),"ok":false,"code":"not_found","retryable":false}"#.utf8)
+                }
+            }
+            func run(_ arguments: [String], stdin: Data?) -> Data {
+                runs.append(arguments)
+                return Data()
+            }
+        }
+        let backend = WarmImageBackend()
+        let client = FatfishClient(backend: backend)
+        #expect(await client.image(of: "ok1")?.path == "/tmp/views/ok1.webp")
+        #expect(await client.image(of: "unsafe1") == nil)
+        #expect(await client.image(of: "noimg") == nil)
+        #expect(await client.image(of: "missing") == nil)
+        #expect(await backend.rpcCommands == ["show_image", "show_image", "show_image", "show_image"])
+        #expect(await backend.runs.isEmpty)
     }
 }

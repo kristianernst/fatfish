@@ -23,6 +23,38 @@ public enum WindowCaptureBridge {
     static let maxImageInputBytes = 16 * 1024 * 1024
     /// Overall wall-clock deadline for one AX tree walk.
     static let maxWalkDuration: Duration = .seconds(5)
+    /// Pure non-text structural/chrome AX roles whose `kAXValueAttribute` carries no document text.
+    /// Skipping the second synchronous AX IPC round-trip on these roles avoids thousands of Mach calls
+    /// while still walking all of their children and enforcing `AXHelper.isSecure` on every node first.
+    private static let nonTextContainerRoles: Set<String> = [
+        "AXWindow",
+        "AXApplication",
+        "AXToolbar",
+        "AXMenuBar",
+        "AXMenu",
+        "AXScrollBar",
+        "AXTabGroup",
+        "AXScrollArea",
+        "AXSplitGroup",
+        "AXSplitter",
+        "AXImage",
+        "AXTable",
+        "AXColumn",
+        "AXWebArea",
+        "AXSheet",
+        "AXDrawer",
+        "AXPopover",
+    ]
+
+    /// Returns whether `walkWindow` should issue the secondary `kAXValueAttribute` AX IPC read for a
+    /// node with `role` (always called AFTER `AXHelper.isSecure` has already passed).
+    /// Skips only pure non-text container/chrome roles (and defense-in-depth `AXSecureTextField`);
+    /// reads all text, input, static text, link, heading, button, cell, row, group, and unknown/nil roles.
+    package static func shouldReadValue(role: String?) -> Bool {
+        guard let role else { return true }
+        if role == "AXSecureTextField" { return false }
+        return !nonTextContainerRoles.contains(role)
+    }
 
     enum Refusal: Error {
         case noWindow, secureFieldFocused, secureFieldPresent, excludedApp, privateWindow, tooLarge, serializationFailed
@@ -512,8 +544,12 @@ public enum WindowCaptureBridge {
                 let subrole = (values[1] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
                 let title = (values[2] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
                 let desc = (values[3] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
-                let value: String? = (AXHelper.attribute(node, kAXValueAttribute) as? String).flatMap { rawValue in
-                    rawValue.isEmpty ? nil : sanitizeText(String(rawValue.suffix(maxValueCharacters)))
+                let value: String? = if shouldReadValue(role: role) {
+                    (AXHelper.attribute(node, kAXValueAttribute) as? String).flatMap { rawValue in
+                        rawValue.isEmpty ? nil : sanitizeText(String(rawValue.suffix(maxValueCharacters)))
+                    }
+                } else {
+                    nil
                 }
                 let url = (values[4] as? URL).map { sanitizeText($0.absoluteString) }
                 let selected = (values[5] as? Bool == true) ? true : nil

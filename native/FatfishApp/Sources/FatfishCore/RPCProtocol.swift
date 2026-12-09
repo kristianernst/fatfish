@@ -21,9 +21,11 @@ public struct RPCQuery: Hashable, Sendable {
 public enum RPCRequest: Hashable, Sendable {
     case status
     case recent(RPCQuery)
+    case moments(RPCQuery, includeItems: Bool = false)
     case search(terms: String, RPCQuery)
     case show(id: String)
     case showMany(ids: [String])
+    case showImage(id: String)
     case note(text: String)
     /// The front window's accessibility tree, as `fatfish capture` reads it on stdin.
     case capture(window: Data)
@@ -45,6 +47,7 @@ public enum RPCRequest: Hashable, Sendable {
             let feeders: [String]?
             let id: Int
             let ids: [String]?
+            let includeItems: Bool?
             let itemId: String?
             let limit: Int?
             let snippetBytes: Int?
@@ -52,8 +55,35 @@ public enum RPCRequest: Hashable, Sendable {
             let text: String?
             let window: String?
 
+            init(
+                cmd: String,
+                id: Int,
+                feeders: [String]? = nil,
+                ids: [String]? = nil,
+                includeItems: Bool? = nil,
+                itemId: String? = nil,
+                limit: Int? = nil,
+                snippetBytes: Int? = nil,
+                terms: String? = nil,
+                text: String? = nil,
+                window: String? = nil
+            ) {
+                self.cmd = cmd
+                self.feeders = feeders
+                self.id = id
+                self.ids = ids
+                self.includeItems = includeItems
+                self.itemId = itemId
+                self.limit = limit
+                self.snippetBytes = snippetBytes
+                self.terms = terms
+                self.text = text
+                self.window = window
+            }
+
             enum CodingKeys: String, CodingKey {
                 case cmd, feeders, id, ids
+                case includeItems = "include_items"
                 case itemId = "item_id"
                 case limit
                 case snippetBytes = "snippet_bytes"
@@ -62,25 +92,29 @@ public enum RPCRequest: Hashable, Sendable {
         }
         let payload: Payload = switch self {
         case .status:
-            Payload(cmd: "status", feeders: nil, id: id, ids: nil, itemId: nil, limit: nil, snippetBytes: nil, terms: nil, text: nil, window: nil)
+            Payload(cmd: "status", id: id)
         case .recent(let query):
             Payload(
-                cmd: "recent", feeders: query.feeders.isEmpty ? nil : query.feeders.map(\.rawValue), id: id, ids: nil, itemId: nil,
-                limit: query.limit, snippetBytes: query.snippetBytes, terms: nil, text: nil, window: nil)
+                cmd: "recent", id: id, feeders: query.feeders.isEmpty ? nil : query.feeders.map(\.rawValue),
+                limit: query.limit, snippetBytes: query.snippetBytes)
+        case .moments(let query, let includeItems):
+            Payload(
+                cmd: "moments", id: id, feeders: query.feeders.isEmpty ? nil : query.feeders.map(\.rawValue),
+                includeItems: includeItems ? true : nil, limit: query.limit, snippetBytes: query.snippetBytes)
         case .search(let terms, let query):
             Payload(
-                cmd: "search", feeders: query.feeders.isEmpty ? nil : query.feeders.map(\.rawValue), id: id, ids: nil, itemId: nil,
-                limit: query.limit, snippetBytes: query.snippetBytes, terms: Self.words(terms).joined(separator: " "), text: nil, window: nil)
+                cmd: "search", id: id, feeders: query.feeders.isEmpty ? nil : query.feeders.map(\.rawValue),
+                limit: query.limit, snippetBytes: query.snippetBytes, terms: Self.words(terms).joined(separator: " "))
         case .show(let itemID):
-            Payload(cmd: "show", feeders: nil, id: id, ids: nil, itemId: itemID, limit: nil, snippetBytes: nil, terms: nil, text: nil, window: nil)
+            Payload(cmd: "show", id: id, itemId: itemID)
         case .showMany(let itemIDs):
-            Payload(cmd: "show", feeders: nil, id: id, ids: itemIDs, itemId: nil, limit: nil, snippetBytes: nil, terms: nil, text: nil, window: nil)
+            Payload(cmd: "show", id: id, ids: itemIDs)
+        case .showImage(let itemID):
+            Payload(cmd: "show_image", id: id, itemId: itemID)
         case .note(let text):
-            Payload(cmd: "note", feeders: nil, id: id, ids: nil, itemId: nil, limit: nil, snippetBytes: nil, terms: nil, text: text, window: nil)
+            Payload(cmd: "note", id: id, text: text)
         case .capture(let window):
-            Payload(
-                cmd: "capture", feeders: nil, id: id, ids: nil, itemId: nil, limit: nil, snippetBytes: nil, terms: nil, text: nil,
-                window: String(decoding: window, as: UTF8.self))
+            Payload(cmd: "capture", id: id, window: String(decoding: window, as: UTF8.self))
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -304,6 +338,20 @@ struct MomentsReply: Decodable {
 
     let schemaVersion: Int
     let moments: [Entry]
+    /// Inline hit payloads returned when `rpc` `"moments"` is called with `"include_items": true`.
+    let items: [Hit]?
+
+    /// Hydrates moments directly from the inline `items` array returned in a single warm `rpc`
+    /// `"moments"` call with `"include_items": true`.
+    func hydratedMoments() throws(FatfishError) -> [Moment] {
+        guard schemaVersion == 1, let hits = items else { throw .unreadable }
+        var mapped: [MomentItem] = []
+        mapped.reserveCapacity(hits.count)
+        for hit in hits {
+            mapped.append(try MomentItem(hit: hit))
+        }
+        return try moments(of: mapped)
+    }
 
     /// The moments, holding the items `recent` listed. An id `recent` did not list (stored between
     /// the two reads) is left out until the next refresh, and so is a moment left with none.
@@ -379,21 +427,13 @@ struct ShownItem: Decodable {
     let imagePath: String?
 }
 
-/// One element returned by `rpc` `{"cmd":"show","ids":[...]}`.
-struct ShownHit: Decodable {
+/// `show_image`: materialized owner-only image view path and metadata over `fatfish rpc`.
+struct ShownImage: Decodable {
     let id: String
-    let feeder: String
-    let ref: String?
-    let locator: String?
-    let at: String
-    let text: String
-    let image: Bool?
-    let hasImage: Bool?
-
-    var hit: Hit {
-        let truncated = String(text.prefix(2000))
-        return Hit(id: id, feeder: feeder, ref: ref, locator: locator, at: at, snippet: truncated, image: image, hasImage: hasImage)
-    }
+    let imagePath: String
+    let mimeType: String
+    let width: Int
+    let height: Int
 }
 
 /// `note` and `capture`: `{"status":"ok","id":"…"}`, `{"status":"dup"}` or

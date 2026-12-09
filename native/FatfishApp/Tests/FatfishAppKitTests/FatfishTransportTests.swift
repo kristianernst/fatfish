@@ -521,6 +521,9 @@ struct RealFatfishTests {
             maxPixelSize: 960)
         #expect(loadedThumbnail != nil)
         #expect(!FileManager.default.fileExists(atPath: materializedURL.path))
+        // Non-image and missing items return nil cleanly over warm RPC.
+        #expect(await client.image(of: note) == nil)
+        #expect(await client.image(of: "nonexistent-id") == nil)
 
         let listed = try await client.moments()
         let allItems = listed.flatMap(\.items)
@@ -556,7 +559,9 @@ struct RealFatfishTests {
         await #expect(throws: FatfishError.notFound) { try await client.text(of: shot) }
         #expect(try await client.forget(.everything) == 2)
         #expect(try await client.moments().isEmpty)
-        // One `rpc` child serves the whole test.
+        // One `rpc` child serves the whole test, and `moments()` / `image(of:)` never spawn cold `recent` or `show` runs.
         #expect(fake.spawns.filter { $0 == "rpc" }.count == 1)
+        #expect(!fake.spawns.contains("recent"))
+        #expect(!fake.spawns.contains("show"))
     }
 }

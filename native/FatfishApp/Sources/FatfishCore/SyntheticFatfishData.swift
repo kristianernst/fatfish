@@ -109,6 +109,12 @@ public actor SyntheticBackend: FatfishBackend {
         let result: Result<Any, Refusal> = switch request["cmd"] as? String {
         case "status": .success(status())
         case "recent": .success(list(feeders: feeders).map(\.object))
+        case "moments":
+            .success(
+                moments(
+                    feeders: feeders,
+                    limit: request["limit"] as? Int,
+                    includeItems: request["include_items"] as? Bool ?? false))
         case "search": .success(list(feeders: feeders, terms: (request["terms"] as? String ?? "").split(separator: " ").map(String.init)).map(\.object))
         case "show":
             if let ids = request["ids"] as? [String] {
@@ -116,6 +122,8 @@ public actor SyntheticBackend: FatfishBackend {
             } else {
                 show(request["item_id"] as? String).map { $0 }
             }
+        case "show_image":
+            showImage(request["item_id"] as? String).map { $0 }
         case "note": store("note", locator: nil, text: request["text"] as? String ?? "").map { $0 }
         case "capture": capture(Data((request["window"] as? String ?? "").utf8)).map { $0 }
         default: .failure(Refusal(code: "usage"))
@@ -187,10 +195,13 @@ public actor SyntheticBackend: FatfishBackend {
         }
     }
 
-    /// `recent --moments` output: each moment names its items, oldest first.
-    private func moments(feeders: [String]) -> [String: Any] {
+    /// `recent --moments` / `rpc moments` output: each moment names its items, oldest first.
+    private func moments(feeders: [String], limit: Int? = nil, includeItems: Bool = false) -> [String: Any] {
         let calendar = SyntheticFatfishData.calendar
-        let moments = Moment.grouped(list(feeders: feeders).compactMap { try? MomentItem(hit: $0) }).map { moment -> [String: Any] in
+        let matchedHits = list(feeders: feeders)
+        let grouped = Moment.grouped(matchedHits.compactMap { try? MomentItem(hit: $0) })
+        let bounded = limit.map { Array(grouped.prefix(max(0, $0))) } ?? grouped
+        let moments = bounded.map { moment -> [String: Any] in
             let oldestFirst = moment.items.reversed()
             let end = moment.items[0].capturedAt
             let day = MomentDaySection.title(of: end, now: SyntheticFatfishData.now, calendar: calendar)
@@ -205,7 +216,21 @@ public actor SyntheticBackend: FatfishBackend {
                 "item_ids": oldestFirst.map(\.id), "has_image": moment.items.contains(where: \.hasImage),
             ]
         }
-        return ["schema_version": 1, "moments": moments]
+        var reply: [String: Any] = ["schema_version": 1, "moments": moments]
+        if includeItems {
+            let byID = Dictionary(matchedHits.map { ($0.id, $0) }) { first, _ in first }
+            var seen: Set<String> = []
+            var included: [[String: Any]] = []
+            for moment in bounded {
+                for item in moment.items.reversed() where seen.insert(item.id).inserted {
+                    if let hit = byID[item.id] {
+                        included.append(hit.object)
+                    }
+                }
+            }
+            reply["items"] = included
+        }
+        return reply
     }
 
     private func show(_ id: String?) -> Result<[String: Any], Refusal> {
@@ -213,6 +238,13 @@ public actor SyntheticBackend: FatfishBackend {
         var object = hit.object
         object["text"] = object.removeValue(forKey: "snippet")
         return .success(object)
+    }
+
+    private func showImage(_ id: String?) -> Result<[String: Any], Refusal> {
+        guard let id else { return .failure(Refusal(code: "usage")) }
+        guard hits.contains(where: { $0.id == id }) else { return .failure(Refusal(code: "not_found")) }
+        // The made-up journal keeps no pictures. The app draws a stand-in for one.
+        return .failure(Refusal(code: "image_not_found"))
     }
 
     private func showMany(_ ids: [String]) -> [[String: Any]] {
