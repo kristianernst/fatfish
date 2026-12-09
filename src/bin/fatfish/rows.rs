@@ -1,7 +1,7 @@
 //! search and recent on a terminal:
 //! `<time>  <feeder>  <locator>  <snippet>`, at most 64 columns.
 
-use fatfish::engine::{Hit, Moment, Preview};
+use fatfish::engine::{Hit, Moment, Preview, SimilarHit};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -80,6 +80,74 @@ pub fn moments(moments: &[Moment]) -> Vec<String> {
         }
     }
     lines
+}
+
+/// `similar` on a terminal: distance + percentage, changed tiles (`X/16 tiles changed`),
+/// local time, app/locator, sanitized title line, and full observation id.
+pub fn similar_rows(
+    hits: &[SimilarHit],
+    now: OffsetDateTime,
+    offset: &dyn Fn(i64) -> UtcOffset,
+) -> Vec<String> {
+    let local = |t: OffsetDateTime| t.to_offset(offset(t.unix_timestamp()));
+    let today = local(now).date();
+    let parsed: Vec<(String, String, String, String, String, String)> = hits
+        .iter()
+        .map(|item| {
+            let pct = (item.distance * 100.0).round().clamp(0.0, 100.0) as u32;
+            let dist = format!("{:.3} ({pct:>3}%)", item.distance);
+            let tiles = format!("{:>2}/16 tiles changed", item.changed_tiles);
+            let at = OffsetDateTime::parse(&item.hit.at, &Rfc3339).map(local);
+            let time = at.map_or_else(|_| "-".into(), |at| when(at, at.date() == today));
+            let locator = match item.hit.locator.as_deref().map(one_line) {
+                Some(loc) if !loc.is_empty() => loc,
+                _ => "-".into(),
+            };
+            let locator = if locator.chars().count() > 16 {
+                format!("{}...", locator.chars().take(13).collect::<String>())
+            } else {
+                locator
+            };
+            let raw_title = item
+                .hit
+                .snippet
+                .lines()
+                .map(one_line)
+                .find(|l| !l.is_empty())
+                .unwrap_or_else(|| "-".into());
+            let title = if raw_title.chars().count() > 40 {
+                let cut: String = raw_title.chars().take(37).collect();
+                format!("{}...", cut.trim_end())
+            } else {
+                raw_title
+            };
+            let id = one_line(&item.hit.id);
+            (dist, tiles, time, locator, title, id)
+        })
+        .collect();
+    let tw = parsed
+        .iter()
+        .map(|r| r.2.chars().count())
+        .max()
+        .unwrap_or(0);
+    let lw = parsed
+        .iter()
+        .map(|r| r.3.chars().count())
+        .max()
+        .unwrap_or(0);
+    let title_w = parsed
+        .iter()
+        .map(|r| r.4.chars().count())
+        .max()
+        .unwrap_or(0);
+    parsed
+        .iter()
+        .map(|(dist, tiles, time, locator, title, id)| {
+            format!("{dist}  {tiles}  {time:>tw$}  {locator:<lw$}  {title:<title_w$}  {id}")
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
 }
 
 /// A local time as `14:02` when it is today, else `Oct 7 14:02` (v1.3).
@@ -226,6 +294,7 @@ mod tests {
             at: at.into(),
             snippet: snippet.into(),
             image: None,
+            near_duplicate_of: None,
         }
     }
 
@@ -503,6 +572,58 @@ mod tests {
         assert_eq!(
             rendered_moments,
             ["Today", "  14:38  Check file.rs", "         Term inal"]
+        );
+    }
+
+    #[test]
+    fn similar_rows_format_distance_tiles_time_locator_title_and_id() {
+        let now = OffsetDateTime::parse("2026-10-08T15:00:00Z", &Rfc3339).unwrap();
+        let utc = |_: i64| UtcOffset::UTC;
+        let items = [
+            SimilarHit {
+                hit: hit(
+                    "2026-10-08T14:22:00Z",
+                    Feeder::Window,
+                    Some("Editor"),
+                    "main.rs — visual similarity\nsecond line",
+                ),
+                distance: 0.005,
+                changed_tiles: 1,
+            },
+            SimilarHit {
+                hit: hit(
+                    "2026-10-07T09:05:00Z",
+                    Feeder::Window,
+                    Some("Browser\u{202E}bad"),
+                    "Checkout\u{1b}[31m form",
+                ),
+                distance: 0.137,
+                changed_tiles: 12,
+            },
+        ];
+        let lines = similar_rows(&items, now, &utc);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("0.005 (  1%)"), "{}", lines[0]);
+        assert!(lines[0].contains(" 1/16 tiles changed"), "{}", lines[0]);
+        assert!(lines[0].contains("14:22"), "{}", lines[0]);
+        assert!(lines[0].contains("Editor"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("main.rs — visual similarity"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[0].ends_with("5c2a9d40-1b7e-4c3a-9f2e-8d6b0a4c7e15"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[1].contains("0.137 ( 14%)"), "{}", lines[1]);
+        assert!(lines[1].contains("12/16 tiles changed"), "{}", lines[1]);
+        assert!(lines[1].contains("Oct 7 09:05"), "{}", lines[1]);
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.chars().all(|c| !is_terminal_hidden(c)))
         );
     }
 }

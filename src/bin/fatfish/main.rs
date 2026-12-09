@@ -15,6 +15,7 @@ mod media;
 mod onboard;
 mod rows;
 mod rpc;
+mod similar;
 mod status;
 
 use std::cell::Cell;
@@ -58,6 +59,7 @@ const VALUES: &[(&str, &str)] = &[
     ("--enable-adapter", "aider"),
     ("--disable-adapter", "aider"),
     ("--max-images", "3"),
+    ("--max-distance", "0.22"),
 ];
 
 /// Returns the missing-value example if `option` takes a value for `command`.
@@ -106,6 +108,7 @@ fn options(command: &str) -> &'static [&'static str] {
             "--has-image",
         ],
         "show" => &["--id", "--image", "--out"],
+        "similar" => &["--id", "--limit", "--max-distance", "--since"],
         "forget" => &["--id", "--feeder", "--ref", "--all", "--yes", "--dry-run"],
         "context" => &[
             "--budget",
@@ -406,6 +409,9 @@ impl Cli {
         let brief = (command == "context")
             .then(|| self.brief(&query))
             .transpose()?;
+        let similar_req = (command == "similar")
+            .then(|| self.similar_args(&query))
+            .transpose()?;
         let resolved = resolve(self.args.home.as_deref())?;
         media::sweep_views_best_effort(&resolved.views);
         if let Ok(onboard_dir) = fatfish::onboard::hot::onboard_root(&resolved) {
@@ -519,6 +525,7 @@ impl Cli {
             "status" => self.show_status(paths, &reader()?),
             "recent" => self.show_recent(&reader()?, &query),
             "show" => self.show_items(paths, &reader),
+            "similar" => self.show_similar(&reader()?, similar_req.as_ref().expect("similar args")),
             _ => self.forget(paths, clock, wait, selector.expect("forget selector")),
         }
     }

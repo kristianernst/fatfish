@@ -1,12 +1,16 @@
 //! Calm timeline Moments: adaptive session clustering, lead-app stacking,
 //! real timestamps, and deterministic sentence-case titling over recent hits.
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime, UtcOffset};
 
 use super::Hit;
+use super::similar::NEAR_DUPLICATE_DISTANCE;
+use crate::appshot::TiledDhash;
 use crate::ids::Feeder;
 
 /// Base session gap between adjacent observations (12 minutes).
@@ -63,6 +67,74 @@ pub fn group_moments_with_images(
 ) -> Vec<Moment> {
     let pairs: Vec<(&Hit, bool)> = hits.iter().map(|(h, img)| (h, *img)).collect();
     group_moments_refs(&pairs, now, offset)
+}
+
+/// Tags newer visual near-duplicate items within each moment with `near_duplicate_of = Some(earlier_id)`.
+///
+/// Orders each moment's items chronologically (oldest-first using `chronological_rank` from the
+/// journal's full-precision `(wall_start_utc, device_sequence)` order so sub-second captures never
+/// invert on whole-second timestamp ties): when an item carrying a `tiled_dhash` falls within
+/// [`NEAR_DUPLICATE_DISTANCE`] of an earlier canonical item in the same moment, it points to the
+/// nearest such earlier canonical (without chaining duplicates).
+pub(super) fn tag_near_duplicates(
+    moments: &[Moment],
+    items: &mut [Hit],
+    dhashes: &HashMap<String, TiledDhash>,
+    chronological_rank: &HashMap<String, usize>,
+) {
+    if dhashes.is_empty() {
+        return;
+    }
+    let index_by_id: HashMap<String, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, hit)| (hit.id.clone(), idx))
+        .collect();
+    for moment in moments {
+        if moment.item_ids.len() < 2 {
+            continue;
+        }
+        let mut ordered: Vec<(usize, &str)> = moment
+            .item_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| dhashes.contains_key(id.as_str()))
+            .map(|(pos, id)| (pos, id.as_str()))
+            .collect();
+        if ordered.len() < 2 {
+            continue;
+        }
+        if !chronological_rank.is_empty() {
+            ordered.sort_by_key(|&(pos, id)| {
+                (
+                    chronological_rank.get(id).copied().unwrap_or(usize::MAX),
+                    pos,
+                )
+            });
+        }
+        let mut canonicals: Vec<(&str, TiledDhash)> = Vec::new();
+        for (_, id) in ordered {
+            let Some(&dhash) = dhashes.get(id) else {
+                continue;
+            };
+            let mut best: Option<(&str, f64)> = None;
+            for &(canon_id, canon_hash) in &canonicals {
+                let dist = canon_hash.normalized_distance(&dhash);
+                if dist <= NEAR_DUPLICATE_DISTANCE
+                    && best.is_none_or(|(_, best_dist)| dist < best_dist)
+                {
+                    best = Some((canon_id, dist));
+                }
+            }
+            if let Some((earlier_id, _)) = best {
+                if let Some(&idx) = index_by_id.get(id) {
+                    items[idx].near_duplicate_of = Some(earlier_id.to_owned());
+                }
+            } else {
+                canonicals.push((id, dhash));
+            }
+        }
+    }
 }
 
 fn group_moments_refs(
@@ -693,6 +765,7 @@ mod tests {
             at: at.into(),
             snippet: snippet.into(),
             image: None,
+            near_duplicate_of: None,
         }
     }
 
@@ -1075,5 +1148,74 @@ mod tests {
             sentence_case("FIX BROKEN AUTH TOKEN"),
             "Fix broken auth token"
         );
+    }
+
+    #[test]
+    fn tag_near_duplicates_marks_newer_near_dups_against_earlier_canonical_per_moment() {
+        let now = OffsetDateTime::parse("2026-10-08T16:00:00Z", &Rfc3339).unwrap();
+        let utc = |_: i64| UtcOffset::UTC;
+        let base = TiledDhash([0x1234_5678_9abc_def0; 16]);
+        let mut near1 = base;
+        near1.0[0] ^= 0b11; // 2/1024 = 0.002 <= NEAR_DUPLICATE_DISTANCE
+        let mut near2 = base;
+        near2.0[1] ^= 0b111; // 3/1024 = 0.0029 <= NEAR_DUPLICATE_DISTANCE
+        let distinct = TiledDhash([0xfedc_ba98_7654_3210; 16]);
+
+        let mut items = vec![
+            hit(
+                "m1-a",
+                "2026-10-08T10:00:00Z",
+                Feeder::Window,
+                Some("Editor"),
+                "Editor base",
+            ),
+            hit(
+                "m1-b",
+                "2026-10-08T10:02:00Z",
+                Feeder::Window,
+                Some("Editor"),
+                "Editor caret blink",
+            ),
+            hit(
+                "m1-c",
+                "2026-10-08T10:03:00Z",
+                Feeder::Window,
+                Some("Browser"),
+                "Browser distinct",
+            ),
+            hit(
+                "m1-d",
+                "2026-10-08T10:04:00Z",
+                Feeder::Window,
+                Some("Editor"),
+                "Editor 1-line edit",
+            ),
+            // Separate moment > 30 min later with same image must NOT cross-tag to m1-a!
+            hit(
+                "m2-a",
+                "2026-10-08T11:00:00Z",
+                Feeder::Window,
+                Some("Editor"),
+                "Later moment editor base",
+            ),
+        ];
+        let moments = group_moments(&items, now, &utc);
+        assert_eq!(moments.len(), 2);
+
+        let mut dhashes = HashMap::new();
+        dhashes.insert("m1-a".to_owned(), base);
+        dhashes.insert("m1-b".to_owned(), near1);
+        dhashes.insert("m1-c".to_owned(), distinct);
+        dhashes.insert("m1-d".to_owned(), near2);
+        dhashes.insert("m2-a".to_owned(), base);
+
+        tag_near_duplicates(&moments, &mut items, &dhashes, &HashMap::new());
+        let by_id = |id: &str| items.iter().find(|h| h.id == id).unwrap();
+        assert_eq!(by_id("m1-a").near_duplicate_of, None);
+        assert_eq!(by_id("m1-b").near_duplicate_of.as_deref(), Some("m1-a"));
+        assert_eq!(by_id("m1-c").near_duplicate_of, None);
+        // Stacks onto canonical m1-a rather than chaining m1-d -> m1-b -> m1-a.
+        assert_eq!(by_id("m1-d").near_duplicate_of.as_deref(), Some("m1-a"));
+        assert_eq!(by_id("m2-a").near_duplicate_of, None);
     }
 }

@@ -13,6 +13,7 @@ mod read;
 mod schema;
 #[cfg(test)]
 mod tests;
+mod visual;
 mod write;
 
 pub use embed_ipc::{
@@ -31,6 +32,7 @@ pub use model::{
 };
 pub use read::snippet;
 pub(crate) use schema::approved_text;
+pub use visual::{SimilarRow, VisualDistance};
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
