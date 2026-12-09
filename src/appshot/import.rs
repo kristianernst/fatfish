@@ -239,6 +239,12 @@ pub fn finalize_image_note(
         .saturating_sub(base.len().saturating_add(heading_overhead))
         .min(MAX_OCR_BYTES);
     let kept_ocr = filter_and_dedup_ocr(base, &ocr.lines, ocr_byte_budget);
+    // Security Invariants #1/#3: rescan post-filter OCR text so dropping a junk,
+    // low-confidence, or user-text-covered middle line cannot leave wrapped secret
+    // halves adjacent in the stored note.
+    if !kept_ocr.is_empty() {
+        crate::appshot::ocr::scan_text_for_secrets(&kept_ocr)?;
+    }
 
     let combined = if kept_ocr.is_empty() {
         if base.is_empty() {
@@ -257,6 +263,7 @@ pub fn finalize_image_note(
         merged.push_str(&kept_ocr);
         merged
     };
+    crate::appshot::ocr::scan_text_for_secrets(&combined)?;
 
     // Validate combined text, ref, and locator by the exact same rules as plain notes.
     let validated = Line::new(
@@ -968,6 +975,23 @@ mod tests {
             &[
                 (concat!("cu", "rl -u"), 0.95),
                 ("admin:supersecretpass https://api.example.com", 0.95),
+            ],
+            // Filtered junk / low-confidence middle line between wrapped secret halves (P0-1 regression).
+            &[
+                ("sk-proj-AbCdEf", 0.99),
+                ("D B <>", 1.0),
+                ("GhIjKlMnOpQrStUvWx012345", 0.99),
+            ],
+            &[
+                ("sk-proj-AbCdEf", 0.99),
+                ("< >", 0.3),
+                ("GhIjKlMnOpQrStUvWx012345", 0.99),
+            ],
+            // Caption-deduplicated middle line between wrapped secret halves.
+            &[
+                ("sk-proj-AbCdEf", 0.99),
+                ("Screenshot note", 0.99),
+                ("GhIjKlMnOpQrStUvWx012345", 0.99),
             ],
         ];
         for lines in cases {
