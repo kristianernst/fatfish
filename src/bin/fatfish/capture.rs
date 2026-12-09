@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 
-use fatfish::appshot;
-use fatfish::engine::{AppshotStore, Engine, Error, Hold, Reject, Status, Window};
+use fatfish::appshot::{self, ParsedCapture};
+use fatfish::engine::{AppshotStore, Engine, Error, Hold, Line, Reject, Status, Window};
 use fatfish::ids::Feeder;
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -101,69 +101,156 @@ impl Cli {
             .take(MAX_IMAGE_INPUT_BYTES + 1)
             .read_to_end(&mut input);
         read.map_err(|_| Error::of("internal"))?;
-        let prepared = if input.len() as u64 > MAX_IMAGE_INPUT_BYTES {
+        let parsed = if input.len() as u64 > MAX_IMAGE_INPUT_BYTES {
             Err(Reject::from("batch_too_large"))
         } else {
-            appshot::parse_capture_json(&input).and_then(appshot::prepare_appshot)
+            appshot::parse_capture_payload(&input)
         };
-        if self.args.has("--dry-run") {
-            return match prepared {
-                Ok(prep) if self.json => {
-                    emit(Ordered(&[
-                        ("v", json!(1)),
-                        ("locator", json!(prep.locator)),
-                        ("text", json!(prep.text.as_str())),
-                        ("mime_type", json!(prep.mime_type)),
-                        ("width", json!(prep.stored_width)),
-                        ("height", json!(prep.stored_height)),
-                        ("encoded_bytes", json!(prep.image_bytes.len())),
-                        ("opaque_masks", json!(prep.opaque_masks.len())),
-                    ]))?;
-                    Ok(0)
-                }
-                Ok(prep) => {
-                    say(&format!(
-                        "{} ({} {}x{}, {} masks)\n\n{}",
-                        prep.locator,
-                        prep.mime_type,
-                        prep.stored_width,
-                        prep.stored_height,
-                        prep.opaque_masks.len(),
-                        prep.text.as_str(),
-                    ))?;
-                    Ok(0)
-                }
-                Err(reject) => self.report(&[Status::Rejected(reject)]),
-            };
-        }
-        let prep = match prepared {
-            Ok(prep) => prep,
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
             Err(reject) => return self.report(&[Status::Rejected(reject)]),
         };
-        match open()?.store_appshot(&prep, false)? {
-            AppshotStore::Paired(id) => {
-                self.note_stored(1);
-                if self.json {
-                    emit(Ordered(&[
-                        ("v", json!(1)),
-                        ("line", json!(1)),
-                        ("status", json!("ok")),
-                        ("id", json!(id)),
-                        ("image", json!(true)),
-                        ("mime_type", json!(prep.mime_type)),
-                        ("width", json!(prep.stored_width)),
-                        ("height", json!(prep.stored_height)),
-                        ("opaque_masks", json!(prep.opaque_masks.len())),
-                    ]))?;
-                } else if let Some(title) = window_title(&prep.text) {
-                    say(&captured_sentence(&prep.locator, title))?;
-                } else {
-                    say("Stored 1, 0 duplicates, 0 rejected.")?;
+        match parsed {
+            ParsedCapture::Appshot(appshot_input) => {
+                let prepared = appshot::prepare_appshot(*appshot_input);
+                if self.args.has("--dry-run") {
+                    return match prepared {
+                        Ok(prep) if self.json => {
+                            emit(Ordered(&[
+                                ("v", json!(1)),
+                                ("locator", json!(prep.locator)),
+                                ("text", json!(prep.text.as_str())),
+                                ("mime_type", json!(prep.mime_type)),
+                                ("width", json!(prep.stored_width)),
+                                ("height", json!(prep.stored_height)),
+                                ("encoded_bytes", json!(prep.image_bytes.len())),
+                                ("opaque_masks", json!(prep.opaque_masks.len())),
+                            ]))?;
+                            Ok(0)
+                        }
+                        Ok(prep) => {
+                            say(&format!(
+                                "{} ({} {}x{}, {} masks)\n\n{}",
+                                prep.locator,
+                                prep.mime_type,
+                                prep.stored_width,
+                                prep.stored_height,
+                                prep.opaque_masks.len(),
+                                prep.text.as_str(),
+                            ))?;
+                            Ok(0)
+                        }
+                        Err(reject) => self.report(&[Status::Rejected(reject)]),
+                    };
                 }
-                Ok(0)
+                let prep = match prepared {
+                    Ok(prep) => prep,
+                    Err(reject) => return self.report(&[Status::Rejected(reject)]),
+                };
+                match open()?.store_appshot(&prep, false)? {
+                    AppshotStore::Paired(id) => {
+                        self.note_stored(1);
+                        if self.json {
+                            emit(Ordered(&[
+                                ("v", json!(1)),
+                                ("line", json!(1)),
+                                ("status", json!("ok")),
+                                ("id", json!(id)),
+                                ("image", json!(true)),
+                                ("mime_type", json!(prep.mime_type)),
+                                ("width", json!(prep.stored_width)),
+                                ("height", json!(prep.stored_height)),
+                                ("opaque_masks", json!(prep.opaque_masks.len())),
+                            ]))?;
+                        } else if let Some(title) = window_title(&prep.text) {
+                            say(&captured_sentence(&prep.locator, title))?;
+                        } else {
+                            say("Stored 1, 0 duplicates, 0 rejected.")?;
+                        }
+                        Ok(0)
+                    }
+                    AppshotStore::TextOnlyFallback(id) => self.report(&[Status::Ok(id)]),
+                    AppshotStore::Status(status) => self.report(&[status]),
+                }
             }
-            AppshotStore::TextOnlyFallback(id) => self.report(&[Status::Ok(id)]),
-            AppshotStore::Status(status) => self.report(&[status]),
+            ParsedCapture::TextOnly {
+                locator,
+                reference,
+                text,
+                image_dropped,
+            } => {
+                let line = match Line::new(
+                    Feeder::Window,
+                    text.clone(),
+                    reference.as_deref(),
+                    Some(&locator),
+                ) {
+                    Ok(line) => line,
+                    Err(reject) => return self.report(&[Status::Rejected(reject)]),
+                };
+                if self.args.has("--dry-run") {
+                    if self.json {
+                        emit(Ordered(&[
+                            ("v", json!(1)),
+                            ("locator", json!(locator)),
+                            ("text", json!(text.as_str())),
+                            ("image", json!(false)),
+                            ("image_dropped", json!(image_dropped)),
+                        ]))?;
+                    } else {
+                        say(&format!(
+                            "{locator} (text only: {image_dropped})\n\n{}",
+                            text.as_str()
+                        ))?;
+                    }
+                    return Ok(0);
+                }
+                match open()?.store(&line)? {
+                    Status::Ok(id) => {
+                        self.note_stored(1);
+                        if self.json {
+                            emit(Ordered(&[
+                                ("v", json!(1)),
+                                ("line", json!(1)),
+                                ("status", json!("ok")),
+                                ("id", json!(id)),
+                                ("image", json!(false)),
+                                ("image_dropped", json!(image_dropped)),
+                            ]))?;
+                        } else {
+                            eprintln!("{}", copy::error(image_dropped));
+                            if let Some(title) = window_title(&text) {
+                                say(&captured_sentence(&locator, title))?;
+                            } else {
+                                say("Stored 1, 0 duplicates, 0 rejected.")?;
+                            }
+                        }
+                        Ok(0)
+                    }
+                    Status::Dup(id) if self.json => {
+                        if let Some(id) = id {
+                            emit(Ordered(&[
+                                ("v", json!(1)),
+                                ("line", json!(1)),
+                                ("status", json!("dup")),
+                                ("id", json!(id)),
+                                ("image", json!(false)),
+                                ("image_dropped", json!(image_dropped)),
+                            ]))?;
+                        } else {
+                            emit(Ordered(&[
+                                ("v", json!(1)),
+                                ("line", json!(1)),
+                                ("status", json!("dup")),
+                                ("image", json!(false)),
+                                ("image_dropped", json!(image_dropped)),
+                            ]))?;
+                        }
+                        Ok(0)
+                    }
+                    other => self.report(&[other]),
+                }
+            }
         }
     }
 
