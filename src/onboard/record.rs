@@ -81,6 +81,8 @@ struct FrameMsg {
     #[serde(default)]
     ax_delta: f64,
     #[serde(default)]
+    ocr_text: Option<String>,
+    #[serde(default)]
     force_keep: bool,
     #[serde(default)]
     user_pinned: bool,
@@ -95,6 +97,9 @@ impl Drop for FrameMsg {
         self.url.zeroize();
         self.png_b64.zeroize();
         self.ax_diff.zeroize();
+        if let Some(ref mut ocr) = self.ocr_text {
+            ocr.zeroize();
+        }
     }
 }
 
@@ -525,6 +530,10 @@ impl<'a> PipeRecorder<'a> {
             || msg.window_title.len() > MAX_META_FIELD_BYTES
             || msg.url.len() > MAX_META_FIELD_BYTES
             || msg.ax_diff.len() > MAX_DETAIL_FIELD_BYTES
+            || msg
+                .ocr_text
+                .as_deref()
+                .is_some_and(|ocr| ocr.len() > crate::appshot::ocr::MAX_OCR_WIRE_TEXT_BYTES)
         {
             self.stats.oversize_drops += 1;
             return Ok(());
@@ -562,6 +571,79 @@ impl<'a> PipeRecorder<'a> {
             self.stats.secret_drops += 1;
             return Ok(());
         }
+        let folded_ocr = if let Some(raw_ocr) = msg.ocr_text.as_deref() {
+            // Security Invariant #3: fail-closed secret scan on raw OCR text (per-line,
+            // newline/space/tight joins, and 2..=4 line sliding windows) BEFORE any junk
+            // filtering or folding. If OCR sees any secret, drop the ENTIRE frame.
+            match crate::appshot::ocr::scan_text_for_secrets(raw_ocr) {
+                Ok(()) => {}
+                Err(r) if r.code == "secret_detected" => {
+                    self.stats.secret_drops += 1;
+                    return Ok(());
+                }
+                Err(_) => {
+                    self.stats.oversize_drops += 1;
+                    return Ok(());
+                }
+            }
+            let cleaned_owned: Option<Zeroizing<String>> = if raw_ocr.as_bytes().contains(&0) {
+                let stripped = Zeroizing::new(raw_ocr.replace('\0', ""));
+                match crate::appshot::ocr::scan_text_for_secrets(&stripped) {
+                    Ok(()) => {}
+                    Err(r) if r.code == "secret_detected" => {
+                        self.stats.secret_drops += 1;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        self.stats.oversize_drops += 1;
+                        return Ok(());
+                    }
+                }
+                Some(stripped)
+            } else {
+                None
+            };
+            let ocr_source = cleaned_owned.as_deref().map_or(raw_ocr, String::as_str);
+            if ocr_source.trim().is_empty() {
+                None
+            } else {
+                let ocr_lines: Vec<crate::appshot::OcrLine> = ocr_source
+                    .lines()
+                    .map(|line| crate::appshot::OcrLine {
+                        t: line.to_owned(),
+                        c: 1.0,
+                    })
+                    .collect();
+                match crate::appshot::ocr::process_ocr_lines(&ocr_lines, &msg.ax_diff) {
+                    Ok(filtered) => filtered,
+                    Err(r) if r.code == "secret_detected" => {
+                        self.stats.secret_drops += 1;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        self.stats.oversize_drops += 1;
+                        return Ok(());
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        let ax_diff = Zeroizing::new(if let Some(ocr) = folded_ocr {
+            if crate::appshot::ocr::scan_text_for_secrets(&ocr).is_err() {
+                self.stats.secret_drops += 1;
+                return Ok(());
+            }
+            crate::appshot::combine_ax_and_ocr(&msg.ax_diff, Some(ocr.as_str()))
+        } else {
+            std::mem::take(&mut msg.ax_diff)
+        });
+        if contains_secret_anywhere(&[&ax_diff])
+            || crate::appshot::ocr::scan_text_for_secrets(&ax_diff).is_err()
+        {
+            self.stats.secret_drops += 1;
+            return Ok(());
+        }
         let Ok(DecodedFrame {
             width: w,
             height: h,
@@ -577,7 +659,6 @@ impl<'a> PipeRecorder<'a> {
         let bundle = std::mem::take(&mut msg.bundle);
         let window_title = std::mem::take(&mut msg.window_title);
         let url = std::mem::take(&mut msg.url);
-        let ax_diff = std::mem::take(&mut msg.ax_diff);
         let sig = compute_signature(&rgba, w, h);
         let is_click_trigger = matches!(
             trigger.as_str(),
@@ -664,7 +745,7 @@ impl<'a> PipeRecorder<'a> {
             png_bytes,
             crop_png_bytes: crop_png,
             signature: sig,
-            ax_diff: Zeroizing::new(ax_diff),
+            ax_diff,
             user_pinned: msg.user_pinned,
         });
         self.flush_ready(ts_ms)

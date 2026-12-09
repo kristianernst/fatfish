@@ -1,8 +1,19 @@
 import AppKit
+import ApplicationServices
+import CoreGraphics
+import Darwin
 import FatfishAppKit
 import FatfishCore
 import FatfishOnboard
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
+
+private final class OnboardKeyframeOCRState {
+    var lastOCRAt: ContinuousClock.Instant?
+    var task: Task<Void, Never>?
+    var activeTaskID: UInt64 = 0
+}
 
 /// Screen, pointer/focus monitor, speech capture, and ordered FIFO recorder pipe wiring for `OnboardModel`.
 extension OnboardModel {
@@ -92,6 +103,10 @@ extension OnboardModel {
         guard let message = flow.togglePause() else { return }
         send(message)
         let paused = flow.capture == .paused
+        if paused {
+            lastGateClosedAtMs = max(lastGateClosedAtMs, Self.nowMs())
+            cancelPendingKeyframeOCR()
+        }
         syncGate()
         if paused { notice = .paused } else if notice == .paused { notice = nil }
     }
@@ -280,6 +295,7 @@ extension OnboardModel {
     }
 
     func stopCapturing() {
+        cancelPendingKeyframeOCR(clearRateLimit: true)
         activePickerCapture?.stop()
         activePickerCapture = nil
         screen?.stop()
@@ -331,6 +347,7 @@ extension OnboardModel {
         if case .gatePending = signal {
             lastGateClosedAtMs = max(lastGateClosedAtMs, Self.nowMs())
             pending = nil
+            cancelPendingKeyframeOCR()
             syncGate()
             return
         }
@@ -342,6 +359,7 @@ extension OnboardModel {
                 let now = Self.nowMs()
                 lastGateClosedAtMs = max(lastGateClosedAtMs, now)
                 pending = nil
+                cancelPendingKeyframeOCR()
                 send(.taint(tsMs: now, windowMs: OnboardWireMessage.taintWindowMs, reason: reason))
                 purgeTaintedEvidence(since: now - OnboardWireMessage.taintWindowMs)
                 gateNotice = gate.notice
@@ -401,6 +419,54 @@ extension OnboardModel {
         speech?.setPaused(!allowed)
     }
 
+    private static let keyframeOCRStates = NSMapTable<OnboardModel, OnboardKeyframeOCRState>.weakToStrongObjects()
+    private static let keyframeOCRMinInterval: Duration = .milliseconds(1_500)
+    private nonisolated static let maxKeyframeOCRUTF8Bytes = 8 * 1024
+
+    private struct KeyframeOCROutcome: Sendable {
+        var png: Data?
+        var ocrText: String?
+    }
+
+    private struct PrivacyTargetSnapshot: Sendable {
+        let pid: pid_t
+        let identity: AppIdentity
+        let checkNonMinimizedWindows: Bool
+    }
+
+    private struct PostOCRPrivacySnapshot: Sendable {
+        let frameApp: String
+        let frameBundle: String
+        let frameWindowTitle: String
+        let frontTarget: PrivacyTargetSnapshot?
+        let sharedTargets: [PrivacyTargetSnapshot]
+    }
+
+    private func keyframeOCRState() -> OnboardKeyframeOCRState {
+        if let existing = Self.keyframeOCRStates.object(forKey: self) {
+            return existing
+        }
+        let created = OnboardKeyframeOCRState()
+        Self.keyframeOCRStates.setObject(created, forKey: self)
+        return created
+    }
+
+    private func cancelPendingKeyframeOCR(clearRateLimit: Bool = false) {
+        guard let state = Self.keyframeOCRStates.object(forKey: self) else { return }
+        let hadPendingTask = state.task != nil
+        state.activeTaskID &+= 1
+        state.task?.cancel()
+        state.task = nil
+        if hadPendingTask {
+            isSendingFrame = false
+            screen?.isAcceptingFrames = true
+        }
+        if clearRateLimit {
+            state.lastOCRAt = nil
+            Self.keyframeOCRStates.removeObject(forKey: self)
+        }
+    }
+
     private func captured(_ captured: OnboardScreenCapture.Frame, generation: UInt64) {
         // One frame on its way at a time: a slow recorder costs frames, not memory.
         // Drop any frame stamped at or before the most recent gate closure/pending window.
@@ -427,16 +493,395 @@ extension OnboardModel {
         frame.forceKeep = isKeyframe
         isSendingFrame = true
         screen?.isAcceptingFrames = false
+
+        // On-device Vision OCR runs ONLY on keyframes (`forceKeep == true`), rate-limited to at
+        // most 1 run per 1.5 s so rapid clicks never backlog capture.
+        guard isKeyframe else {
+            emitCapturedFrame(frame, isKeyframe: false, generation: generation)
+            return
+        }
+        let state = keyframeOCRState()
+        let now = ContinuousClock.now
+        let withinRateLimit = state.lastOCRAt.map { now - $0 < Self.keyframeOCRMinInterval } ?? false
+        if withinRateLimit {
+            emitCapturedFrame(frame, isKeyframe: true, generation: generation)
+            return
+        }
+
+        state.lastOCRAt = now
+        state.activeTaskID &+= 1
+        let taskID = state.activeTaskID
+        let capturedPNG = captured.png
+        let baseFrame = frame
+        state.task?.cancel()
+        let capturedState = state
+        state.task = Task { [weak self] in
+            var outcome = await Self.recognizeKeyframeOCR(pngData: capturedPNG)
+            guard let self else {
+                if var png = outcome.png {
+                    outcome.png = nil
+                    Self.scrubLocalData(&png)
+                }
+                return
+            }
+            defer {
+                if capturedState.activeTaskID == taskID {
+                    capturedState.task = nil
+                }
+            }
+
+            @MainActor func dropAndRelease() {
+                if var png = outcome.png {
+                    outcome.png = nil
+                    Self.scrubLocalData(&png)
+                }
+                if capturedState.activeTaskID == taskID, self.keyframeOCRState() === capturedState {
+                    self.frameSendCompleted(generation: generation)
+                }
+            }
+
+            guard !Task.isCancelled,
+                capturedState.activeTaskID == taskID,
+                self.keyframeOCRState() === capturedState,
+                self.isKeyframeGateStillOpen(generation: generation, frameTsMs: baseFrame.tsMs, frame: baseFrame)
+            else {
+                dropAndRelease()
+                return
+            }
+
+            // Re-check the privacy gate (excluded app / private window / secure field) AFTER OCR
+            // completes, matching WindowCaptureBridge's double-check pattern. If tripped, drop the
+            // entire frame so neither pixels nor OCR leave the app.
+            let privacySnapshot = self.makePostOCRPrivacySnapshot(frame: baseFrame)
+            let privacyOpen = await Self.recheckPostOCRPrivacy(privacySnapshot)
+
+            guard privacyOpen,
+                !Task.isCancelled,
+                capturedState.activeTaskID == taskID,
+                self.keyframeOCRState() === capturedState,
+                self.isKeyframeGateStillOpen(generation: generation, frameTsMs: baseFrame.tsMs, frame: baseFrame)
+            else {
+                dropAndRelease()
+                return
+            }
+
+            var readyFrame = baseFrame
+            if let redactedPNG = outcome.png {
+                readyFrame.png = redactedPNG
+                outcome.png = nil
+            }
+            readyFrame.ocrText = outcome.ocrText
+            self.emitCapturedFrame(readyFrame, isKeyframe: true, generation: generation)
+        }
+    }
+
+    private func isKeyframeGateStillOpen(generation: UInt64, frameTsMs: Int64, frame: OnboardWireMessage.Frame) -> Bool {
+        guard generation == sessionGeneration,
+            flow.isCaptureActive,
+            let monitor,
+            monitor.isCaptureAllowed,
+            frameTsMs > lastGateClosedAtMs,
+            recorder != nil,
+            screen?.isOpen != false
+        else { return false }
+        if WindowExclusion.isExcludedApp(bundleID: frame.bundle.isEmpty ? nil : frame.bundle, appName: frame.app) {
+            return false
+        }
+        if !frame.windowTitle.isEmpty,
+            WindowExclusion.checkWindowTitle(
+                frame.windowTitle,
+                bundleID: frame.bundle.isEmpty ? nil : frame.bundle,
+                appName: frame.app
+            ) != nil
+        {
+            return false
+        }
+        return true
+    }
+
+    private func emitCapturedFrame(_ frame: OnboardWireMessage.Frame, isKeyframe: Bool, generation: UInt64) {
         sendQueue?.yield(QueuedWire(message: .frame(frame), isFrame: true))
         guard isKeyframe else { return }
         lastKeyframeApp = frame.app
         let evidence = EvidenceFrame(tsMs: frame.tsMs, app: frame.app, windowTitle: frame.windowTitle)
         withAnimation(Motion.adaptive(Motion.unfold)) { brief.capture(evidence) }
         thumbnails = thumbnails.filter { brief.frame($0.key) != nil }
+        let thumbnailPNG = frame.png
         Task {
-            let picture = await Self.thumbnail(of: captured.png)
+            let picture = await Self.thumbnail(of: thumbnailPNG)
             if generation == sessionGeneration, brief.frame(evidence.id) != nil { thumbnails[evidence.id] = picture }
         }
+    }
+
+    private func makePostOCRPrivacySnapshot(frame: OnboardWireMessage.Frame) -> PostOCRPrivacySnapshot {
+        let selfPID = getpid()
+        let frontTarget: PrivacyTargetSnapshot? = if let front = NSWorkspace.shared.frontmostApplication,
+            front.processIdentifier != selfPID
+        {
+            PrivacyTargetSnapshot(
+                pid: front.processIdentifier,
+                identity: AppIdentity(name: front.localizedName ?? "", bundleID: front.bundleIdentifier),
+                checkNonMinimizedWindows: false
+            )
+        } else {
+            nil
+        }
+
+        var seen: Set<pid_t> = []
+        var sharedTargets: [PrivacyTargetSnapshot] = []
+        if let targetPID = monitor?.sharedTargetPID, targetPID != selfPID,
+            let app = NSRunningApplication(processIdentifier: targetPID),
+            seen.insert(targetPID).inserted
+        {
+            sharedTargets.append(PrivacyTargetSnapshot(
+                pid: targetPID,
+                identity: AppIdentity(name: app.localizedName ?? "", bundleID: app.bundleIdentifier),
+                checkNonMinimizedWindows: true
+            ))
+        }
+        let bundles = sharedBundles.union(monitor?.sharedBrowsers ?? [])
+        if !bundles.isEmpty {
+            for app in NSWorkspace.shared.runningApplications {
+                guard let bundleID = app.bundleIdentifier, bundles.contains(bundleID) else { continue }
+                let pid = app.processIdentifier
+                guard pid != selfPID, seen.insert(pid).inserted else { continue }
+                sharedTargets.append(PrivacyTargetSnapshot(
+                    pid: pid,
+                    identity: AppIdentity(name: app.localizedName ?? "", bundleID: bundleID),
+                    checkNonMinimizedWindows: true
+                ))
+            }
+        }
+        return PostOCRPrivacySnapshot(
+            frameApp: frame.app,
+            frameBundle: frame.bundle,
+            frameWindowTitle: frame.windowTitle,
+            frontTarget: frontTarget,
+            sharedTargets: sharedTargets
+        )
+    }
+
+    @concurrent
+    private nonisolated static func recognizeKeyframeOCR(pngData: Data) async -> KeyframeOCROutcome {
+        guard let bitmap = makeRedactedBitmap(from: pngData) else {
+            return KeyframeOCROutcome(png: nil, ocrText: nil)
+        }
+        defer { bitmap.scrub() }
+
+        // Security Invariant #2: Vision OCR and stripped PNG encoding read the exact same
+        // canonical RedactedBitmap pixels, which are zeroized in place via memset_s on exit.
+        let result = await VisionOCR.recognizeAsync(bitmap: bitmap, timeout: VisionOCR.defaultTimeout)
+        guard let encodedPNG = StrippedPNGEncoder.png(bitmap)?.data else {
+            // Never pair OCR text with non-canonical bytes if stripped PNG encoding fails.
+            return KeyframeOCROutcome(png: nil, ocrText: nil)
+        }
+        let ocrText: String? = if result.status == .ok {
+            formatOCRText(result.lines, maxUTF8Bytes: maxKeyframeOCRUTF8Bytes)
+        } else {
+            nil
+        }
+        return KeyframeOCROutcome(png: encodedPNG, ocrText: ocrText)
+    }
+
+    private nonisolated static func makeRedactedBitmap(from pngData: Data) -> RedactedBitmap? {
+        guard !pngData.isEmpty, pngData.count <= StrippedPNGEncoder.maxPngBytes else { return nil }
+        return autoreleasepool {
+            let sourceOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceTypeIdentifierHint: UTType.png.identifier as CFString,
+            ]
+            guard let source = CGImageSourceCreateWithData(pngData as CFData, sourceOptions as CFDictionary),
+                CGImageSourceGetCount(source) >= 1,
+                let sourceType = CGImageSourceGetType(source) as String?,
+                sourceType == UTType.png.identifier,
+                let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                let width = props[kCGImagePropertyPixelWidth] as? Int,
+                let height = props[kCGImagePropertyPixelHeight] as? Int,
+                width > 0, height > 0
+            else { return nil }
+            let (pixels, overflow) = Int64(width).multipliedReportingOverflow(by: Int64(height))
+            guard !overflow, pixels <= VisionOCR.maxInputPixels else { return nil }
+
+            let decodeOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false,
+            ]
+            guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary) else {
+                return nil
+            }
+            return RedactedBitmap(cgImage)
+        }
+    }
+
+    private nonisolated static func formatOCRText(_ lines: [OCRLine], maxUTF8Bytes: Int) -> String? {
+        guard !lines.isEmpty, maxUTF8Bytes > 0 else { return nil }
+        var out = ""
+        var usedBytes = 0
+        for line in lines {
+            let text = String(decoding: line.t.utf8, as: UTF8.self).replacingOccurrences(of: "\0", with: "")
+            guard !text.isEmpty else { continue }
+            let lineBytes = text.utf8.count
+            let sepBytes = usedBytes > 0 ? 1 : 0
+            if usedBytes + sepBytes + lineBytes <= maxUTF8Bytes {
+                if sepBytes == 1 { out.append("\n") }
+                out.append(text)
+                usedBytes += sepBytes + lineBytes
+            } else if usedBytes == 0 {
+                let truncated = truncateUTF8(text, maxBytes: maxUTF8Bytes)
+                if !truncated.isEmpty {
+                    out.append(truncated)
+                    usedBytes = truncated.utf8.count
+                }
+                break
+            } else {
+                break
+            }
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : out
+    }
+
+    private nonisolated static func truncateUTF8(_ text: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        if text.utf8.count <= maxBytes { return text }
+        var used = 0
+        var end = text.startIndex
+        for idx in text.indices {
+            let charBytes = text[idx].utf8.count
+            if used + charBytes > maxBytes { break }
+            used += charBytes
+            end = text.index(after: idx)
+        }
+        return String(text[..<end])
+    }
+
+    private nonisolated static func scrubLocalData(_ data: inout Data) {
+        data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress, raw.count > 0 else { return }
+            _ = Darwin.memset_s(base, raw.count, 0, raw.count)
+        }
+        data = Data()
+    }
+
+    private nonisolated static func recheckPostOCRPrivacy(_ snapshot: PostOCRPrivacySnapshot) async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: evaluatePostOCRPrivacy(snapshot))
+            }
+        }
+    }
+
+    private nonisolated static func evaluatePostOCRPrivacy(_ snapshot: PostOCRPrivacySnapshot) -> Bool {
+        if WindowExclusion.isExcludedApp(
+            bundleID: snapshot.frameBundle.isEmpty ? nil : snapshot.frameBundle,
+            appName: snapshot.frameApp
+        ) {
+            return false
+        }
+        if !snapshot.frameWindowTitle.isEmpty,
+            WindowExclusion.checkWindowTitle(
+                snapshot.frameWindowTitle,
+                bundleID: snapshot.frameBundle.isEmpty ? nil : snapshot.frameBundle,
+                appName: snapshot.frameApp
+            ) != nil
+        {
+            return false
+        }
+        guard AXIsProcessTrusted() else { return false }
+
+        if let front = snapshot.frontTarget,
+            !snapshot.sharedTargets.contains(where: { $0.pid == front.pid })
+        {
+            guard isApplicationPrivacyOpen(front) else { return false }
+        }
+        for target in snapshot.sharedTargets {
+            guard isApplicationPrivacyOpen(target) else { return false }
+        }
+        return true
+    }
+
+    private nonisolated static func isApplicationPrivacyOpen(_ target: PrivacyTargetSnapshot) -> Bool {
+        if WindowExclusion.isExcludedApp(bundleID: target.identity.bundleID, appName: target.identity.name) {
+            return false
+        }
+        let application = AXUIElementCreateApplication(target.pid)
+        AXUIElementSetMessagingTimeout(application, 0.5)
+        AXUIElementSetAttributeValue(application, "AXManualAccessibility" as CFString, true as CFTypeRef)
+        if let focused = axElement(axAttribute(application, kAXFocusedUIElementAttribute)),
+            isSecureAXElement(focused)
+        {
+            return false
+        }
+        let window = axElement(axAttribute(application, kAXFocusedWindowAttribute))
+            ?? axElement(axAttribute(application, kAXMainWindowAttribute))
+        var windowTitle: String?
+        if let window {
+            if let focusedInWindow = axElement(axAttribute(window, kAXFocusedUIElementAttribute)),
+                isSecureAXElement(focusedInWindow)
+            {
+                return false
+            }
+            windowTitle = axAttribute(window, kAXTitleAttribute) as? String
+            if let children = axAttribute(window, kAXChildrenAttribute) as? [AnyObject] {
+                for child in children.compactMap(axElement) {
+                    if axAttribute(child, kAXRoleAttribute) as? String == "AXSheet",
+                        let sheetTitle = axAttribute(child, kAXTitleAttribute) as? String,
+                        WindowExclusion.checkWindowTitle(
+                            sheetTitle,
+                            bundleID: target.identity.bundleID,
+                            appName: target.identity.name
+                        ) != nil
+                    {
+                        return false
+                    }
+                }
+            }
+        }
+        guard ShareGate(app: target.identity, windowTitle: windowTitle, secureFieldFocused: false).isOpen else {
+            return false
+        }
+        if target.checkNonMinimizedWindows {
+            let isBrowser = WindowExclusion.isBrowser(bundleID: target.identity.bundleID, appName: target.identity.name)
+            guard let rawWindows = axAttribute(application, kAXWindowsAttribute) as? [AnyObject] else {
+                return false
+            }
+            for win in rawWindows.compactMap(axElement) {
+                if axAttribute(win, kAXMinimizedAttribute) as? Bool == true { continue }
+                let title = (axAttribute(win, kAXTitleAttribute) as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if isBrowser {
+                    if title.isEmpty || WindowExclusion.checkWindowTitle(
+                        title,
+                        bundleID: target.identity.bundleID,
+                        appName: target.identity.name
+                    ) != nil {
+                        return false
+                    }
+                } else if !title.isEmpty, WindowExclusion.checkWindowTitle(
+                    title,
+                    bundleID: target.identity.bundleID,
+                    appName: target.identity.name
+                ) != nil {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private nonisolated static func axAttribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
+        var value: AnyObject?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+    }
+
+    private nonisolated static func axElement(_ object: AnyObject?) -> AXUIElement? {
+        guard let object, CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
+        return unsafeDowncast(object, to: AXUIElement.self)
+    }
+
+    private nonisolated static func isSecureAXElement(_ element: AXUIElement) -> Bool {
+        let subrole = axAttribute(element, kAXSubroleAttribute) as? String
+        let role = axAttribute(element, kAXRoleAttribute) as? String
+        return subrole == kAXSecureTextFieldSubrole || role == "AXSecureTextField"
     }
 
     @concurrent

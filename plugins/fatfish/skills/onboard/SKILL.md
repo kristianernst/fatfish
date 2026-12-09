@@ -48,6 +48,8 @@ Best when the person demonstrates and narrates for 1–30 minutes without interr
         fatfish onboard frame --slug <slug> <seq> --export
         fatfish onboard frame --slug <slug> <seq> --crop --export
         ```
+        `frames --json` carries each keyframe's `ocr_text`. Read it before
+        exporting: export only the frames whose text is not enough.
         Note that `frame --export` automatically marks that frame `agent_cited = 1` so it survives compaction 100%.
      2. Persist a durable per-scene digest right away (survives harness compaction):
         ```sh
