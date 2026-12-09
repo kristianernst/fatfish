@@ -599,3 +599,209 @@ fn indexed_forget_item_preview_deduplicates_self_link_and_filters_expired_childr
         (0, 0, None, None)
     );
 }
+
+#[test]
+fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_them() {
+    use crate::clock::ManualClock;
+    use crate::engine::Item;
+    use std::rc::Rc;
+
+    const DAY_NS: u64 = 86_400 * 1_000_000_000;
+    let base_ns = schema::wall_ns("2026-10-01T00:00:00Z").unwrap() as u64;
+    let clock = Rc::new(ManualClock::new(base_ns));
+    let f = Fixture::new();
+    let ws = WorkspaceId::parse("agents").unwrap();
+    let src_of = |feeder: Feeder| -> SourceId {
+        SourceId::parse(match feeder {
+            Feeder::Git => "00000000-0000-4000-8000-000000000044",
+            Feeder::Note => "00000000-0000-4000-8000-000000000045",
+            Feeder::Window => "00000000-0000-4000-8000-000000000046",
+            Feeder::Shell => "00000000-0000-4000-8000-000000000047",
+            Feeder::Transcript => "00000000-0000-4000-8000-000000000048",
+            Feeder::Codex => "00000000-0000-4000-8000-000000000049",
+            Feeder::Cursor => "00000000-0000-4000-8000-00000000004a",
+        })
+        .unwrap()
+    };
+
+    let mut j = Journal::open_at_with_views(
+        &f.directory,
+        f.key.as_ref(),
+        true,
+        Box::new(clock.clone()),
+        None,
+    )
+    .unwrap();
+    for feeder in [
+        Feeder::Git,
+        Feeder::Note,
+        Feeder::Window,
+        Feeder::Shell,
+        Feeder::Transcript,
+        Feeder::Codex,
+        Feeder::Cursor,
+    ] {
+        let src = src_of(feeder);
+        let approved = json!({
+            "source_id": src.as_str(),
+            "kind": "agent",
+            "identity_method": "agent_feeder",
+            "agent": {"feeder": feeder},
+            "approved_label": null,
+            "approved_locator": null,
+        });
+        j.register_source(&ws, &src, &approved).unwrap();
+    }
+
+    // Initial sync_token has feed_epoch == 0 (no DDL change; absent key defaults to 0).
+    let (owner, seq0, epoch0) = j.sync_token().unwrap();
+    assert!((8..=128).contains(&owner.len()));
+    assert_eq!((seq0, epoch0), (1, 0));
+
+    // Consent update bumps feed_epoch atomically.
+    j.store_source_consent(r#"{"v":1,"sources":{"git":"enabled"}}"#)
+        .unwrap();
+    assert_eq!(j.sync_token().unwrap(), (owner.clone(), 1, 1));
+
+    let store_ref = |j: &mut Journal, feeder: Feeder, reference: &str, text: &str| -> String {
+        let sub_id = j.ref_submission_id(feeder, reference);
+        let item = Item::new(Some(reference), Some("repo")).unwrap();
+        let now = j.wall_now_ns();
+        let sub = j
+            .agent_text_submission(&ws, &src_of(feeder), feeder, sub_id, text, &item, now, now + 1, 1, 2)
+            .unwrap();
+        commit(j, sub).0
+    };
+
+    let git_id = store_ref(&mut j, Feeder::Git, "sha-git-1", "git secret ref canary");
+    let note_id = store_ref(&mut j, Feeder::Note, "note-ref-1", "note plain canary");
+    let win_id = store_ref(&mut j, Feeder::Window, "win-ref-1", "window plain canary");
+    let _shell_id = store_ref(&mut j, Feeder::Shell, "shell-ref-1", "shell cmd canary");
+    let _tx_id = store_ref(&mut j, Feeder::Transcript, "tx-ref-1", "claude tx canary");
+    let _codex_id = store_ref(&mut j, Feeder::Codex, "codex-ref-1", "codex prompt canary");
+    let _cursor_id = store_ref(&mut j, Feeder::Cursor, "cursor-ref-1", "cursor prompt canary");
+    assert_eq!(j.sync_token().unwrap(), (owner.clone(), 8, 1));
+
+    // 1. Forget::Item on git records a 30-day tombstone and bumps feed_epoch.
+    assert_eq!(
+        j.forget(&Forget::Item {
+            workspace: ws.clone(),
+            observation_id: git_id,
+        })
+        .unwrap(),
+        1
+    );
+    assert_eq!(j.sync_token().unwrap(), (owner.clone(), 8, 2));
+    assert!(j.is_ref_tombstoned(&src_of(Feeder::Git), Feeder::Git, "sha-git-1").unwrap());
+
+    // 2. Forget::Item on note and window must NOT create tombstones, but still bump feed_epoch.
+    assert_eq!(
+        j.forget(&Forget::Item {
+            workspace: ws.clone(),
+            observation_id: note_id,
+        })
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        j.forget(&Forget::Item {
+            workspace: ws.clone(),
+            observation_id: win_id,
+        })
+        .unwrap(),
+        1
+    );
+    assert_eq!(j.sync_token().unwrap(), (owner.clone(), 8, 4));
+    assert!(!j.is_ref_tombstoned(&src_of(Feeder::Note), Feeder::Note, "note-ref-1").unwrap());
+    assert!(!j.is_ref_tombstoned(&src_of(Feeder::Window), Feeder::Window, "win-ref-1").unwrap());
+
+    // 3. Forget::Source on codex and Forget::Ref on shell both record tombstones.
+    assert_eq!(
+        j.forget(&Forget::Source {
+            workspace: ws.clone(),
+            source: src_of(Feeder::Codex),
+        })
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        j.forget(&Forget::Ref {
+            workspace: ws.clone(),
+            reference: "shell-ref-1".into(),
+        })
+        .unwrap(),
+        1
+    );
+    assert!(j.is_ref_tombstoned(&src_of(Feeder::Codex), Feeder::Codex, "codex-ref-1").unwrap());
+    assert!(j.is_ref_tombstoned(&src_of(Feeder::Shell), Feeder::Shell, "shell-ref-1").unwrap());
+
+    // 4. Advance 10 days, then Forget::All records tombstones for remaining transcript & cursor
+    // items with a 10-day-later expiry (day 40) while preserving earlier day-30 tombstones.
+    clock.advance(10 * DAY_NS);
+    assert_eq!(j.forget(&Forget::All).unwrap(), 2);
+    assert!(
+        j.is_ref_tombstoned(&src_of(Feeder::Transcript), Feeder::Transcript, "tx-ref-1").unwrap()
+    );
+    assert!(j.is_ref_tombstoned(&src_of(Feeder::Cursor), Feeder::Cursor, "cursor-ref-1").unwrap());
+    let tombstone_rows = |j: &Journal| -> i64 {
+        integer(
+            j.db.scalar(
+                "SELECT count(*) FROM schema_meta WHERE key>='tombstone:' AND key<'tombstone;'",
+                &[],
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(tombstone_rows(&j), 5);
+
+    // Tombstone keys in schema_meta must contain zero raw ref text (only opaque keyed UUIDs).
+    let keys = j
+        .db
+        .query(
+            "SELECT key FROM schema_meta WHERE key>='tombstone:' AND key<'tombstone;'",
+            &[],
+        )
+        .unwrap();
+    for row in &keys {
+        let k = text(&row[0]).unwrap();
+        for raw_ref in ["sha-git-1", "shell-ref-1", "tx-ref-1", "codex-ref-1", "cursor-ref-1"] {
+            assert!(!k.contains(raw_ref), "raw ref leaked in tombstone key: {k}");
+        }
+    }
+
+    // 5. Advance to day 31: the 3 day-0 tombstones (git, codex, shell) are logically expired
+    // immediately and physically swept by `expire_if_due`, while the 2 day-10 tombstones survive.
+    clock.advance(21 * DAY_NS);
+    assert!(!j.is_ref_tombstoned(&src_of(Feeder::Git), Feeder::Git, "sha-git-1").unwrap());
+    assert!(!j.is_ref_tombstoned(&src_of(Feeder::Codex), Feeder::Codex, "codex-ref-1").unwrap());
+    assert!(!j.is_ref_tombstoned(&src_of(Feeder::Shell), Feeder::Shell, "shell-ref-1").unwrap());
+    assert!(
+        j.is_ref_tombstoned(&src_of(Feeder::Transcript), Feeder::Transcript, "tx-ref-1").unwrap()
+    );
+    assert!(j.is_ref_tombstoned(&src_of(Feeder::Cursor), Feeder::Cursor, "cursor-ref-1").unwrap());
+
+    let now_day31 = wall_utc(clock.wall_ns());
+    j.expire_if_due(&now_day31).unwrap();
+    assert_eq!(
+        tombstone_rows(&j),
+        2,
+        "expire_if_due must physically sweep expired tombstones and keep active ones"
+    );
+
+    // Advance to day 41: remaining 2 tombstones are swept too; feed_epoch stays intact.
+    let epoch_before_sweep = j.sync_token().unwrap().2;
+    clock.advance(10 * DAY_NS);
+    let now_day41 = wall_utc(clock.wall_ns());
+    j.expire_if_due(&now_day41).unwrap();
+    assert_eq!(tombstone_rows(&j), 0);
+    assert_eq!(j.sync_token().unwrap().2, epoch_before_sweep);
+    assert_eq!(
+        j.db.scalar(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            &[]
+        )
+        .unwrap(),
+        Cell::Text("6".into())
+    );
+}

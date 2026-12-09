@@ -785,8 +785,26 @@ impl Journal {
                 "INSERT INTO schema_meta VALUES('source_consent', ?1) \
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 &[Param::Text(json)],
-            )
+            )?;
+            evict::bump_feed_epoch(&self.db)?;
+            Ok(())
         })
+    }
+
+    /// Returns `(owner_principal_id, next_device_sequence, feed_epoch)` for feeder
+    /// stat-cache invalidation (`feed-stat.v1`). Reads `next_device_sequence` and
+    /// `feed_epoch` from SQLite on demand so persistent readers see external updates.
+    pub fn sync_token(&self) -> Result<(String, i64, u64), String> {
+        let next_device_sequence = integer(self.db.scalar(
+            "SELECT next_device_sequence FROM control_state WHERE singleton=1",
+            &[],
+        )?)?;
+        let feed_epoch = evict::read_feed_epoch(&self.db)?;
+        Ok((
+            self.owner_principal_id.clone(),
+            next_device_sequence,
+            feed_epoch,
+        ))
     }
 
     /// Registered sources for `workspace`: `source_id -> (kind, approved_identity_json)`.

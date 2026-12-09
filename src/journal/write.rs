@@ -281,6 +281,11 @@ impl Journal {
     }
 
     /// The stored observation for a source's submission id, if any.
+    ///
+    /// Note: intentionally queries only live `observations` (not forget tombstones) so manual
+    /// re-ingest flows such as `engine::tests::init_ingest_search_forget_round_trip` preserve
+    /// their exact contract. Background feeders check [`Self::is_tombstoned`] /
+    /// [`Self::is_ref_tombstoned`] to avoid re-importing forgotten history within 30 days.
     pub fn observation_for(
         &self,
         workspace: &WorkspaceId,
@@ -291,6 +296,32 @@ impl Journal {
         rows.first()
             .map(|row| text(&row[0]).map(str::to_owned))
             .transpose()
+    }
+
+    /// True when `(source, id)` has an active (unexpired) 30-day forget tombstone in `schema_meta`.
+    /// Immediately treats `expires_at_utc <= now` as expired even before the hourly physical sweep.
+    pub fn is_tombstoned(&self, source: &SourceId, id: &SubmissionId) -> Result<bool, String> {
+        let now = canonical(&self.now())?;
+        let key = evict::tombstone_key(source.as_str(), id.as_str());
+        match self.db.scalar(
+            "SELECT value FROM schema_meta WHERE key=?1",
+            &[Param::Text(&key)],
+        )? {
+            Cell::Text(expires_at) => Ok(expires_at.as_str() > now.as_str()),
+            Cell::Null => Ok(false),
+            _ => Err("journal_column_type".into()),
+        }
+    }
+
+    /// Convenience wrapper over [`Self::is_tombstoned`] for a feeder's external ref.
+    pub fn is_ref_tombstoned(
+        &self,
+        source: &SourceId,
+        feeder: Feeder,
+        reference: &str,
+    ) -> Result<bool, String> {
+        let id = self.ref_submission_id(feeder, reference);
+        self.is_tombstoned(source, &id)
     }
 
     pub(super) fn check_scope(

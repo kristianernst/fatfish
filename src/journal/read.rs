@@ -586,6 +586,7 @@ impl Journal {
     pub fn forget_counted(&mut self, scope: &Forget) -> Result<(u64, u64), String> {
         if matches!(scope, Forget::All) {
             let now = canonical(&self.now())?;
+            let tombstone_expires = expiry(&now, TEXT_RETENTION_DAYS)?;
             let (count, gaps) = if self.maintenance_failed {
                 (
                     self.preview_forget(scope)?,
@@ -601,6 +602,16 @@ impl Journal {
             };
             self.check_fault("delete")?;
             transaction(&self.db, || {
+                // Record 30-day keyed tombstones for live feeder items before wiping observations.
+                self.db.execute(
+                    "INSERT INTO schema_meta(key, value) \
+                     SELECT 'tombstone:' || source_id || ':' || adapter_submission_id, ?1 \
+                     FROM observations \
+                     WHERE feeder IN ('shell','transcript','codex','cursor','git') \
+                       AND expires_at_utc>?2 \
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    &[Param::Text(&tombstone_expires), Param::Text(&now)],
+                )?;
                 self.db.execute("DELETE FROM observations", &[])?;
                 self.db.execute("DELETE FROM coverage_gaps", &[])?;
                 self.db.execute("DELETE FROM sessions", &[])?;
@@ -614,6 +625,7 @@ impl Journal {
                         &[Param::Text(evict::LAST_EXPIRY_KEY), Param::Text(&now)],
                     )?;
                 }
+                evict::bump_feed_epoch(&self.db)?;
                 self.db.execute(
                     "UPDATE journal_maintenance SET cleanup_pending=1 WHERE singleton=1",
                     &[],
@@ -632,6 +644,8 @@ impl Journal {
         if !self.maintenance_failed {
             self.expire(&self.now())?;
         }
+        let now = canonical(&self.now())?;
+        let tombstone_expires = expiry(&now, TEXT_RETENTION_DAYS)?;
         let count = self.preview_forget(scope)?;
         let gaps = self.preview_forget_gaps(scope)?;
         let (predicate, values) = forget_predicate(scope)?;
@@ -670,6 +684,25 @@ impl Journal {
                         }
                     }
                 }
+                // Record 30-day keyed tombstones for any forgotten feeder observation before DELETE.
+                self.db.execute(
+                    "INSERT INTO schema_meta(key, value) \
+                     SELECT 'tombstone:' || o.source_id || ':' || o.adapter_submission_id, ?3 \
+                     FROM (\
+                       SELECT o.source_id, o.adapter_submission_id, o.feeder \
+                       FROM observations o \
+                       WHERE o.workspace_id=?1 AND o.observation_id=?2 \
+                       UNION \
+                       SELECT o.source_id, o.adapter_submission_id, o.feeder \
+                       FROM sessions s \
+                       CROSS JOIN session_links l ON l.session_id=s.session_id \
+                       CROSS JOIN observations o ON o.observation_id=l.item_id AND o.workspace_id=?1 \
+                       WHERE s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND s.workspace_id=?1 AND l.item_id IS NOT NULL\
+                     ) o \
+                     WHERE o.feeder IN ('shell','transcript','codex','cursor','git') \
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    &[params[0], params[1], Param::Text(&tombstone_expires)],
+                )?;
                 // Deleting an onboard Task Brief must also forget all linked child scene/frame observations.
                 self.db.execute(
                     "DELETE FROM observations WHERE workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND l.item_id IS NOT NULL)",
@@ -679,6 +712,7 @@ impl Journal {
                     &format!("DELETE FROM observations WHERE {predicate}"),
                     &params,
                 )?;
+                evict::bump_feed_epoch(&self.db)?;
                 collect_orphans(&self.db)
             })?;
             if let Some(views_dir) = &self.views_dir {
@@ -691,6 +725,7 @@ impl Journal {
                 "SELECT observation_id FROM observations WHERE ({predicate}) LIMIT {}",
                 evict::FORGET_CHUNK_LIMIT
             );
+            let mut bumped = false;
             loop {
                 let rows = self.db.query(&select_sql, &params)?;
                 if rows.is_empty() {
@@ -701,15 +736,25 @@ impl Journal {
                     chunk_ids.push(text(&row[0])?.to_owned());
                 }
                 let chunk_len = chunk_ids.len();
-                let ids_json =
-                    serde_json::to_string(&chunk_ids).map_err(|_| "journal_delete_failed")?;
+                let ids_json = encode_id_array(&chunk_ids)?;
                 transaction(&self.db, || {
+                    self.db.execute(
+                        "INSERT INTO schema_meta(key, value) \
+                         SELECT 'tombstone:' || source_id || ':' || adapter_submission_id, ?2 \
+                         FROM observations \
+                         WHERE observation_id IN (SELECT value FROM json_each(?1)) \
+                           AND feeder IN ('shell','transcript','codex','cursor','git') \
+                         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        &[Param::Text(&ids_json), Param::Text(&tombstone_expires)],
+                    )?;
                     self.db.execute(
                         "DELETE FROM observations WHERE observation_id IN (SELECT value FROM json_each(?1))",
                         &[Param::Text(&ids_json)],
                     )?;
+                    evict::bump_feed_epoch(&self.db)?;
                     collect_orphans(&self.db)
                 })?;
+                bumped = true;
                 if let Some(views_dir) = &self.views_dir {
                     unlink_views(views_dir, &chunk_ids, false);
                 }
@@ -720,6 +765,12 @@ impl Journal {
                 if chunk_len < evict::FORGET_CHUNK_LIMIT {
                     break;
                 }
+            }
+            if !bumped {
+                transaction(&self.db, || {
+                    evict::bump_feed_epoch(&self.db)?;
+                    Ok(())
+                })?;
             }
         }
 
