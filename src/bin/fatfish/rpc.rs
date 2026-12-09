@@ -3,7 +3,6 @@
 //! holding `writer.lock` across idle waits; invalidated immediately on write commands, storage/I/O
 //! errors, or shutdown), and flushes one JSON reply line on stdout.
 
-use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::process::Child;
@@ -12,7 +11,7 @@ use std::time::Duration;
 
 use fatfish::clock::MonotonicClock;
 use fatfish::engine::{
-    Engine, Error, Hit, Line, Moment, Query, ReaderCache, Reads, Status, Window,
+    Engine, Error, Hit, Line, MaterializedImage, Moment, Query, ReaderCache, Reads, Status, Window,
 };
 use fatfish::ids::Feeder;
 use serde::Serialize;
@@ -54,27 +53,56 @@ fn zeroize_value(value: &mut Value) {
     }
 }
 
-fn zeroize_hit(hit: &mut Hit) {
-    hit.id.zeroize();
-    if let Some(r) = &mut hit.reference {
-        r.zeroize();
-    }
-    if let Some(l) = &mut hit.locator {
-        l.zeroize();
-    }
-    hit.at.zeroize();
-    hit.snippet.zeroize();
+trait Scrub {
+    fn scrub(&mut self);
 }
 
-fn zeroize_moment(moment: &mut Moment) {
-    moment.id.zeroize();
-    moment.day.zeroize();
-    moment.display_time.zeroize();
-    moment.started_at.zeroize();
-    moment.ended_at.zeroize();
-    moment.title.zeroize();
-    moment.apps.iter_mut().for_each(String::zeroize);
-    moment.item_ids.iter_mut().for_each(String::zeroize);
+/// RAII guard that zeroizes sensitive response structs on drop (normal return or error).
+struct Scrubbed<T: Scrub>(T);
+
+impl<T: Scrub> Drop for Scrubbed<T> {
+    fn drop(&mut self) {
+        self.0.scrub();
+    }
+}
+
+impl Scrub for Hit {
+    fn scrub(&mut self) {
+        self.id.zeroize();
+        if let Some(r) = &mut self.reference {
+            r.zeroize();
+        }
+        if let Some(l) = &mut self.locator {
+            l.zeroize();
+        }
+        self.at.zeroize();
+        self.snippet.zeroize();
+    }
+}
+
+impl Scrub for Moment {
+    fn scrub(&mut self) {
+        self.id.zeroize();
+        self.day.zeroize();
+        self.display_time.zeroize();
+        self.started_at.zeroize();
+        self.ended_at.zeroize();
+        self.title.zeroize();
+        self.apps.iter_mut().for_each(String::zeroize);
+        self.item_ids.iter_mut().for_each(String::zeroize);
+    }
+}
+
+impl Scrub for MaterializedImage {
+    fn scrub(&mut self) {
+        self.mime_type.zeroize();
+    }
+}
+
+impl<T: Scrub> Scrub for Vec<T> {
+    fn scrub(&mut self) {
+        self.iter_mut().for_each(Scrub::scrub);
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -307,61 +335,25 @@ impl Cli {
             }
             "recent" => {
                 let query = rpc_query(req)?;
-                let mut hits =
-                    reader_cache.with_reader(paths, clock, wait, |r| r.recent(&query))?;
-                let out = hits_value(&hits);
-                hits.iter_mut().for_each(zeroize_hit);
-                out
+                let hits =
+                    Scrubbed(reader_cache.with_reader(paths, clock, wait, |r| r.recent(&query))?);
+                hits_value(&hits.0)
             }
             "moments" => {
                 let query = rpc_query(req)?;
                 let include_items = opt_bool(req, "include_items")?;
-                let (mut moments, mut items) =
-                    reader_cache.with_reader(paths, clock, wait, |r| {
-                        let mut moments =
-                            r.recent_moments(&query, OffsetDateTime::now_utc(), &local_offset)?;
-                        let items = if include_items {
-                            let mut seen = BTreeSet::new();
-                            let mut ids = Vec::new();
-                            for moment in &moments {
-                                for id in &moment.item_ids {
-                                    if seen.insert(id.as_str()) {
-                                        ids.push(id.as_str());
-                                    }
-                                }
-                            }
-                            if ids.is_empty() {
-                                Vec::new()
-                            } else {
-                                match r.show_many(&ids) {
-                                    Ok(mut fetched) => {
-                                        for hit in &mut fetched {
-                                            if hit.snippet.len() > query.snippet_bytes {
-                                                let compact = fatfish::journal::snippet(
-                                                    &hit.snippet,
-                                                    query.snippet_bytes,
-                                                );
-                                                hit.snippet.zeroize();
-                                                hit.snippet = compact;
-                                            }
-                                        }
-                                        fetched
-                                    }
-                                    Err(err) => {
-                                        moments.iter_mut().for_each(zeroize_moment);
-                                        return Err(err);
-                                    }
-                                }
-                            }
-                        } else {
-                            Vec::new()
-                        };
-                        Ok((moments, items))
-                    })?;
-                let out = moments_value(&moments, include_items.then_some(items.as_slice()));
-                moments.iter_mut().for_each(zeroize_moment);
-                items.iter_mut().for_each(zeroize_hit);
-                out
+                let (moments, items) = reader_cache.with_reader(paths, clock, wait, |r| {
+                    let now = OffsetDateTime::now_utc();
+                    if include_items {
+                        let (moments, items) =
+                            r.recent_moments_with_items(&query, now, &local_offset)?;
+                        Ok((Scrubbed(moments), Scrubbed(items)))
+                    } else {
+                        let moments = r.recent_moments(&query, now, &local_offset)?;
+                        Ok((Scrubbed(moments), Scrubbed(Vec::new())))
+                    }
+                })?;
+                moments_value(&moments.0, include_items.then_some(items.0.as_slice()))
             }
             "search" => {
                 let terms = req
@@ -369,11 +361,10 @@ impl Cli {
                     .and_then(Value::as_str)
                     .ok_or_else(|| Error::of("usage"))?;
                 let query = rpc_query(req)?;
-                let mut hits =
-                    reader_cache.with_reader(paths, clock, wait, |r| r.search(terms, &query))?;
-                let out = hits_value(&hits);
-                hits.iter_mut().for_each(zeroize_hit);
-                out
+                let hits = Scrubbed(
+                    reader_cache.with_reader(paths, clock, wait, |r| r.search(terms, &query))?,
+                );
+                hits_value(&hits.0)
             }
             "show" => {
                 if let Some(v) = req.get("ids") {
@@ -382,23 +373,14 @@ impl Cli {
                         .iter()
                         .map(|v| v.as_str().ok_or_else(|| Error::of("usage")))
                         .collect::<Result<_, _>>()?;
-                    let mut hits =
-                        reader_cache.with_reader(paths, clock, wait, |r| r.show_many(&ids))?;
-                    let mut out = SensitiveValue(Value::Array(Vec::with_capacity(hits.len())));
-                    let mut err = None;
+                    let hits = Scrubbed(
+                        reader_cache.with_reader(paths, clock, wait, |r| r.show_many(&ids))?,
+                    );
+                    let mut out = SensitiveValue(Value::Array(Vec::with_capacity(hits.0.len())));
                     if let Value::Array(arr) = &mut out.0 {
-                        for hit in &mut hits {
-                            if err.is_none() {
-                                match show_value(hit) {
-                                    Ok(mut v) => arr.push(v.take()),
-                                    Err(e) => err = Some(e),
-                                }
-                            }
-                            zeroize_hit(hit);
+                        for hit in &hits.0 {
+                            arr.push(show_value(hit)?.take());
                         }
-                    }
-                    if let Some(e) = err {
-                        return Err(e);
                     }
                     return Ok(out);
                 }
@@ -406,24 +388,22 @@ impl Cli {
                     .get("item_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| Error::of("usage"))?;
-                let mut hit = reader_cache.with_reader(paths, clock, wait, |r| r.show(id))?;
-                let out = show_value(&hit);
-                zeroize_hit(&mut hit);
-                out
+                let hit = Scrubbed(reader_cache.with_reader(paths, clock, wait, |r| r.show(id))?);
+                show_value(&hit.0)
             }
             "show_image" => {
                 let id = req
                     .get("item_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| Error::of("usage"))?;
-                let mut view = reader_cache.with_reader(paths, clock, wait, |r| {
+                let view = Scrubbed(reader_cache.with_reader(paths, clock, wait, |r| {
                     match r.materialize_image(id, &paths.views, None) {
                         Ok(view) => Ok(Ok(view)),
                         // Keep the warm reader alive when an item simply has no retained image.
                         Err(err) if err.code == "image_not_found" => Ok(Err(err)),
                         Err(err) => Err(err),
                     }
-                })??;
+                })??);
                 #[derive(Serialize)]
                 struct ShowImageReply<'a> {
                     id: &'a str,
@@ -432,17 +412,15 @@ impl Cli {
                     width: u32,
                     height: u32,
                 }
-                let out = serde_json::to_value(ShowImageReply {
+                serde_json::to_value(ShowImageReply {
                     id,
-                    image_path: &view.path,
-                    mime_type: &view.mime_type,
-                    width: view.width,
-                    height: view.height,
+                    image_path: &view.0.path,
+                    mime_type: &view.0.mime_type,
+                    width: view.0.width,
+                    height: view.0.height,
                 })
                 .map(SensitiveValue)
-                .map_err(|_| Error::of("internal"));
-                view.mime_type.zeroize();
-                out
+                .map_err(|_| Error::of("internal"))
             }
             // Write commands immediately drop the cached reader before opening Engine.
             "note" => {

@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use zeroize::Zeroize;
 
 use crate::appshot::{APPSHOT_TEXT_PROJECTION, PreparedAppshot};
 use crate::clock::{MonotonicClock, WallClock};
@@ -1112,19 +1113,51 @@ pub trait Reads {
         now: OffsetDateTime,
         offset: &dyn Fn(i64) -> time::UtcOffset,
     ) -> Result<Vec<Moment>, Error> {
-        let filter = filter_with_max_limit(self.journal(), query, 100)?;
-        let fetch_limit = query.limit.saturating_mul(8).clamp(80, 400);
-        let records = self
-            .journal()
-            .recent_for_moments(&agents(), &filter, fetch_limit)?;
-        let mut pairs = Vec::with_capacity(records.len());
-        for record in &records {
-            let has_image = record.image_availability == "retained";
-            pairs.push((hit(record, query.snippet_bytes)?, has_image));
+        let (grouped, mut pairs) = fetch_recent_moments(self.journal(), query, now, offset)?;
+        for (h, _) in &mut pairs {
+            scrub_hit(h);
         }
-        let mut grouped = moments::group_moments_with_images(&pairs, now, offset);
-        grouped.truncate(query.limit);
         Ok(grouped)
+    }
+
+    /// Clusters recent items into calm Moments and returns the deduplicated `Hit`s
+    /// referenced by the surviving moments in wire order (moment order, then each
+    /// moment's `item_ids` order) from a single journal read pass.
+    fn recent_moments_with_items(
+        &self,
+        query: &Query,
+        now: OffsetDateTime,
+        offset: &dyn Fn(i64) -> time::UtcOffset,
+    ) -> Result<(Vec<Moment>, Vec<Hit>), Error> {
+        let (grouped, pairs) = fetch_recent_moments(self.journal(), query, now, offset)?;
+        let mut hits: Vec<Option<Hit>> = pairs.into_iter().map(|(h, _)| Some(h)).collect();
+        let chosen: Vec<usize> = {
+            let mut index_by_id: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::with_capacity(hits.len());
+            for (idx, slot) in hits.iter().enumerate() {
+                if let Some(h) = slot {
+                    index_by_id.entry(h.id.as_str()).or_insert(idx);
+                }
+            }
+            let total_refs = grouped.iter().map(|m| m.item_ids.len()).sum();
+            let mut chosen = Vec::with_capacity(total_refs);
+            for moment in &grouped {
+                for id in &moment.item_ids {
+                    if let Some(idx) = index_by_id.remove(id.as_str()) {
+                        chosen.push(idx);
+                    }
+                }
+            }
+            chosen
+        };
+        let items: Vec<Hit> = chosen
+            .into_iter()
+            .filter_map(|idx| hits[idx].take())
+            .collect();
+        for h in hits.iter_mut().flatten() {
+            scrub_hit(h);
+        }
+        Ok((grouped, items))
     }
 
     /// One item by its id, its whole text as the snippet; `not_found` when no
@@ -1735,6 +1768,45 @@ fn fields(record: &Record) -> Option<context::Item<'_>> {
         text: record.text.as_ref()?.as_str(),
         has_image: record.image_availability == "retained",
     })
+}
+
+fn fetch_recent_moments(
+    journal: &Journal,
+    query: &Query,
+    now: OffsetDateTime,
+    offset: &dyn Fn(i64) -> time::UtcOffset,
+) -> Result<(Vec<Moment>, Vec<(Hit, bool)>), Error> {
+    let filter = filter_with_max_limit(journal, query, 100)?;
+    let fetch_limit = query.limit.saturating_mul(8).clamp(80, 400);
+    let records = journal.recent_for_moments(&agents(), &filter, fetch_limit)?;
+    let mut pairs = Vec::with_capacity(records.len());
+    for record in &records {
+        let has_image = record.image_availability == "retained";
+        match hit(record, query.snippet_bytes) {
+            Ok(h) => pairs.push((h, has_image)),
+            Err(err) => {
+                for (h, _) in &mut pairs {
+                    scrub_hit(h);
+                }
+                return Err(err);
+            }
+        }
+    }
+    let mut grouped = moments::group_moments_with_images(&pairs, now, offset);
+    grouped.truncate(query.limit);
+    Ok((grouped, pairs))
+}
+
+fn scrub_hit(hit: &mut Hit) {
+    hit.id.zeroize();
+    if let Some(r) = &mut hit.reference {
+        r.zeroize();
+    }
+    if let Some(l) = &mut hit.locator {
+        l.zeroize();
+    }
+    hit.at.zeroize();
+    hit.snippet.zeroize();
 }
 
 fn hits(records: Vec<Record>, query: &Query) -> Result<Vec<Hit>, Error> {
