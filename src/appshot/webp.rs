@@ -227,6 +227,22 @@ pub const MAX_PNG_BYTES: usize = 4 * 1024 * 1024;
 
 /// Encodes an RGBA8 buffer as a stripped PNG (only `IHDR`, `IDAT`, `IEND` — zero metadata).
 /// Serves as the offline pure-Rust fallback encoder without adding external crates.
+/// Single seam producing the stored image MIME type, projection version, and bytes for
+/// appshots and image notes. Currently delegates to stripped PNG; Wave 7C evaluates a
+/// pure-Rust WebP encoder behind a strict size/speed/legibility gate.
+pub fn encode_stored(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(&'static str, &'static str, Zeroizing<Vec<u8>>), &'static str> {
+    let png = encode_stripped_png(rgba, width, height)?;
+    Ok((
+        "image/png",
+        crate::appshot::APPSHOT_PNG_PROJECTION,
+        Zeroizing::new(png),
+    ))
+}
+
 pub fn encode_stripped_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, &'static str> {
     if width > MAX_STORED_LONG_EDGE || height > MAX_STORED_LONG_EDGE {
         return Err("invalid_image");
