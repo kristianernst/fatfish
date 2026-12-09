@@ -327,6 +327,44 @@ impl Journal {
         self.is_tombstoned(source, &id)
     }
 
+    /// Keyed permanent tombstone key in `schema_meta` for the normalized body of a `feed-markdown`
+    /// section (`tombstone:mdbody:<source_id>:<32-hex>`). Stores zero plaintext in `schema_meta`.
+    pub(crate) fn md_body_tombstone_key(&self, source_id: &str, text: &str) -> Option<String> {
+        let body = markdown_tombstone_body(text);
+        if body.is_empty() {
+            return None;
+        }
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(self.submission_key.as_ref())
+            .expect("fixed HMAC key");
+        for part in [b"mdbody".as_slice(), body.as_bytes()] {
+            mac.update(&(part.len() as u64).to_be_bytes());
+            mac.update(part);
+        }
+        let tag = mac.finalize().into_bytes();
+        let hex: String = tag[..16].iter().map(|b| format!("{b:02x}")).collect();
+        Some(format!(
+            "{}mdbody:{source_id}:{hex}",
+            evict::TOMBSTONE_PREFIX
+        ))
+    }
+
+    /// True when the normalized body of a `feed-markdown` section has an active forget tombstone
+    /// in `schema_meta` (suppressing re-import across file renames and heading edits).
+    pub fn is_md_body_tombstoned(&self, source: &SourceId, text: &str) -> Result<bool, String> {
+        let Some(key) = self.md_body_tombstone_key(source.as_str(), text) else {
+            return Ok(false);
+        };
+        let now = canonical(&self.now())?;
+        match self.db.scalar(
+            "SELECT value FROM schema_meta WHERE key=?1",
+            &[Param::Text(&key)],
+        )? {
+            Cell::Text(expires_at) => Ok(expires_at.as_str() > now.as_str()),
+            Cell::Null => Ok(false),
+            _ => Err("journal_column_type".into()),
+        }
+    }
+
     /// Keyed highest known revision number for a `feed-markdown` base ref (`schema_meta`),
     /// returning `0` when unseen. Survives 30-day expiry of earlier revisions and `Forget::All`
     /// while storing zero plaintext ref text in `schema_meta.key`.
@@ -600,4 +638,28 @@ impl Journal {
         let _ = point;
         Ok(())
     }
+}
+
+/// Normalizes a Markdown section's text for content tombstoning so renaming a file OR
+/// editing a section's ATX heading (`#`/`##`/`###`) does not resurrect forgotten body text.
+/// Strips a single leading ATX heading line when non-empty body text follows; falls back to
+/// the trimmed full text for heading-only or intro sections.
+pub(crate) fn markdown_tombstone_body(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some((first, rest)) = trimmed.split_once('\n') {
+        let lead = first.trim_start();
+        let hashes = lead.bytes().take_while(|&b| b == b'#').count();
+        if (1..=3).contains(&hashes)
+            && lead
+                .as_bytes()
+                .get(hashes)
+                .is_some_and(|&b| b == b' ' || b == b'\t')
+        {
+            let body = rest.trim();
+            if !body.is_empty() {
+                return body;
+            }
+        }
+    }
+    trimmed
 }

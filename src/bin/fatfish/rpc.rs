@@ -425,7 +425,7 @@ impl Cli {
                     .and_then(Value::as_str)
                     .ok_or_else(|| Error::of("usage"))?;
                 let view = Scrubbed(reader_cache.with_reader(paths, clock, wait, |r| {
-                    match r.materialize_image(id, &paths.views, None) {
+                    match r.materialize_ephemeral_image(id, &paths.views) {
                         Ok(view) => Ok(Ok(view)),
                         // Keep the warm reader alive when an item simply has no retained image.
                         Err(err) if err.code == "image_not_found" => Ok(Err(err)),

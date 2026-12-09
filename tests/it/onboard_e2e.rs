@@ -833,9 +833,10 @@ fn onboard_keyframe_ocr_e2e_inspect_secret_drop_and_compact() {
             "user_pinned": true,
         }),
         // Keyframe whose ONLY secret is wrapped across lines in `ocr_text` -> ENTIRE frame dropped!
+        // Placed cleanly outside the 2 s taint window of the clean frames so those test OCR folding.
         json!({
             "type": "frame",
-            "ts_ms": 2_000,
+            "ts_ms": 10_000,
             "trigger": "click",
             "app": "Terminal",
             "bundle": "com.apple.Terminal",
@@ -847,7 +848,7 @@ fn onboard_keyframe_ocr_e2e_inspect_secret_drop_and_compact() {
         // Frame with junk-only `ocr_text` -> no empty `## Visible screen text` heading, no `ocr_text` in frames --json.
         json!({
             "type": "frame",
-            "ts_ms": 3_000,
+            "ts_ms": 20_000,
             "trigger": "visual",
             "app": "Cursor",
             "bundle": "com.todesktop.230313mzl4w4u92",
@@ -859,7 +860,7 @@ fn onboard_keyframe_ocr_e2e_inspect_secret_drop_and_compact() {
         // Frame without `ocr_text` -> backward compatible.
         json!({
             "type": "frame",
-            "ts_ms": 4_000,
+            "ts_ms": 25_000,
             "trigger": "visual",
             "app": "Cursor",
             "bundle": "com.todesktop.230313mzl4w4u92",
@@ -867,7 +868,7 @@ fn onboard_keyframe_ocr_e2e_inspect_secret_drop_and_compact() {
             "png_b64": f4,
             "force_keep": false,
         }),
-        json!({"type": "stop", "ts_ms": 6_000}),
+        json!({"type": "stop", "ts_ms": 30_000}),
     ]
     .iter()
     .map(ToString::to_string)

@@ -565,11 +565,16 @@ extension OnboardModel {
                 return
             }
 
-            var readyFrame = baseFrame
-            if let redactedPNG = outcome.png {
-                readyFrame.png = redactedPNG
-                outcome.png = nil
+            // Fail closed on attempted keyframe OCR/redaction: if RedactedBitmap, stripped PNG
+            // encoding, or Vision OCR failed/timed out, drop the keyframe rather than emitting
+            // raw un-OCR'd pixels.
+            guard let redactedPNG = outcome.png else {
+                dropAndRelease()
+                return
             }
+            var readyFrame = baseFrame
+            readyFrame.png = redactedPNG
+            outcome.png = nil
             readyFrame.ocrText = outcome.ocrText
             self.emitCapturedFrame(readyFrame, isKeyframe: true, generation: generation)
         }
@@ -670,16 +675,16 @@ extension OnboardModel {
 
         // Security Invariant #2: Vision OCR and stripped PNG encoding read the exact same
         // canonical RedactedBitmap pixels, which are zeroized in place via memset_s on exit.
+        // Fail closed if Vision OCR does not succeed so unscreened pixels are never emitted.
         let result = await VisionOCR.recognizeAsync(bitmap: bitmap, timeout: VisionOCR.defaultTimeout)
+        guard result.status == .ok else {
+            return KeyframeOCROutcome(png: nil, ocrText: nil)
+        }
         guard let encodedPNG = StrippedPNGEncoder.png(bitmap)?.data else {
             // Never pair OCR text with non-canonical bytes if stripped PNG encoding fails.
             return KeyframeOCROutcome(png: nil, ocrText: nil)
         }
-        let ocrText: String? = if result.status == .ok {
-            formatOCRText(result.lines, maxUTF8Bytes: maxKeyframeOCRUTF8Bytes)
-        } else {
-            nil
-        }
+        let ocrText = formatOCRText(result.lines, maxUTF8Bytes: maxKeyframeOCRUTF8Bytes)
         return KeyframeOCROutcome(png: encodedPNG, ocrText: ocrText)
     }
 

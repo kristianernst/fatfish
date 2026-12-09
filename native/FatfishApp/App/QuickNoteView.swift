@@ -311,6 +311,12 @@ struct QuickNoteView: View {
                     normalized.scrub()
                     return
                 }
+                guard normalized.normalized.ocr.status == .ok else {
+                    normalized.scrub()
+                    isScanningImage = false
+                    refusal = "Couldn't scan that picture for secrets, so it wasn't attached"
+                    return
+                }
                 attachment = normalized
                 isScanningImage = false
             } catch let error as ImageNormalizerError {

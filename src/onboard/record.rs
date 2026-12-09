@@ -518,6 +518,15 @@ impl<'a> PipeRecorder<'a> {
         Ok(())
     }
 
+    fn drop_for_ocr_secret(&mut self, ts_ms: i64) -> Result<(), String> {
+        self.stats.secret_drops += 1;
+        self.handle_taint(TaintMsg {
+            ts_ms,
+            window_ms: default_taint_window(),
+            reason: "ocr_secret".to_owned(),
+        })
+    }
+
     fn handle_frame(&mut self, mut msg: FrameMsg) -> Result<(), String> {
         let ts_ms = msg.ts_ms;
         if self.paused || !self.check_session_app(&msg.app, &msg.bundle)? {
@@ -578,8 +587,7 @@ impl<'a> PipeRecorder<'a> {
             match crate::appshot::ocr::scan_text_for_secrets(raw_ocr) {
                 Ok(()) => {}
                 Err(r) if r.code == "secret_detected" => {
-                    self.stats.secret_drops += 1;
-                    return Ok(());
+                    return self.drop_for_ocr_secret(ts_ms);
                 }
                 Err(_) => {
                     self.stats.oversize_drops += 1;
@@ -591,8 +599,7 @@ impl<'a> PipeRecorder<'a> {
                 match crate::appshot::ocr::scan_text_for_secrets(&stripped) {
                     Ok(()) => {}
                     Err(r) if r.code == "secret_detected" => {
-                        self.stats.secret_drops += 1;
-                        return Ok(());
+                        return self.drop_for_ocr_secret(ts_ms);
                     }
                     Err(_) => {
                         self.stats.oversize_drops += 1;
@@ -617,8 +624,7 @@ impl<'a> PipeRecorder<'a> {
                 match crate::appshot::ocr::process_ocr_lines(&ocr_lines, &msg.ax_diff) {
                     Ok(filtered) => filtered,
                     Err(r) if r.code == "secret_detected" => {
-                        self.stats.secret_drops += 1;
-                        return Ok(());
+                        return self.drop_for_ocr_secret(ts_ms);
                     }
                     Err(_) => {
                         self.stats.oversize_drops += 1;
@@ -631,8 +637,7 @@ impl<'a> PipeRecorder<'a> {
         };
         let ax_diff = Zeroizing::new(if let Some(ocr) = folded_ocr {
             if crate::appshot::ocr::scan_text_for_secrets(&ocr).is_err() {
-                self.stats.secret_drops += 1;
-                return Ok(());
+                return self.drop_for_ocr_secret(ts_ms);
             }
             crate::appshot::combine_ax_and_ocr(&msg.ax_diff, Some(ocr.as_str()))
         } else {
@@ -641,8 +646,7 @@ impl<'a> PipeRecorder<'a> {
         if contains_secret_anywhere(&[&ax_diff])
             || crate::appshot::ocr::scan_text_for_secrets(&ax_diff).is_err()
         {
-            self.stats.secret_drops += 1;
-            return Ok(());
+            return self.drop_for_ocr_secret(ts_ms);
         }
         let Ok(DecodedFrame {
             width: w,

@@ -500,14 +500,45 @@ pub(crate) fn unlink_views(views_dir: &Path, ids: &[String], all: bool) {
             }
         }
     } else {
+        let mut safe_ids: Vec<&str> = Vec::with_capacity(ids.len());
         for id in ids {
             if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
                 continue;
             }
+            safe_ids.push(id.as_str());
             for ext in ["webp", "png"] {
                 let path = views_dir.join(format!("{id}.{ext}"));
                 if fs::symlink_metadata(&path)
                     .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                    && fs::remove_file(&path).is_ok()
+                {
+                    removed = true;
+                }
+            }
+        }
+        // Also unlink any per-request RPC ephemeral views (`<id>-rpc-*.{png,webp}`) for these IDs.
+        if !safe_ids.is_empty()
+            && let Ok(entries) = fs::read_dir(views_dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_img = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| matches!(ext, "webp" | "png"));
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !is_img {
+                    continue;
+                }
+                let matches_id = safe_ids.iter().any(|id| {
+                    stem.strip_prefix(id)
+                        .is_some_and(|rest| rest.starts_with("-rpc-"))
+                });
+                if matches_id
+                    && fs::symlink_metadata(&path)
+                        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
                     && fs::remove_file(&path).is_ok()
                 {
                     removed = true;
