@@ -140,8 +140,12 @@ impl Drop for PreparedImageNote {
 /// `<= MAX_STORED_LONG_EDGE`, computes `TiledDhash`, and re-encodes through `encode_stored`
 /// (stripping all `eXIf`, `tEXt`, `iTXt`, `zTXt`, `iCCP`, and other ancillary chunks).
 pub fn normalize_user_png(png_bytes: Zeroizing<Vec<u8>>) -> Result<NormalizedUserImage, Reject> {
-    let (rgba, orig_w, orig_h) = decode_user_png_rgba(&png_bytes)?;
+    let (mut rgba, orig_w, orig_h) = decode_user_png_rgba(&png_bytes)?;
     drop(png_bytes);
+    // Security Invariant #1/#2: flatten alpha onto solid white BEFORE downscaling, dHash,
+    // encoding, and OCR so dark text on transparent PNGs can never collapse to invisible
+    // black-on-black in OCR while remaining visible with alpha in stored pixels.
+    flatten_rgba_onto_white(&mut rgba);
     let (scaled, sw, sh) = downscale_rgba_if_needed(rgba, orig_w, orig_h, MAX_STORED_LONG_EDGE)
         .map_err(Reject::from)?;
     let tiled_dhash = TiledDhash::from_rgba(&scaled, sw, sh).map_err(Reject::from)?;
@@ -191,13 +195,8 @@ pub fn finalize_image_note(
     locator: Option<String>,
     ocr: ImportedOcr,
 ) -> Result<PreparedImageNote, Reject> {
-    // Security Invariant #1: fail closed unless verified on-device OCR succeeded.
-    if ocr.v != 1 || ocr.status != "ok" {
-        return Err(Reject::from("ocr_required"));
-    }
-
     // Security Invariant #3: scan ALL raw text, metadata, and OCR lines BEFORE any
-    // confidence/junk filtering, deduplication, or line/byte capping.
+    // status/confidence/junk filtering, deduplication, or line/byte capping.
     if has_secret_in_note_or_ocr(
         &user_text,
         reference.as_deref(),
@@ -205,6 +204,17 @@ pub fn finalize_image_note(
         &ocr.lines,
     ) {
         return Err(Reject::from("secret_detected"));
+    }
+
+    // Security Invariant #1: fail closed unless verified on-device OCR succeeded.
+    if ocr.v != 1 {
+        return Err(Reject::from("ocr_required"));
+    }
+    if ocr.status == "timeout" {
+        return Err(Reject::from("ocr_timeout"));
+    }
+    if ocr.status != "ok" {
+        return Err(Reject::from("ocr_required"));
     }
 
     if user_text.as_bytes().contains(&0) {
@@ -347,9 +357,25 @@ fn decode_user_png_rgba(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u32, u32), 
     Ok((rgba, w, h))
 }
 
+/// Composites straight RGBA8 pixels onto solid white (`#FFFFFF`) and forces opaque alpha (`255`).
+fn flatten_rgba_onto_white(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = u16::from(px[3]);
+        if a == 255 {
+            continue;
+        }
+        let inv = 255u16 - a;
+        px[0] = ((u16::from(px[0]) * a + 255 * inv + 127) / 255) as u8;
+        px[1] = ((u16::from(px[1]) * a + 255 * inv + 127) / 255) as u8;
+        px[2] = ((u16::from(px[2]) * a + 255 * inv + 127) / 255) as u8;
+        px[3] = 255;
+    }
+}
+
 /// Fail-closed secret check across user text, metadata, every OCR line individually,
-/// all OCR lines joined with `'\n'`, and all OCR lines joined with `""` (catching wrapped
-/// secrets split across OCR lines).
+/// newline/space/tight joins across all lines, and sliding 2–4 line windows starting at
+/// every line (catching wrapped secrets below label lines and header/token splits like
+/// `["Authorization: Bearer", "<token>"]` or basic-auth command flags).
 fn has_secret_in_note_or_ocr(
     user_text: &str,
     reference: Option<&str>,
@@ -374,23 +400,68 @@ fn has_secret_in_note_or_ocr(
         total_bytes = total_bytes.saturating_add(line.t.len());
     }
 
-    let mut joined_nl = Zeroizing::new(String::with_capacity(
-        total_bytes.saturating_add(ocr_lines.len()),
-    ));
-    let mut joined_raw_tight = Zeroizing::new(String::with_capacity(total_bytes));
-    let mut joined_trim_tight = Zeroizing::new(String::with_capacity(total_bytes));
-    for (idx, line) in ocr_lines.iter().enumerate() {
-        if idx > 0 {
-            joined_nl.push('\n');
+    if ocr_lines.len() > 1 {
+        let mut joined_nl = Zeroizing::new(String::with_capacity(
+            total_bytes.saturating_add(ocr_lines.len()),
+        ));
+        let mut joined_space = Zeroizing::new(String::with_capacity(
+            total_bytes.saturating_add(ocr_lines.len()),
+        ));
+        let mut joined_raw_tight = Zeroizing::new(String::with_capacity(total_bytes));
+        let mut joined_trim_tight = Zeroizing::new(String::with_capacity(total_bytes));
+        for (idx, line) in ocr_lines.iter().enumerate() {
+            if idx > 0 {
+                joined_nl.push('\n');
+                joined_space.push(' ');
+            }
+            joined_nl.push_str(&line.t);
+            joined_space.push_str(&line.t);
+            joined_raw_tight.push_str(&line.t);
+            joined_trim_tight.push_str(line.t.trim());
         }
-        joined_nl.push_str(&line.t);
-        joined_raw_tight.push_str(&line.t);
-        joined_trim_tight.push_str(line.t.trim());
+        if looks_secret(&joined_nl)
+            || looks_secret(&joined_space)
+            || looks_secret(&joined_raw_tight)
+            || (joined_trim_tight.as_str() != joined_raw_tight.as_str()
+                && looks_secret(&joined_trim_tight))
+        {
+            return true;
+        }
+
+        // Sliding 2..=4 line windows starting at each line so a preceding label line
+        // (e.g. "API key" above "sk-proj-..." + "...") never glues onto the key prefix
+        // and breaks word boundaries.
+        let mut win_tight = Zeroizing::new(String::new());
+        let mut win_first_sp = Zeroizing::new(String::new());
+        let mut win_space = Zeroizing::new(String::new());
+        for start in 0..ocr_lines.len() {
+            let max_end = (start + 4).min(ocr_lines.len());
+            win_tight.clear();
+            win_first_sp.clear();
+            win_space.clear();
+            let first = ocr_lines[start].t.trim();
+            win_tight.push_str(first);
+            win_first_sp.push_str(first);
+            win_space.push_str(first);
+            for (offset, line) in ocr_lines[start + 1..max_end].iter().enumerate() {
+                let piece = line.t.trim();
+                win_tight.push_str(piece);
+                if offset == 0 {
+                    win_first_sp.push(' ');
+                }
+                win_first_sp.push_str(piece);
+                win_space.push(' ');
+                win_space.push_str(piece);
+                if looks_secret(&win_tight)
+                    || looks_secret(&win_first_sp)
+                    || looks_secret(&win_space)
+                {
+                    return true;
+                }
+            }
+        }
     }
-    looks_secret(&joined_nl)
-        || looks_secret(&joined_raw_tight)
-        || (joined_trim_tight.as_str() != joined_raw_tight.as_str()
-            && looks_secret(&joined_trim_tight))
+    false
 }
 
 /// Filters icon-glyph junk (`c >= 0.5`, `>= 3` alnum, `>= 50%` alnum of non-whitespace,
@@ -638,8 +709,13 @@ mod tests {
     fn fails_closed_on_non_ok_ocr_and_wrapped_secrets() {
         let png = sample_png(32, 24);
 
-        // Non-ok OCR status rejects with ocr_required.
-        for bad_status in ["timeout", "error", "failed", ""] {
+        // Non-ok OCR status rejects with ocr_timeout (on timeout) or ocr_required (other failures).
+        for (bad_status, expected) in [
+            ("timeout", "ocr_timeout"),
+            ("error", "ocr_required"),
+            ("failed", "ocr_required"),
+            ("", "ocr_required"),
+        ] {
             let err = prepare_image_note_from_png(
                 Zeroizing::new(png.clone()),
                 Zeroizing::new("Benign note".into()),
@@ -654,7 +730,7 @@ mod tests {
             )
             .err()
             .expect("non-ok OCR must reject");
-            assert_eq!(err.code, "ocr_required", "{bad_status}");
+            assert_eq!(err.code, expected, "{bad_status}");
         }
 
         // Secret split across two OCR lines (even with low confidence on line 2!) must reject.
@@ -834,5 +910,77 @@ mod tests {
         .unwrap();
         assert_eq!(prepared_gray.text.as_str(), "Grayscale diagram");
         assert!(is_stripped_png(&prepared_gray.image_bytes));
+    }
+
+    #[test]
+    fn flattens_transparent_png_onto_opaque_white() {
+        let mut transparent_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut transparent_png, 2, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            // Pixel 0: fully transparent black; Pixel 1: opaque black ink.
+            writer
+                .write_image_data(&[0, 0, 0, 0, 0, 0, 0, 255])
+                .unwrap();
+        }
+        let norm = normalize_user_png(Zeroizing::new(transparent_png)).unwrap();
+        let (decoded, w, h) = decode_user_png_rgba(&norm.image_bytes).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(&decoded[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&decoded[4..8], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn catches_wrapped_secrets_below_label_and_header_splits() {
+        let cases: &[&[(&str, f32)]] = &[
+            // Label line above wrapped OpenAI project key (P0-1 regression).
+            &[
+                ("API key", 0.99),
+                ("sk-proj-AbCdEf", 0.99),
+                ("GhIjKlMnOpQrStUvWx012345", 0.99),
+            ],
+            // Label line above wrapped HuggingFace token.
+            &[
+                ("Token", 0.95),
+                ("hf_AbCdEfGhIjKl", 0.95),
+                ("MnOpQrStUvWxYz0123456789", 0.95),
+            ],
+            // Label line above wrapped Google API key.
+            &[
+                ("Key", 0.95),
+                ("AIzaSyAbCdEfGhIj", 0.95),
+                ("KlMnOpQrStUvWxYz0123456", 0.95),
+            ],
+            // Header + 2-line wrapped Bearer token.
+            &[
+                ("Authorization: Bearer", 0.98),
+                ("AbCdEfGhIjKlMnOpQrSt", 0.98),
+                ("UvWxYz0123456789abcd", 0.98),
+            ],
+            // Single-line split Authorization header (P0-2 regression).
+            &[
+                ("Authorization: Bearer", 0.98),
+                ("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", 0.98),
+            ],
+            // Split CLI basic-auth credentials (P0-2 regression).
+            &[
+                (concat!("cu", "rl -u"), 0.95),
+                ("admin:supersecretpass https://api.example.com", 0.95),
+            ],
+        ];
+        for lines in cases {
+            let err = prepare_image_note_from_png(
+                Zeroizing::new(sample_png(16, 16)),
+                Zeroizing::new("Screenshot note".into()),
+                None,
+                None,
+                ok_ocr(lines),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("expected secret_detected for {lines:?}"));
+            assert_eq!(err.code, "secret_detected", "case={lines:?}");
+        }
     }
 }

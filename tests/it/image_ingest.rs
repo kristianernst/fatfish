@@ -470,7 +470,7 @@ fn unavailable_or_unsafe_ocr_provider_rejects_and_stores_nothing() {
     assert_eq!(sym.first_json()["code"], "ocr_unavailable");
     assert!(!sentinel.exists(), "symlinked provider must not run");
 
-    // Provider reporting status="timeout" rejects with ocr_required and stores nothing.
+    // Provider reporting status="timeout" rejects with ocr_timeout and stores nothing.
     let (_, timeout_provider) = h.make_provider(
         "timeout-status",
         "#!/bin/sh\ncat >/dev/null\nprintf '{\"v\":1,\"engine\":\"vn-text/3\",\"status\":\"timeout\",\"lines\":[]}\\n'\n",
@@ -489,7 +489,7 @@ fn unavailable_or_unsafe_ocr_provider_rejects_and_stores_nothing() {
         Some(&timeout_provider),
     );
     assert_eq!(timed.code, 1, "stdout={} stderr={}", timed.out, timed.err);
-    assert_eq!(timed.first_json()["code"], "ocr_required");
+    assert_eq!(timed.first_json()["code"], "ocr_timeout");
 
     let recent = h.run(&["recent"], "");
     assert_eq!(recent.code, 0);
@@ -654,7 +654,7 @@ fn stdin_json_mode_stores_strips_enforces_ocr_secret_and_feeder() {
     assert_eq!(res.code, 1, "stdout={} stderr={}", res.out, res.err);
     assert_eq!(res.first_json()["code"], "ocr_required");
 
-    // Timeout `ocr` status -> rejected with `ocr_required`.
+    // Timeout `ocr` status -> rejected with `ocr_timeout`.
     let timeout_ocr = json!({
         "v": 1,
         "text": "Timeout OCR payload",
@@ -675,7 +675,7 @@ fn stdin_json_mode_stores_strips_enforces_ocr_secret_and_feeder() {
         &timeout_ocr,
     );
     assert_eq!(res.code, 1, "stdout={} stderr={}", res.out, res.err);
-    assert_eq!(res.first_json()["code"], "ocr_required");
+    assert_eq!(res.first_json()["code"], "ocr_timeout");
 
     // Secret in stdin JSON OCR -> never skipped, rejected with `secret_detected`.
     let secret_ocr = json!({

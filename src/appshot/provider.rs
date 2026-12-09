@@ -23,8 +23,9 @@ use crate::appshot::import::ImportedOcr;
 pub const OCR_PROVIDER_ENV: &str = "FATFISH_OCR_PROVIDER";
 /// Maximum stdout payload accepted from the OCR provider (`128 KiB`).
 pub const MAX_OCR_STDOUT_BYTES: usize = 128 * 1024;
-/// Hard wall-clock timeout for one headless OCR subprocess invocation (`5 s`).
-pub const DEFAULT_OCR_TIMEOUT: Duration = Duration::from_secs(5);
+/// Hard wall-clock timeout for one headless OCR subprocess invocation (`20 s`, exceeding
+/// `OCRCommand.defaultTimeout` = `15 s` so Swift reports structured `timeout` before SIGKILL).
+pub const DEFAULT_OCR_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OcrProviderError {
@@ -40,9 +41,9 @@ pub enum OcrProviderError {
 
 /// Validates a provider executable strictly before spawning (never searches `PATH`):
 /// - safe absolute path with no NUL bytes and no `..` traversal components,
-/// - non-symlink parent directory owned by `geteuid()` with `mode & 0o022 == 0`,
-/// - regular non-symlink file owned by `geteuid()` with `mode & 0o022 == 0`, owner execute
-///   bit (`0o100`) set, and no setuid/setgid (`0o6000`) bits.
+/// - non-symlink parent directory owned by `geteuid()` or `root` (`uid == 0`) with `mode & 0o022 == 0`,
+/// - regular non-symlink file owned by `geteuid()` or `root` (`uid == 0`) with `mode & 0o022 == 0`,
+///   owner execute bit (`0o100`) set (or other-exec `0o001` when root-owned), and no setuid/setgid (`0o6000`) bits.
 pub fn validate_provider_executable(path: &Path) -> bool {
     if !is_safe_absolute_path(path) {
         return false;
@@ -61,7 +62,7 @@ pub fn validate_provider_executable(path: &Path) -> bool {
     };
     if parent_meta.file_type().is_symlink()
         || !parent_meta.file_type().is_dir()
-        || parent_meta.uid() != euid
+        || (parent_meta.uid() != euid && parent_meta.uid() != 0)
         || parent_meta.mode() & 0o022 != 0
     {
         return false;
@@ -70,11 +71,17 @@ pub fn validate_provider_executable(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
+    let owner_ok = meta.uid() == euid || meta.uid() == 0;
+    let exec_ok = if meta.uid() == euid {
+        meta.mode() & 0o100 != 0
+    } else {
+        meta.mode() & 0o001 != 0
+    };
     !meta.file_type().is_symlink()
         && meta.file_type().is_file()
-        && meta.uid() == euid
+        && owner_ok
         && meta.mode() & 0o022 == 0
-        && meta.mode() & 0o100 != 0
+        && exec_ok
         && meta.mode() & 0o6000 == 0
 }
 
@@ -314,6 +321,11 @@ pub fn run_ocr_with_provider(
             });
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            terminate_child_group(&mut child);
+            if rx.recv_timeout(Duration::from_millis(50)).is_ok() {
+                let _ = reader_handle.join();
+                let _ = writer_handle.join();
+            }
             return Err(OcrProviderError::Timeout);
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {

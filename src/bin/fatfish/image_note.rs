@@ -114,9 +114,10 @@ fn ingest_file(cli: &Cli, engine: &mut Engine, path: &Path) -> Result<u8, Fail> 
         Err(OcrProviderError::Unavailable) => {
             return Err(Fail::Engine(ocr_unavailable_error()));
         }
-        Err(
-            OcrProviderError::Timeout | OcrProviderError::Failed | OcrProviderError::InvalidOutput,
-        ) => {
+        Err(OcrProviderError::Timeout) => {
+            return cli.report(&[Status::Rejected(Reject::from("ocr_timeout"))]);
+        }
+        Err(OcrProviderError::Failed | OcrProviderError::InvalidOutput) => {
             return cli.report(&[Status::Rejected(Reject::from("ocr_required"))]);
         }
     };
@@ -159,7 +160,10 @@ fn parse_stdin_image_note(raw: &[u8], cli: &Cli) -> Result<PreparedImageNote, Re
         .ocr
         .take()
         .ok_or_else(|| Reject::from("ocr_required"))?;
-    if ocr.v != 1 || ocr.status != "ok" {
+    if ocr.v != 1 {
+        return Err(Reject::from("ocr_required"));
+    }
+    if ocr.status != "ok" && ocr.status != "timeout" {
         return Err(Reject::from("ocr_required"));
     }
     let img = parsed
