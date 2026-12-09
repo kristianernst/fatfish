@@ -45,11 +45,15 @@ const EXCLUDED_EXACT_BUNDLES: &[&str] = &[
     "com.apple.securityagent",
     "com.apple.loginwindow",
     "com.apple.coreautha",
+    "com.apple.coreauthui",
     "com.apple.authorizationhost",
     "com.apple.passbook",
     "com.apple.wallet",
     "org.torproject.torbrowser",
+    "com.strongboxsafe.strongbox",
+    "com.mstarke.macpass",
     "org.fatfish.app",
+    "sh.fatfish.inspector",
     "torbrowser",
     "tor-browser",
     "tor browser",
@@ -110,6 +114,8 @@ const EXCLUDED_BUNDLE_PREFIXES: &[&str] = &[
     "org.kde.kwallet",
     "com.ledger",
     "io.trezor",
+    "com.strongboxsafe",
+    "com.mstarke.macpass",
     "pinentry",
     "polkit",
 ];
@@ -129,6 +135,8 @@ const EXCLUDED_APP_NAMES: &[&str] = &[
     "dashlane",
     "lastpass",
     "nordpass",
+    "strongbox",
+    "macpass",
     "tor browser",
     "seahorse",
     "gnome keyring",
@@ -143,15 +151,21 @@ const EXCLUDED_APP_NAMES: &[&str] = &[
 const BROWSER_BUNDLES: &[&str] = &[
     "com.google.chrome",
     "com.apple.safari",
+    "com.apple.safaritechnologypreview",
     "company.thebrowser.browser",
+    "company.thebrowser.dia",
     "com.microsoft.edgemac",
     "com.brave.browser",
     "org.mozilla.firefox",
+    "org.mozilla.firefoxdeveloperedition",
+    "org.mozilla.nightly",
     "org.chromium.chromium",
     "com.kagi.kagimacos",
     "app.zen-browser.zen",
     "com.vivaldi.vivaldi",
     "com.operasoftware.opera",
+    "com.duckduckgo.macos.browser",
+    "net.mullvad.mullvadbrowser",
     "google-chrome",
     "google-chrome-stable",
     "chromium",
@@ -170,14 +184,19 @@ const BROWSER_BUNDLES: &[&str] = &[
 ];
 
 const AUTH_PROMPT_PHRASES: &[&str] = &[
-    "wants to use your confidential information",
-    "touch id or enter password",
-    "enter your password to allow",
+    "unlock login keychain",
+    "unlock login keyring",
     "unlock keychain",
     "unlock your vault",
-    "unlock login keyring",
-    "enter password to unlock",
     "sign in with passkey",
+    "wants to make changes",
+    "wants to use your confidential information",
+    "touch id or enter password",
+    "touch id",
+    "enter your password to allow",
+    "enter your password",
+    "enter password to unlock",
+    "enter passphrase",
     "authentication required",
 ];
 
@@ -185,7 +204,9 @@ const EXPLICIT_PRIVATE_MARKERS: &[&str] = &[
     "private browsing",
     "private window",
     "private tab",
+    "new incognito",
     "(incognito)",
+    "[incognito]",
     "(inprivate)",
     "[inprivate]",
     "- incognito",
@@ -252,6 +273,8 @@ pub fn is_excluded_bundle(bundle_id: &str) -> bool {
                 | "lastpass"
                 | "enpass"
                 | "protonpass"
+                | "strongbox"
+                | "macpass"
                 | "ledger"
                 | "trezor"
                 | "coinbase"
@@ -307,16 +330,22 @@ pub fn is_browser(bundle_id: &str, app_name: &str) -> bool {
             | "chromium"
             | "firefox"
             | "mozilla firefox"
+            | "firefox developer edition"
             | "brave"
             | "brave browser"
             | "safari"
+            | "safari technology preview"
             | "microsoft edge"
             | "edge"
             | "vivaldi"
             | "opera"
             | "arc"
+            | "dia"
             | "zen"
             | "zen browser"
+            | "orion"
+            | "duckduckgo"
+            | "mullvad browser"
             | "epiphany"
             | "web"
             | "librewolf"
@@ -368,9 +397,14 @@ fn is_private_browser_title(bundle_id: &str, app_name: &str, title_lower: &str) 
             || title_lower.contains("incógnito")
             || title_lower.contains("inkognito")
             || title_lower.contains("inprivate")
+            || title_lower.contains("new private")
+            || title_lower.contains("tor window")
+            || title_lower.contains("(private)")
+            || title_lower.contains("[private]")
             || title_lower.ends_with("— private")
             || title_lower.ends_with("- private")
-            || title_lower.ends_with("(private)")
+            || title_lower.contains(" - private ")
+            || title_lower.contains(" — private ")
             || title_lower == "private";
     }
     false
