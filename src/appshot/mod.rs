@@ -541,7 +541,23 @@ pub fn parse_capture_payload(raw: &[u8]) -> Result<ParsedCapture, Reject> {
             ocr::process_ocr_lines(&ocr_payload.lines, &raw_ax_corpus)?
         }
         None => match parsed.ocr_text.take().filter(|s| !s.trim().is_empty()) {
-            Some(legacy) => Some(Zeroizing::new(legacy)),
+            Some(legacy) => {
+                // Route legacy flat `ocr_text` through the same junk filter and raw-AX dedup
+                // as structured Vision OCR (Security Invariant #4 / P1-6).
+                let legacy_lines: Vec<OcrLine> = legacy
+                    .lines()
+                    .map(|l| OcrLine {
+                        t: l.to_owned(),
+                        c: 1.0,
+                    })
+                    .collect();
+                let raw_ax_corpus = build_raw_ax_corpus(
+                    &window_title,
+                    parsed.nodes.as_deref(),
+                    parsed.ax_text.as_deref(),
+                );
+                ocr::process_ocr_lines(&legacy_lines, &raw_ax_corpus)?
+            }
             None => {
                 return build_text_only_fallback(
                     &parsed.app,
@@ -885,14 +901,51 @@ enum FastPngOutcome {
     Invalid,
 }
 
-fn png_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
+const PNG_CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             let mask = (crc & 1).wrapping_neg();
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
         }
+        tables[0][i] = crc;
+        i += 1;
+    }
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
+/// Slice-by-8 IEEE CRC-32 (~4+ GB/s in safe Rust, keeping 3.2 MiB PNG verification < 1 ms).
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    let (chunks, tail) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = PNG_CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ PNG_CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ PNG_CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ PNG_CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ PNG_CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ PNG_CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ PNG_CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ PNG_CRC32_TABLES[0][(hi >> 24) as usize];
+    }
+    for &byte in tail {
+        crc = PNG_CRC32_TABLES[0][((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -997,6 +1050,7 @@ fn validate_stripped_png_container(bytes: &[u8]) -> FastPngOutcome {
                     || length == 0
                     || length > 768
                     || !length.is_multiple_of(3)
+                    || png_crc32(&bytes[offset + 4..data_end]) != crc
                 {
                     return FastPngOutcome::Invalid;
                 }
@@ -1012,13 +1066,16 @@ fn validate_stripped_png_container(bytes: &[u8]) -> FastPngOutcome {
                     3 => seen_plte && length > 0 && length <= 256,
                     _ => false,
                 };
-                if !valid_len {
+                if !valid_len || png_crc32(&bytes[offset + 4..data_end]) != crc {
                     return FastPngOutcome::Invalid;
                 }
                 seen_trns = true;
             }
             b"IDAT" => {
-                if dims.is_none() || (color_type == 3 && !seen_plte) {
+                if dims.is_none()
+                    || (color_type == 3 && !seen_plte)
+                    || png_crc32(&bytes[offset + 4..data_end]) != crc
+                {
                     return FastPngOutcome::Invalid;
                 }
                 seen_idat = true;

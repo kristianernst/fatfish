@@ -137,13 +137,46 @@ pub fn scan_lines_for_secrets(lines: &[OcrLine]) -> Result<(), Reject> {
                 return Err(Reject::from("secret_detected"));
             }
         }
+
+        // Sliding 2..=4 line windows starting at each line so a preceding label line
+        // (e.g. "API key" above "sk-proj-..." + "...") never glues onto the key prefix
+        // and breaks word boundaries.
+        let mut win_tight = Zeroizing::new(String::new());
+        let mut win_first_sp = Zeroizing::new(String::new());
+        let mut win_space = Zeroizing::new(String::new());
+        for start in 0..lines.len() {
+            let max_end = (start + 4).min(lines.len());
+            win_tight.clear();
+            win_first_sp.clear();
+            win_space.clear();
+            let first = lines[start].t.trim();
+            win_tight.push_str(first);
+            win_first_sp.push_str(first);
+            win_space.push_str(first);
+            for (offset, line) in lines[start + 1..max_end].iter().enumerate() {
+                let piece = line.t.trim();
+                win_tight.push_str(piece);
+                if offset == 0 {
+                    win_first_sp.push(' ');
+                }
+                win_first_sp.push_str(piece);
+                win_space.push(' ');
+                win_space.push_str(piece);
+                if looks_secret(&win_tight)
+                    || looks_secret(&win_first_sp)
+                    || looks_secret(&win_space)
+                {
+                    return Err(Reject::from("secret_detected"));
+                }
+            }
+        }
     }
 
     Ok(())
 }
 
-/// Fail-closed secret scan over legacy flat `ocr_text`, catching both per-line and
-/// line-wrap concatenated secrets.
+/// Fail-closed secret scan over legacy flat `ocr_text`, catching per-line, full-join,
+/// and sliding 2..=4 line window wrapped secrets.
 pub fn scan_text_for_secrets(text: &str) -> Result<(), Reject> {
     if text.len() > MAX_OCR_WIRE_TEXT_BYTES {
         return Err(Reject::from("text_too_large"));
@@ -152,13 +185,19 @@ pub fn scan_text_for_secrets(text: &str) -> Result<(), Reject> {
         return Err(Reject::from("secret_detected"));
     }
     if text.contains('\n') {
+        let raw_lines: Vec<&str> = text.lines().collect();
         let mut concat = Zeroizing::new(String::with_capacity(text.len()));
+        let mut space = Zeroizing::new(String::with_capacity(text.len()));
         let mut trimmed_concat = Zeroizing::new(String::with_capacity(text.len()));
         let mut has_outer_ws = false;
-        for line in text.lines() {
+        for (idx, &line) in raw_lines.iter().enumerate() {
             if looks_secret(line) {
                 return Err(Reject::from("secret_detected"));
             }
+            if idx > 0 {
+                space.push(' ');
+            }
+            space.push_str(line);
             concat.push_str(line);
             let trimmed = line.trim();
             if trimmed.len() != line.len() {
@@ -166,8 +205,41 @@ pub fn scan_text_for_secrets(text: &str) -> Result<(), Reject> {
             }
             trimmed_concat.push_str(trimmed);
         }
-        if looks_secret(&concat) || (has_outer_ws && looks_secret(&trimmed_concat)) {
+        if looks_secret(&space)
+            || looks_secret(&concat)
+            || (has_outer_ws && looks_secret(&trimmed_concat))
+        {
             return Err(Reject::from("secret_detected"));
+        }
+
+        let mut win_tight = Zeroizing::new(String::new());
+        let mut win_first_sp = Zeroizing::new(String::new());
+        let mut win_space = Zeroizing::new(String::new());
+        for start in 0..raw_lines.len() {
+            let max_end = (start + 4).min(raw_lines.len());
+            win_tight.clear();
+            win_first_sp.clear();
+            win_space.clear();
+            let first = raw_lines[start].trim();
+            win_tight.push_str(first);
+            win_first_sp.push_str(first);
+            win_space.push_str(first);
+            for (offset, &line) in raw_lines[start + 1..max_end].iter().enumerate() {
+                let piece = line.trim();
+                win_tight.push_str(piece);
+                if offset == 0 {
+                    win_first_sp.push(' ');
+                }
+                win_first_sp.push_str(piece);
+                win_space.push(' ');
+                win_space.push_str(piece);
+                if looks_secret(&win_tight)
+                    || looks_secret(&win_first_sp)
+                    || looks_secret(&win_space)
+                {
+                    return Err(Reject::from("secret_detected"));
+                }
+            }
         }
     }
     Ok(())
@@ -300,18 +372,118 @@ fn is_covered_by_raw_ax(
             return ax_tokens.iter().any(|ax| ax.starts_with(single.as_str()));
         }
     }
-    match tokens.len() {
+    if tokens.is_empty() {
+        return false;
+    }
+    // Strip purely numeric badge counts (e.g. unread badge "3", "99") when non-numeric tokens exist.
+    let non_badge: Vec<&str> = tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|tok| !tok.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    let effective: Vec<&str> = if non_badge.is_empty() {
+        tokens.iter().map(String::as_str).collect()
+    } else {
+        non_badge
+    };
+
+    match effective.len() {
         0 => false,
-        1 | 2 => tokens.iter().all(|tok| ax_tokens.contains(tok.as_str())),
+        1 | 2 => effective.iter().enumerate().all(|(idx, tok)| {
+            let is_last = idx + 1 == effective.len();
+            token_matches_raw_ax(tok, is_last, ax_tokens)
+        }),
         n => {
             let total_bigrams = n - 1;
-            let matched = tokens
+            let matched_bigrams = effective
                 .windows(2)
-                .filter(|w| ax_bigrams.contains(&(w[0].as_str(), w[1].as_str())))
+                .filter(|w| ax_bigrams.contains(&(w[0], w[1])))
                 .count();
-            matched.saturating_mul(5) >= total_bigrams.saturating_mul(4)
+            if matched_bigrams.saturating_mul(5) >= total_bigrams.saturating_mul(4) {
+                return true;
+            }
+            // Order-free significant-token coverage (>= 3 chars) catches lens-dropped sidebar
+            // rows clipped without an ellipsis, merged across adjacent columns, carrying badge
+            // digits, or containing a single-character OCR misread.
+            let sig: Vec<&str> = effective
+                .iter()
+                .copied()
+                .filter(|tok| tok.chars().count() >= 3)
+                .collect();
+            if sig.is_empty() {
+                return false;
+            }
+            let matched_sig = sig
+                .iter()
+                .enumerate()
+                .filter(|&(idx, tok)| {
+                    let is_last = idx + 1 == sig.len();
+                    token_matches_raw_ax(tok, is_last, ax_tokens)
+                })
+                .count();
+            matched_sig.saturating_mul(5) >= sig.len().saturating_mul(4)
         }
     }
+}
+
+fn token_matches_raw_ax(tok: &str, is_last: bool, ax_tokens: &HashSet<&str>) -> bool {
+    if ax_tokens.contains(tok) {
+        return true;
+    }
+    let char_len = tok.chars().count();
+    if is_last && char_len >= 3 && ax_tokens.iter().any(|ax| ax.starts_with(tok)) {
+        return true;
+    }
+    if char_len >= 4 {
+        return ax_tokens.iter().any(|ax| damerau_dist_leq_1(tok, ax));
+    }
+    false
+}
+
+/// Returns `true` iff `a` and `b` are within Damerau-Levenshtein distance 1 (one substitution,
+/// insertion, deletion, or adjacent transposition).
+fn damerau_dist_leq_1(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let (na, nb) = (ac.len(), bc.len());
+    if na.abs_diff(nb) > 1 {
+        return false;
+    }
+    if na == nb {
+        let mut diffs = [0usize; 3];
+        let mut count = 0usize;
+        for i in 0..na {
+            if ac[i] != bc[i] {
+                if count >= 2 {
+                    return false;
+                }
+                diffs[count] = i;
+                count += 1;
+            }
+        }
+        return count == 1
+            || (count == 2
+                && diffs[0] + 1 == diffs[1]
+                && ac[diffs[0]] == bc[diffs[1]]
+                && ac[diffs[1]] == bc[diffs[0]]);
+    }
+    let (short, long) = if na < nb { (&ac, &bc) } else { (&bc, &ac) };
+    let (mut i, mut j, mut skipped) = (0usize, 0usize, false);
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+        } else if skipped {
+            return false;
+        } else {
+            skipped = true;
+            j += 1;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -503,5 +675,81 @@ mod tests {
         let capped = process_ocr_lines(&long_lines, "").unwrap().unwrap();
         assert!(capped.len() <= MAX_OCR_KEPT_BYTES);
         assert!(capped.lines().count() < 100);
+    }
+
+    #[test]
+    fn secret_scan_catches_wrapped_secrets_below_label_line() {
+        // P0-1 regression: preceding label line must never glue onto wrapped key prefix.
+        let labeled_openai = vec![
+            line("API key", 0.99),
+            line("sk-proj-AbCdEf", 0.99),
+            line("GhIjKlMnOpQrStUvWx012345", 0.99),
+        ];
+        assert_eq!(
+            process_ocr_lines(&labeled_openai, "").err(),
+            Some(Reject::from("secret_detected"))
+        );
+
+        let labeled_hf = vec![
+            line("HuggingFace", 0.99),
+            line("hf_AbCdEfGhIjKl", 0.99),
+            line("MnOpQrStUvWxYz0123456789", 0.99),
+        ];
+        assert_eq!(
+            process_ocr_lines(&labeled_hf, "").err(),
+            Some(Reject::from("secret_detected"))
+        );
+
+        let wrapped_bearer = vec![
+            line("Authorization: Bearer", 0.99),
+            line("AbCdEfGhIjKlMnOpQrSt", 0.99),
+            line("UvWxYz0123456789abcd", 0.99),
+        ];
+        assert_eq!(
+            process_ocr_lines(&wrapped_bearer, "").err(),
+            Some(Reject::from("secret_detected"))
+        );
+
+        assert_eq!(
+            scan_text_for_secrets("API key\nsk-proj-AbCdEf\nGhIjKlMnOpQrStUvWx012345").err(),
+            Some(Reject::from("secret_detected"))
+        );
+    }
+
+    #[test]
+    fn raw_ax_dedup_catches_clipped_typo_merged_and_badge_sidebar_variants() {
+        let raw_ax = "\
+            Quarterly budget review sidebar\n\
+            Active threads\n\
+            General channel\n\
+            Inbox\n";
+
+        let leaked_variants = vec![
+            // 1. Clipped without ellipsis
+            line("Quarterly budget revi", 1.0),
+            // 2. Single OCR character wrong ("budqet" vs "budget")
+            line("Quarterly budqet review sidebar", 1.0),
+            // 3. Merged with adjacent column
+            line("Quarterly budget review Active threads", 1.0),
+            // 4. With unread badge digit
+            line("Quarterly budget review 3", 1.0),
+            line("Inbox 12", 1.0),
+        ];
+        assert!(
+            process_ocr_lines(&leaked_variants, raw_ax)
+                .unwrap()
+                .is_none(),
+            "all 4 sidebar variants must be deduplicated against raw AX"
+        );
+
+        // Genuine new canvas text must still survive.
+        let mixed = vec![
+            line("Quarterly budqet review 3", 1.0),
+            line("Keep Apple Pay above the card form", 1.0),
+        ];
+        assert_eq!(
+            process_ocr_lines(&mixed, raw_ax).unwrap().unwrap().as_str(),
+            "Keep Apple Pay above the card form"
+        );
     }
 }
