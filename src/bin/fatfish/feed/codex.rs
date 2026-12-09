@@ -2,9 +2,10 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::fs;
+use std::fs::File;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use fatfish::engine::Line;
 use fatfish::ids::Feeder;
@@ -12,7 +13,17 @@ use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAcces
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::Zeroizing;
 
-use super::{DAYS, MAX_TEXT, NonNull, OptStr, SkipCounts, clean, cut, home, utc_second};
+#[cfg(test)]
+use super::SkipCounts;
+use super::cache::{CacheEntry, CacheKey, FLAG_FUTURE, FLAG_PARTIAL, SLOT_CODEX};
+use super::jsonl::{
+    DirListingCache, FileStat, JsonlReader, StreamOutcome, list_dir, lstat_regular,
+    open_regular_nofollow,
+};
+use super::{
+    DAYS, MAX_TEXT, NonNull, OptStr, ParseCounts, check_window, clean, cut, home, locator_from_cwd,
+    push_line, utc_second, window_start,
+};
 use crate::{Cli, Fail};
 
 /// Known Codex rollout outer `type` values. Anything else is an unknown shape.
@@ -550,99 +561,118 @@ fn codex_prompt(payload: CodexPayload<'_>) -> CodexPromptOutcome {
     CodexPromptOutcome::Prompt(clean(cut(text, MAX_TEXT)))
 }
 
-/// Ingest lines for one Codex rollout. `thread_id` is SessionMeta.id, stable
-/// across resume/revert (openai/codex keeps id; forked_from_id marks a fork).
-///
-/// Ref is `{thread_id}:{n}` where `n` is the 1-based count of user-typed
-/// prompts in this file (after injected-context strip). Never prompt text.
-///
-/// Line `ordinal` is NOT used: openai/codex `RolloutOrdinalState::Legacy`
-/// writes `None` and `RolloutLineRef` skips serializing it
-/// (`codex-rs/rollout/src/ordinal.rs`, `recorder.rs` RolloutLineRef). Only
-/// paginated history carries ordinals. Fake CLI rollouts in
-/// `codex-rs/app-server/tests/common/rollout.rs` have timestamp/type/payload
-/// only. Counting user prompts in file order stays stable when a resume
-/// rewrites earlier turns into a new file under the same id; a fork gets a
-/// new id so refs cannot collide. Out-of-window and secret prompts still
-/// advance `n` so aging out of the 30-day window does not renumber later refs.
+#[allow(clippy::too_many_arguments)]
+fn parse_codex_line(
+    raw: &[u8],
+    thread_id: &str,
+    locator: Option<&str>,
+    since: OffsetDateTime,
+    now: OffsetDateTime,
+    prompt_n: &mut u64,
+    lines: &mut Vec<Line>,
+    counts: &mut ParseCounts,
+) {
+    if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        return;
+    }
+    let Ok(entry) = serde_json::from_slice::<CodexLine<'_>>(raw) else {
+        counts.skip.unknown_shape += 1;
+        return;
+    };
+    match entry.outer {
+        OuterKind::ResponseItem => {}
+        OuterKind::KnownOther => return,
+        OuterKind::Unknown => {
+            counts.skip.unknown_outer += 1;
+            return;
+        }
+        OuterKind::Missing | OuterKind::InvalidType => {
+            counts.skip.unknown_shape += 1;
+            return;
+        }
+    }
+    let Some(payload) = entry.payload else {
+        counts.skip.unknown_shape += 1;
+        return;
+    };
+    let text = match codex_prompt(payload) {
+        CodexPromptOutcome::Prompt(text) => text,
+        CodexPromptOutcome::SkipQuiet => return,
+        CodexPromptOutcome::UnknownPayload => {
+            counts.skip.unknown_payload += 1;
+            return;
+        }
+        CodexPromptOutcome::UnknownRole => {
+            counts.skip.unknown_role += 1;
+            return;
+        }
+        CodexPromptOutcome::UnknownShape => {
+            counts.skip.unknown_shape += 1;
+            return;
+        }
+    };
+    // Advance before time/secret filters so refs stay fixed as prompts age out.
+    *prompt_n += 1;
+    let Some(at) = entry
+        .timestamp
+        .as_deref()
+        .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
+    else {
+        counts.skip.bad_timestamp += 1;
+        return;
+    };
+    if !check_window(at, since, now, counts) {
+        return;
+    }
+    let raw_ref = format!("{thread_id}:{}", *prompt_n);
+    let captured = utc_second(at);
+    push_line(
+        lines,
+        counts,
+        Line::with_captured(
+            Feeder::Codex,
+            Zeroizing::new(text),
+            Some(cut(&raw_ref, 200)),
+            locator,
+            Some(captured),
+        ),
+    );
+}
+
+#[cfg(test)]
 fn codex_lines(
     bytes: &[u8],
     thread_id: &str,
     locator: &str,
     now: OffsetDateTime,
 ) -> (Vec<Line>, usize, SkipCounts) {
-    let since = now - time::Duration::days(DAYS);
-    let (mut lines, mut secret, mut skip) = (Vec::new(), 0, SkipCounts::default());
+    let since = window_start(now);
+    let mut reader = JsonlReader::new();
+    let mut lines = Vec::new();
+    let mut counts = ParseCounts::default();
     let mut prompt_n: u64 = 0;
     let locator = (!locator.is_empty()).then_some(locator);
-    for raw in bytes.split(|b| *b == b'\n') {
-        if raw.iter().all(|b| b.is_ascii_whitespace()) {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_slice::<CodexLine<'_>>(raw) else {
-            skip.unknown_shape += 1;
-            continue;
-        };
-        match entry.outer {
-            OuterKind::ResponseItem => {}
-            OuterKind::KnownOther => continue,
-            OuterKind::Unknown => {
-                skip.unknown_outer += 1;
-                continue;
-            }
-            OuterKind::Missing | OuterKind::InvalidType => {
-                skip.unknown_shape += 1;
-                continue;
-            }
-        }
-        let Some(payload) = entry.payload else {
-            skip.unknown_shape += 1;
-            continue;
-        };
-        let text = match codex_prompt(payload) {
-            CodexPromptOutcome::Prompt(text) => text,
-            CodexPromptOutcome::SkipQuiet => continue,
-            CodexPromptOutcome::UnknownPayload => {
-                skip.unknown_payload += 1;
-                continue;
-            }
-            CodexPromptOutcome::UnknownRole => {
-                skip.unknown_role += 1;
-                continue;
-            }
-            CodexPromptOutcome::UnknownShape => {
-                skip.unknown_shape += 1;
-                continue;
-            }
-        };
-        // Advance before time/secret filters so refs stay fixed as prompts age out.
-        prompt_n += 1;
-        let Some(at) = entry
-            .timestamp
-            .as_deref()
-            .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
-        else {
-            skip.bad_timestamp += 1;
-            continue;
-        };
-        if at <= since || at > now {
-            continue;
-        }
-        let raw_ref = format!("{thread_id}:{prompt_n}");
-        let captured = utc_second(at);
-        match Line::with_captured(
-            Feeder::Codex,
-            Zeroizing::new(text),
-            Some(cut(&raw_ref, 200)),
-            locator,
-            Some(captured),
-        ) {
-            Ok(line) => lines.push(line),
-            Err(reject) if reject.code == "secret_detected" => secret += 1,
-            Err(_) => {}
-        }
-    }
-    (lines, secret, skip)
+    let _ = reader.stream_reader(
+        std::io::Cursor::new(bytes),
+        0,
+        Some(bytes.len() as u64),
+        None,
+        true,
+        |raw| {
+            parse_codex_line(
+                raw,
+                thread_id,
+                locator,
+                since,
+                now,
+                &mut prompt_n,
+                &mut lines,
+                &mut counts,
+            );
+            ControlFlow::Continue(())
+        },
+    );
+    (lines, counts.secrets, counts.skip)
 }
 
 /// `$CODEX_HOME`, else `~/.codex`. Tests point both at a temp dir.
@@ -653,8 +683,13 @@ fn codex_home() -> Option<PathBuf> {
     }
 }
 
-fn codex_sessions_dir() -> Option<PathBuf> {
+pub(super) fn default_root() -> Option<PathBuf> {
     Some(codex_home()?.join("sessions"))
+}
+
+#[cfg(test)]
+fn codex_sessions_dir() -> Option<PathBuf> {
+    default_root()
 }
 
 struct CodexMetaPayload<'de> {
@@ -846,76 +881,216 @@ impl<'de> Deserialize<'de> for CodexMetaLine<'de> {
     }
 }
 
-/// Read session_meta from a rollout: thread id, optional parent_thread_id, cwd.
-fn codex_meta(bytes: &[u8]) -> Option<(String, bool, String)> {
-    for raw in bytes.split(|b| *b == b'\n') {
-        let Ok(entry) = serde_json::from_slice::<CodexMetaLine<'_>>(raw) else {
-            continue;
-        };
-        if !entry.is_session_meta {
-            continue;
-        }
-        let payload = entry.payload?;
-        let id = if payload.id_present {
-            payload.id?
-        } else {
-            payload.session_id?
-        };
-        let locator = payload
-            .cwd
-            .as_deref()
-            .and_then(|cwd| Path::new(cwd).file_name()?.to_str())
-            .map(clean)
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "codex".into());
-        return Some((id.into_owned(), payload.is_sub, locator));
+fn parse_meta_line(raw: &[u8]) -> Option<(String, bool, String)> {
+    let entry = serde_json::from_slice::<CodexMetaLine<'_>>(raw).ok()?;
+    if !entry.is_session_meta {
+        return None;
     }
-    None
+    let payload = entry.payload?;
+    let id = if payload.id_present {
+        payload.id?
+    } else {
+        payload.session_id?
+    };
+    let locator = locator_from_cwd(payload.cwd.as_deref(), "codex");
+    Some((id.into_owned(), payload.is_sub, locator))
+}
+
+#[cfg(test)]
+fn codex_meta(bytes: &[u8]) -> Option<(String, bool, String)> {
+    let mut reader = JsonlReader::new();
+    let mut found = None;
+    let _ = reader.stream_reader(
+        std::io::Cursor::new(bytes),
+        0,
+        Some(bytes.len() as u64),
+        None,
+        true,
+        |raw| {
+            if let Some(meta) = parse_meta_line(raw) {
+                found = Some(meta);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        },
+    );
+    found
+}
+
+pub(super) struct CodexStreamResult {
+    pub lines: Vec<Line>,
+    pub counts: ParseCounts,
+    pub outcome: StreamOutcome,
+    pub prompt_counter: u32,
+}
+
+/// Streams a Codex rollout file over `reader`'s reused 256 KiB buffer.
+///
+/// Peeks `session_meta` from offset 0 (normally line 1, stopping immediately),
+/// skips sub-agent rollouts, then resumes from `start_offset` with prompt ordinal
+/// `start_counter` so tailing appends never re-read earlier turns.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn parse_file(
+    reader: &mut JsonlReader,
+    file: &mut File,
+    stat: &FileStat,
+    start_offset: u64,
+    start_counter: u32,
+    now: OffsetDateTime,
+    deadline: Option<Instant>,
+) -> std::io::Result<CodexStreamResult> {
+    let mut meta = None;
+    let mut lines_before_meta = 0usize;
+    let meta_out = reader.stream_file(file, stat.size, 0, None, false, |raw| {
+        if let Some(m) = parse_meta_line(raw) {
+            meta = Some(m);
+            return ControlFlow::Break(());
+        }
+        lines_before_meta += 1;
+        ControlFlow::Continue(())
+    })?;
+    let Some((thread_id, is_sub, locator)) = meta else {
+        let mut counts = ParseCounts::default();
+        counts.skip.unknown_shape += 1;
+        return Ok(CodexStreamResult {
+            lines: Vec::new(),
+            counts,
+            outcome: StreamOutcome {
+                consumed_offset: meta_out.consumed_offset,
+                hit_deadline: false,
+                oversized_lines: meta_out.oversized_lines,
+            },
+            prompt_counter: 0,
+        });
+    };
+    if is_sub {
+        return Ok(CodexStreamResult {
+            lines: Vec::new(),
+            counts: ParseCounts::default(),
+            outcome: StreamOutcome {
+                consumed_offset: stat.size,
+                hit_deadline: false,
+                oversized_lines: 0,
+            },
+            prompt_counter: 0,
+        });
+    }
+
+    let resume_from = if start_offset > 0 {
+        start_offset
+    } else if lines_before_meta == 0 {
+        // Common case: line 1 was `session_meta` (KnownOther), so skip re-reading line 1.
+        meta_out.consumed_offset
+    } else {
+        0
+    };
+    let since = window_start(now);
+    let mut lines = Vec::new();
+    let mut counts = ParseCounts::default();
+    let mut prompt_n = if start_offset > 0 {
+        u64::from(start_counter)
+    } else {
+        0
+    };
+    let locator_opt = (!locator.is_empty()).then_some(locator.as_str());
+    let outcome = reader.stream_file(file, stat.size, resume_from, deadline, false, |raw| {
+        parse_codex_line(
+            raw,
+            &thread_id,
+            locator_opt,
+            since,
+            now,
+            &mut prompt_n,
+            &mut lines,
+            &mut counts,
+        );
+        ControlFlow::Continue(())
+    })?;
+    Ok(CodexStreamResult {
+        lines,
+        counts,
+        outcome,
+        prompt_counter: u32::try_from(prompt_n).unwrap_or(u32::MAX),
+    })
 }
 
 /// Plain `*.jsonl` under `sessions/YYYY/MM/DD/`. `.jsonl.zst` is a documented
-/// gap and is never opened. Sub-agent rollouts (parent_thread_id set) are
-/// skipped after a meta peek.
-fn codex_files(root: &Path) -> Vec<PathBuf> {
-    let since = SystemTime::now() - Duration::from_secs(DAYS as u64 * 86_400);
+/// gap and is never opened. Refuses all symlinks via `lstat`.
+pub(super) fn discover_files(
+    root: &Path,
+    mut dir_cache: Option<&mut DirListingCache>,
+    sweep_start: SystemTime,
+    use_dir_cache: bool,
+) -> Vec<(PathBuf, FileStat)> {
+    let since = sweep_start
+        .checked_sub(Duration::from_secs(DAYS as u64 * 86_400))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
+        let Some(entries) = list_dir(&dir, dir_cache.as_deref_mut(), sweep_start, use_dir_cache)
+        else {
             continue;
         };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            // Skip all symlinks — no follow into cycles or outside the root.
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if ft.is_dir() {
+        for entry in entries.iter() {
+            let path = dir.join(&entry.name);
+            if entry.is_dir {
                 stack.push(path);
                 continue;
             }
-            if !ft.is_file() {
+            if !entry.is_file {
                 continue;
             }
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let name = entry.name.to_str().unwrap_or("");
             // Plain .jsonl only — never .jsonl.zst.
             if !name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") {
                 continue;
             }
-            let recent = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|at| at >= since);
-            if recent {
-                files.push(path);
+            let Some(stat) = lstat_regular(&path) else {
+                continue;
+            };
+            if stat.modified_since(since) {
+                files.push((path, stat));
             }
         }
     }
-    files.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
     files
+}
+
+#[cfg(test)]
+fn codex_files(root: &Path) -> Vec<PathBuf> {
+    discover_files(root, None, SystemTime::now(), false)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect()
+}
+
+pub(super) fn build_cache_entry(
+    key: &CacheKey,
+    path_tag: [u8; 16],
+    stat: &FileStat,
+    file: &File,
+    result: &CodexStreamResult,
+) -> CacheEntry {
+    let mut flags = 0u32;
+    if result.counts.saw_future {
+        flags |= FLAG_FUTURE;
+    }
+    if result.outcome.hit_deadline {
+        flags |= FLAG_PARTIAL;
+    }
+    let tail_tag = key
+        .tail_tag_file(file, result.outcome.consumed_offset)
+        .unwrap_or([0u8; 8]);
+    CacheEntry {
+        path_tag,
+        stat_tag: key.stat_tag(stat),
+        offset: result.outcome.consumed_offset,
+        counter: result.prompt_counter,
+        flags,
+        tail_tag,
+    }
 }
 
 impl Cli {
@@ -926,7 +1101,7 @@ impl Cli {
             "No Codex sessions found. Pass the folder, for example ~/.codex/sessions",
             wait,
             |arg| match arg {
-                None => codex_sessions_dir(),
+                None => default_root(),
                 Some(dir) => {
                     let path = PathBuf::from(dir);
                     // Accept CODEX_HOME or its sessions/ folder.
@@ -937,25 +1112,46 @@ impl Cli {
                     })
                 }
             },
-            |root, now| {
-                let (mut lines, mut secret, mut skip) = (Vec::new(), 0, SkipCounts::default());
-                for file in codex_files(root) {
-                    let Ok(bytes) = fs::read(&file) else {
-                        continue;
-                    };
-                    let Some((thread_id, is_sub, locator)) = codex_meta(&bytes) else {
-                        skip.unknown_shape += 1;
-                        continue;
-                    };
-                    if is_sub {
+            |root, now, sweep_start, cache, key| {
+                let mut reader = JsonlReader::new();
+                let mut lines = Vec::new();
+                let mut counts = ParseCounts::default();
+                let mut updates = Vec::new();
+                for (path, stat) in discover_files(root, None, sweep_start, false) {
+                    let path_tag = key.map(|k| k.path_tag(SLOT_CODEX, &path));
+                    let stat_tag = key.map(|k| k.stat_tag(&stat));
+                    if let (Some(c), Some(pt), Some(st)) = (cache, path_tag, stat_tag)
+                        && c.is_clean(&pt, &st, &stat, sweep_start)
+                    {
                         continue;
                     }
-                    let (more, skipped, more_skip) = codex_lines(&bytes, &thread_id, &locator, now);
-                    lines.extend(more);
-                    secret += skipped;
-                    skip.add(more_skip);
+                    let Ok((mut file, open_stat)) = open_regular_nofollow(&path) else {
+                        continue;
+                    };
+                    let (start_offset, start_counter) = match (cache, key, path_tag) {
+                        (Some(c), Some(k), Some(pt)) => {
+                            c.tail_resume(&pt, &open_stat, &file, k).unwrap_or((0, 0))
+                        }
+                        _ => (0, 0),
+                    };
+                    let Ok(res) = parse_file(
+                        &mut reader,
+                        &mut file,
+                        &open_stat,
+                        start_offset,
+                        start_counter,
+                        now,
+                        None,
+                    ) else {
+                        continue;
+                    };
+                    if let (Some(k), Some(pt)) = (key, path_tag) {
+                        updates.push(build_cache_entry(k, pt, &open_stat, &file, &res));
+                    }
+                    lines.extend(res.lines);
+                    counts.add(res.counts);
                 }
-                (lines, secret, skip)
+                (lines, counts, updates)
             },
         )
     }
@@ -963,6 +1159,8 @@ impl Cli {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::feed::rfc3339;
     use crate::feed::test_support::{HOME_ENV, now, refs, texts};

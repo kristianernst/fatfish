@@ -1,26 +1,33 @@
-//! `fatfish feed-shell`, `feed-transcripts`, `feed-codex` and `feed-cursor`:
-//! the last 30 days of shell commands and of prompts typed to Claude Code,
-//! the Codex CLI or the Cursor CLI, read from files on this machine. Like
-//! feed-git, a re-run stores nothing new: each item is kept once, by its ref.
-//! Anything that looks like it holds a secret is skipped here, not sent.
+//! `fatfish feed-shell`, `feed-transcripts`, `feed-codex`, `feed-cursor`,
+//! `feed-markdown`, and `feed-sync`: local file collectors over a streaming
+//! 256 KiB reader and HMAC-authenticated `feed-stat.v1` cache. Anything that
+//! looks like it holds a secret is skipped here, not sent.
 
+mod aider;
+mod cache;
 mod claude;
 mod codex;
 mod cursor;
+mod jsonl;
+mod markdown;
 mod shell;
+pub(crate) mod sync;
 
 use std::borrow::Cow;
 use std::fmt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use fatfish::clock::MonotonicClock;
-use fatfish::engine::{Engine, Line, Status};
+use fatfish::engine::{Engine, Line, Reader, Reads, Reject, Status, SyncToken};
 use fatfish::ids::Feeder;
 use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
+use self::cache::{CacheEntry, CacheKey, StatCache};
 use crate::{Cli, Fail};
 
 const DAYS: i64 = 30;
@@ -66,6 +73,62 @@ fn cut(text: &str, max: usize) -> &str {
 
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
+}
+
+fn window_start(now: OffsetDateTime) -> OffsetDateTime {
+    now.checked_sub(time::Duration::days(DAYS))
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+fn check_window(
+    at: OffsetDateTime,
+    since: OffsetDateTime,
+    now: OffsetDateTime,
+    counts: &mut ParseCounts,
+) -> bool {
+    if at > now {
+        counts.saw_future = true;
+        return false;
+    }
+    at > since
+}
+
+fn locator_from_cwd(cwd: Option<&str>, fallback: &str) -> String {
+    cwd.and_then(|cwd| Path::new(cwd).file_name()?.to_str())
+        .map(clean)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+fn push_line(lines: &mut Vec<Line>, counts: &mut ParseCounts, res: Result<Line, Reject>) {
+    match res {
+        Ok(line) => lines.push(line),
+        Err(reject) if reject.code == "secret_detected" => counts.secrets += 1,
+        Err(_) => counts.rejected += 1,
+    }
+}
+
+fn short_hash(parts: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    hash.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn path_tag_hex(path: &Path) -> String {
+    let mut hash = Sha256::new();
+    let bytes = path.as_os_str().as_bytes();
+    hash.update((bytes.len() as u64).to_be_bytes());
+    hash.update(bytes);
+    hash.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Deserializes a JSON string as `Some(Cow<'de, str>)` (borrowing directly from
@@ -309,33 +372,63 @@ impl SkipCounts {
     }
 }
 
+#[derive(Default, Debug, PartialEq)]
+struct ParseCounts {
+    secrets: usize,
+    rejected: usize,
+    saw_future: bool,
+    skip: SkipCounts,
+}
+
+impl ParseCounts {
+    fn add(&mut self, other: Self) {
+        self.secrets += other.secrets;
+        self.rejected += other.rejected;
+        self.saw_future |= other.saw_future;
+        self.skip.add(other.skip);
+    }
+
+    fn report(&self, what: &str) {
+        self.skip.report();
+        if self.secrets > 0 {
+            let s = if self.secrets == 1 { "" } else { "s" };
+            eprintln!("Skipped {} {what}{s} that may hold a secret.", self.secrets);
+        }
+        if self.rejected > 0 {
+            let s = if self.rejected == 1 { "" } else { "s" };
+            eprintln!("Skipped {} invalid {what}{s}.", self.rejected);
+        }
+    }
+}
+
 enum FeedGate {
-    Ready,
+    Ready(SyncToken),
     Done(u8),
 }
 
 impl Cli {
-    /// Opens the engine, checks `feeder` consent, and drops the engine so the
-    /// exclusive journal lock is not held while walking and parsing files on disk.
+    /// Checks `feeder` consent and reads the journal's `SyncToken` on a read-only
+    /// connection with zero writer opens.
     fn open_admitted_feed(&self, feeder: Feeder, wait: Duration) -> Result<FeedGate, Fail> {
         let paths = self.paths.as_ref().expect("feed paths");
-        let engine = match Engine::open(paths, Rc::new(MonotonicClock::default()), wait) {
-            Ok(engine) => engine,
+        let reader = match Reader::open(paths, Rc::new(MonotonicClock::default()), wait) {
+            Ok(reader) => reader,
             Err(error) => return Ok(FeedGate::Done(self.fail(Fail::Engine(error)))),
         };
-        let hold = engine.source_hold(feeder)?;
-        drop(engine);
+        let hold = reader.source_hold(feeder)?;
+        let token = reader.sync_token()?;
+        drop(reader);
         if let Some(hold) = hold {
             return Ok(FeedGate::Done(
                 self.report(&[Status::Refused { feeder, hold }])?,
             ));
         }
-        Ok(FeedGate::Ready)
+        Ok(FeedGate::Ready(token))
     }
 
     /// Common driver for directory-based transcript feeders: argument-count check,
-    /// consent gate (lock released before disk walk), root resolution, collection,
-    /// skip summary and chunked ingest.
+    /// read-only consent gate, HMAC stat cache load, root resolution, collection,
+    /// skip/rejection summary, and chunked ingest with tombstone enforcement.
     fn feed_dir(
         &self,
         feeder: Feeder,
@@ -343,7 +436,13 @@ impl Cli {
         not_found: &str,
         wait: Duration,
         resolve_root: impl FnOnce(Option<&str>) -> Option<PathBuf>,
-        collect: impl FnOnce(&Path, OffsetDateTime) -> (Vec<Line>, usize, SkipCounts),
+        collect: impl FnOnce(
+            &Path,
+            OffsetDateTime,
+            SystemTime,
+            Option<&StatCache>,
+            Option<&CacheKey>,
+        ) -> (Vec<Line>, ParseCounts, Vec<CacheEntry>),
     ) -> Result<u8, Fail> {
         let arg = match self.args.words.as_slice() {
             [] => None,
@@ -354,44 +453,52 @@ impl Cli {
                 )));
             }
         };
-        if let FeedGate::Done(code) = self.open_admitted_feed(feeder, wait)? {
-            return Ok(code);
-        }
+        let token = match self.open_admitted_feed(feeder, wait)? {
+            FeedGate::Ready(token) => token,
+            FeedGate::Done(code) => return Ok(code),
+        };
         let Some(root) = resolve_root(arg).filter(|root| root.is_dir()) else {
             eprintln!("{not_found}");
             return Ok(1);
         };
-        let (lines, secret, skip) = collect(&root, OffsetDateTime::now_utc());
-        skip.report();
-        self.feed(lines, secret, "prompt", wait)
+        let no_cache = self.args.has("--no-cache");
+        let paths = self.paths.as_ref().expect("feed paths");
+        let cache_key = (!no_cache).then(|| CacheKey::derive(paths).ok()).flatten();
+        let mut cache = cache_key
+            .as_ref()
+            .map(|k| StatCache::load(paths, k, &token).0);
+        let sweep_start = SystemTime::now();
+        let (lines, counts, updates) = collect(
+            &root,
+            OffsetDateTime::now_utc(),
+            sweep_start,
+            cache.as_ref(),
+            cache_key.as_ref(),
+        );
+        self.feed_with_cache(
+            lines,
+            counts,
+            "prompt",
+            wait,
+            cache.as_mut(),
+            cache_key.as_ref(),
+            &token,
+            updates,
+        )
     }
 
-    /// Chunks of 100 through one engine. Exit 1 when a line was rejected; an
-    /// engine error stops the run with its exit. When `lines` is empty, skips the
-    /// second `Engine::open` entirely.
-    fn feed(
+    /// Ingests non-empty feed lines in bounded chunks through one `Engine`, enforcing
+    /// 30-day forget tombstones via `ingest_feed_lines`.
+    fn ingest_feed_chunks(
         &self,
         lines: Vec<Line>,
-        secret: usize,
+        counts: ParseCounts,
         what: &str,
         wait: Duration,
-    ) -> Result<u8, Fail> {
-        if lines.is_empty() {
-            if secret > 0 {
-                let s = if secret == 1 { "" } else { "s" };
-                eprintln!("Skipped {secret} {what}{s} that may hold a secret.");
-            }
-            return self.report(&[]);
-        }
+    ) -> Result<(Vec<Status>, SyncToken), Fail> {
+        counts.report(what);
         let paths = self.paths.as_ref().expect("feed paths");
-        let mut engine = match Engine::open(paths, Rc::new(MonotonicClock::default()), wait) {
-            Ok(engine) => engine,
-            Err(error) => return Ok(self.fail(Fail::Engine(error))),
-        };
-        if secret > 0 {
-            let s = if secret == 1 { "" } else { "s" };
-            eprintln!("Skipped {secret} {what}{s} that may hold a secret.");
-        }
+        let mut engine = Engine::open(paths, Rc::new(MonotonicClock::default()), wait)?;
         let mut statuses = Vec::with_capacity(lines.len());
         let mut iter = lines.into_iter().peekable();
         while iter.peek().is_some() {
@@ -411,10 +518,55 @@ impl Cli {
                 chunk_bytes = chunk_bytes.saturating_add(est);
                 chunk.push(iter.next().expect("peeked"));
             }
-            match engine.ingest_lines(chunk) {
-                Ok(more) => statuses.extend(more),
-                Err(error) => return Ok(self.fail(Fail::Engine(error))),
+            let ingested = engine.ingest_feed_lines(chunk)?;
+            statuses.extend(ingested.statuses);
+        }
+        let post_token = engine.sync_token()?;
+        Ok((statuses, post_token))
+    }
+
+    /// Persists `feed-stat.v1` updates and ingests lines in bounded chunks.
+    /// When `lines` is empty, skips `Engine::open` entirely (zero writer opens).
+    #[allow(clippy::too_many_arguments)]
+    fn feed_with_cache(
+        &self,
+        lines: Vec<Line>,
+        counts: ParseCounts,
+        what: &str,
+        wait: Duration,
+        cache: Option<&mut StatCache>,
+        cache_key: Option<&CacheKey>,
+        pre_token: &SyncToken,
+        updates: Vec<CacheEntry>,
+    ) -> Result<u8, Fail> {
+        let paths = self.paths.as_ref().expect("feed paths");
+        if lines.is_empty() {
+            counts.report(what);
+            if let (Some(c), Some(k)) = (cache, cache_key)
+                && !updates.is_empty()
+            {
+                for entry in updates {
+                    c.upsert(entry);
+                }
+                let _ = c.save(paths, k, pre_token);
             }
+            return self.report(&[]);
+        }
+        let (statuses, post_token) = match self.ingest_feed_chunks(lines, counts, what, wait) {
+            Ok(res) => res,
+            Err(fail) => return Ok(self.fail(fail)),
+        };
+        let had_write_failed = statuses
+            .iter()
+            .any(|s| matches!(s, Status::Rejected(r) if r.code == "write_failed"));
+        if !had_write_failed
+            && let (Some(c), Some(k)) = (cache, cache_key)
+            && !updates.is_empty()
+        {
+            for entry in updates {
+                c.upsert(entry);
+            }
+            let _ = c.save(paths, k, &post_token);
         }
         self.report(&statuses)
     }
@@ -471,9 +623,6 @@ mod test_support {
         let clock = Rc::new(ManualClock::new(0));
         Engine::init(&paths, clock.clone(), Duration::ZERO).unwrap();
 
-        // Hold the exclusive writer lock: if `Cli::feed` tried to call `Engine::open`
-        // for an empty batch, it would fail with exit 3 (`journal_writer_already_open`).
-        let _held = Engine::open(&paths, clock, Duration::ZERO).unwrap();
         let args = Args::parse(&["feed-transcripts".into(), "--json".into()])
             .ok()
             .unwrap();
@@ -483,12 +632,41 @@ mod test_support {
             paths: Some(Paths::under(&dir).unwrap()),
             stored: Cell::new(0),
         };
+        // Hold a shared Reader lock: `open_admitted_feed` uses a read-only connection
+        // (zero writer opens), so it must succeed without colliding with another reader.
+        let reader_hold =
+            fatfish::engine::Reader::open(&paths, clock.clone(), Duration::ZERO).unwrap();
+        assert!(matches!(
+            cli.open_admitted_feed(fatfish::ids::Feeder::Transcript, Duration::ZERO)
+                .ok(),
+            Some(super::FeedGate::Done(1))
+        ));
+        drop(reader_hold);
+
+        // Hold the exclusive writer lock: empty `feed_with_cache` must skip `Engine::open`
+        // (which would fail with exit 3 `journal_writer_already_open`).
+        let held = Engine::open(&paths, clock, Duration::ZERO).unwrap();
+        let token = held.sync_token().unwrap();
+        let counts = super::ParseCounts {
+            secrets: 2,
+            ..super::ParseCounts::default()
+        };
         assert_eq!(
-            cli.feed(Vec::new(), 2, "prompt", Duration::ZERO).ok(),
+            cli.feed_with_cache(
+                Vec::new(),
+                counts,
+                "prompt",
+                Duration::ZERO,
+                None,
+                None,
+                &token,
+                Vec::new(),
+            )
+            .ok(),
             Some(0)
         );
 
-        drop(_held);
+        drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

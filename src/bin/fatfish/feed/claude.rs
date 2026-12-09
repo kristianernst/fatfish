@@ -2,9 +2,10 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::fs;
+use std::fs::File;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use fatfish::engine::Line;
 use fatfish::ids::Feeder;
@@ -12,7 +13,15 @@ use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAcces
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::Zeroizing;
 
-use super::{DAYS, MAX_TEXT, OptBool, OptStr, SkipCounts, clean, cut, home, utc_second};
+use super::cache::{CacheEntry, CacheKey, FLAG_FUTURE, FLAG_PARTIAL, SLOT_CLAUDE};
+use super::jsonl::{
+    DirListingCache, FileStat, JsonlReader, StreamOutcome, list_dir, lstat_regular,
+    open_regular_nofollow,
+};
+use super::{
+    DAYS, MAX_TEXT, OptBool, OptStr, ParseCounts, check_window, clean, cut, home, locator_from_cwd,
+    push_line, utc_second, window_start,
+};
 use crate::{Cli, Fail};
 
 /// Fast O(1) skip for JSONL lines opening with `"type": "<non-user>"` (unescaped),
@@ -426,59 +435,105 @@ fn prompt(entry: &ClaudeEntry<'_>) -> Option<String> {
     Some(clean(cut(text, MAX_TEXT)))
 }
 
-/// Ingest lines for one transcript file, and how many prompts were skipped as
-/// likely secrets. `fallback` names the project when a line has no `cwd`.
-fn transcript_lines(bytes: &[u8], fallback: &str, now: OffsetDateTime) -> (Vec<Line>, usize) {
-    let since = now - time::Duration::days(DAYS);
-    let (mut lines, mut secret) = (Vec::new(), 0);
-    for raw in bytes.split(|b| *b == b'\n') {
-        if raw.is_empty() || starts_with_non_user_type(raw) {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_slice::<ClaudeEntry<'_>>(raw) else {
-            continue;
-        };
-        let Some(text) = prompt(&entry) else {
-            continue;
-        };
-        let Some(uuid) = entry.uuid.as_deref() else {
-            continue;
-        };
-        let Some(at) = entry
-            .timestamp
-            .as_deref()
-            .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
-        else {
-            continue;
-        };
-        if at <= since || at > now {
-            continue;
-        }
-        let locator = entry
-            .cwd
-            .as_deref()
-            .and_then(|cwd| Path::new(cwd).file_name()?.to_str())
-            .map(clean)
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| fallback.to_owned());
-        let captured = utc_second(at);
-        match Line::with_captured(
+fn parse_claude_line(
+    raw: &[u8],
+    fallback: &str,
+    since: OffsetDateTime,
+    now: OffsetDateTime,
+    lines: &mut Vec<Line>,
+    counts: &mut ParseCounts,
+) {
+    if raw.is_empty() || starts_with_non_user_type(raw) {
+        return;
+    }
+    let Ok(entry) = serde_json::from_slice::<ClaudeEntry<'_>>(raw) else {
+        return;
+    };
+    let Some(text) = prompt(&entry) else {
+        return;
+    };
+    let Some(uuid) = entry.uuid.as_deref() else {
+        return;
+    };
+    let Some(at) = entry
+        .timestamp
+        .as_deref()
+        .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
+    else {
+        return;
+    };
+    if !check_window(at, since, now, counts) {
+        return;
+    }
+    let locator = locator_from_cwd(entry.cwd.as_deref(), fallback);
+    let captured = utc_second(at);
+    push_line(
+        lines,
+        counts,
+        Line::with_captured(
             Feeder::Transcript,
             Zeroizing::new(text),
             Some(cut(uuid, 200)),
             (!locator.is_empty()).then_some(locator.as_str()),
             Some(captured),
-        ) {
-            Ok(line) => lines.push(line),
-            Err(reject) if reject.code == "secret_detected" => secret += 1,
-            Err(_) => {}
-        }
-    }
-    (lines, secret)
+        ),
+    );
+}
+
+pub(super) struct ClaudeStreamResult {
+    pub lines: Vec<Line>,
+    pub counts: ParseCounts,
+    pub outcome: StreamOutcome,
+}
+
+/// Streams a single Claude Code transcript file from `start_offset` over `reader`'s
+/// reused 256 KiB buffer without ever loading the whole file into RAM.
+pub(super) fn parse_file(
+    reader: &mut JsonlReader,
+    file: &mut File,
+    stat: &FileStat,
+    fallback: &str,
+    start_offset: u64,
+    now: OffsetDateTime,
+    deadline: Option<Instant>,
+) -> std::io::Result<ClaudeStreamResult> {
+    let since = window_start(now);
+    let mut lines = Vec::new();
+    let mut counts = ParseCounts::default();
+    let outcome = reader.stream_file(file, stat.size, start_offset, deadline, false, |raw| {
+        parse_claude_line(raw, fallback, since, now, &mut lines, &mut counts);
+        ControlFlow::Continue(())
+    })?;
+    Ok(ClaudeStreamResult {
+        lines,
+        counts,
+        outcome,
+    })
+}
+
+/// Ingest lines for one in-memory transcript slice (unit tests).
+#[cfg(test)]
+fn transcript_lines(bytes: &[u8], fallback: &str, now: OffsetDateTime) -> (Vec<Line>, usize) {
+    let since = window_start(now);
+    let mut reader = JsonlReader::new();
+    let mut lines = Vec::new();
+    let mut counts = ParseCounts::default();
+    let _ = reader.stream_reader(
+        std::io::Cursor::new(bytes),
+        0,
+        Some(bytes.len() as u64),
+        None,
+        true,
+        |raw| {
+            parse_claude_line(raw, fallback, since, now, &mut lines, &mut counts);
+            ControlFlow::Continue(())
+        },
+    );
+    (lines, counts.secrets)
 }
 
 /// `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`.
-fn transcripts_dir() -> Option<PathBuf> {
+pub(super) fn default_root() -> Option<PathBuf> {
     match std::env::var_os("CLAUDE_CONFIG_DIR") {
         Some(dir) => Some(PathBuf::from(dir).join("projects")),
         None => Some(home()?.join(".claude").join("projects")),
@@ -486,44 +541,88 @@ fn transcripts_dir() -> Option<PathBuf> {
 }
 
 /// `*.jsonl` one level under each project folder, changed in the last 30 days.
-/// Subagent transcripts sit deeper and are left out.
-fn transcript_files(root: &Path) -> Vec<(PathBuf, String)> {
-    let since = SystemTime::now() - Duration::from_secs(DAYS as u64 * 86_400);
+/// Subagent transcripts sit deeper and are left out. Refuses all symlinks via `lstat`.
+pub(super) fn discover_files(
+    root: &Path,
+    mut dir_cache: Option<&mut DirListingCache>,
+    sweep_start: SystemTime,
+    use_dir_cache: bool,
+) -> Vec<(PathBuf, FileStat, String)> {
+    let since = sweep_start
+        .checked_sub(Duration::from_secs(DAYS as u64 * 86_400))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
     let mut files = Vec::new();
-    let Ok(projects) = fs::read_dir(root) else {
+    let Some(projects) = list_dir(root, dir_cache.as_deref_mut(), sweep_start, use_dir_cache)
+    else {
         return files;
     };
-    for project in projects.flatten() {
-        let Ok(ft) = project.file_type() else {
-            continue;
-        };
-        // Do not follow project-dir symlinks (cycle / escape).
-        if ft.is_symlink() || !ft.is_dir() {
+    for project in projects.iter() {
+        if !project.is_dir {
             continue;
         }
-        let name = clean(&project.file_name().to_string_lossy());
-        let Ok(entries) = fs::read_dir(project.path()) else {
+        let name = clean(&project.name.to_string_lossy());
+        let project_path = root.join(&project.name);
+        let Some(entries) = list_dir(
+            &project_path,
+            dir_cache.as_deref_mut(),
+            sweep_start,
+            use_dir_cache,
+        ) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() || !ft.is_file() {
+        for entry in entries.iter() {
+            if !entry.is_file {
                 continue;
             }
-            let path = entry.path();
-            let recent = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|at| at >= since);
-            if recent && path.extension().is_some_and(|e| e == "jsonl") {
-                files.push((path, name.clone()));
+            let path = project_path.join(&entry.name);
+            if path.extension().is_none_or(|e| e != "jsonl") {
+                continue;
+            }
+            let Some(stat) = lstat_regular(&path) else {
+                continue;
+            };
+            if stat.modified_since(since) {
+                files.push((path, stat, name.clone()));
             }
         }
     }
-    files.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
     files
+}
+
+#[cfg(test)]
+fn transcript_files(root: &Path) -> Vec<(PathBuf, String)> {
+    discover_files(root, None, SystemTime::now(), false)
+        .into_iter()
+        .map(|(p, _, project)| (p, project))
+        .collect()
+}
+
+pub(super) fn build_cache_entry(
+    key: &CacheKey,
+    path_tag: [u8; 16],
+    stat: &FileStat,
+    file: &File,
+    result: &ClaudeStreamResult,
+) -> CacheEntry {
+    let mut flags = 0u32;
+    if result.counts.saw_future {
+        flags |= FLAG_FUTURE;
+    }
+    if result.outcome.hit_deadline {
+        flags |= FLAG_PARTIAL;
+    }
+    let tail_tag = key
+        .tail_tag_file(file, result.outcome.consumed_offset)
+        .unwrap_or([0u8; 8]);
+    CacheEntry {
+        path_tag,
+        stat_tag: key.stat_tag(stat),
+        offset: result.outcome.consumed_offset,
+        counter: 0,
+        flags,
+        tail_tag,
+    }
 }
 
 impl Cli {
@@ -534,20 +633,49 @@ impl Cli {
             "No Claude Code transcripts found. Pass the folder, for example ~/.claude/projects",
             wait,
             |arg| match arg {
-                None => transcripts_dir(),
+                None => default_root(),
                 Some(dir) => Some(PathBuf::from(dir)),
             },
-            |root, now| {
-                let (mut lines, mut secret) = (Vec::new(), 0);
-                for (file, project) in transcript_files(root) {
-                    let Ok(bytes) = fs::read(&file) else {
+            |root, now, sweep_start, cache, key| {
+                let mut reader = JsonlReader::new();
+                let mut lines = Vec::new();
+                let mut counts = ParseCounts::default();
+                let mut updates = Vec::new();
+                for (path, stat, project) in discover_files(root, None, sweep_start, false) {
+                    let path_tag = key.map(|k| k.path_tag(SLOT_CLAUDE, &path));
+                    let stat_tag = key.map(|k| k.stat_tag(&stat));
+                    if let (Some(c), Some(pt), Some(st)) = (cache, path_tag, stat_tag)
+                        && c.is_clean(&pt, &st, &stat, sweep_start)
+                    {
+                        continue;
+                    }
+                    let Ok((mut file, open_stat)) = open_regular_nofollow(&path) else {
                         continue;
                     };
-                    let (more, skipped) = transcript_lines(&bytes, &project, now);
-                    lines.extend(more);
-                    secret += skipped;
+                    let start_offset = match (cache, key, path_tag) {
+                        (Some(c), Some(k), Some(pt)) => c
+                            .tail_resume(&pt, &open_stat, &file, k)
+                            .map_or(0, |(off, _)| off),
+                        _ => 0,
+                    };
+                    let Ok(res) = parse_file(
+                        &mut reader,
+                        &mut file,
+                        &open_stat,
+                        &project,
+                        start_offset,
+                        now,
+                        None,
+                    ) else {
+                        continue;
+                    };
+                    if let (Some(k), Some(pt)) = (key, path_tag) {
+                        updates.push(build_cache_entry(k, pt, &open_stat, &file, &res));
+                    }
+                    lines.extend(res.lines);
+                    counts.add(res.counts);
                 }
-                (lines, secret, SkipCounts::default())
+                (lines, counts, updates)
             },
         )
     }
@@ -555,6 +683,8 @@ impl Cli {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::feed::rfc3339;
     use crate::feed::test_support::{now, texts};

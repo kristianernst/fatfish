@@ -52,6 +52,9 @@ const VALUES: &[(&str, &str)] = &[
     ("--install-model", "DIR"),
     ("--install-runtime", "FILE"),
     ("--idle-secs", "90"),
+    ("--budget-ms", "250"),
+    ("--enable-adapter", "aider"),
+    ("--disable-adapter", "aider"),
 ];
 
 /// Every option each command takes, besides `--home`, `--wait`, `--json`
@@ -61,6 +64,14 @@ fn options(command: &str) -> &'static [&'static str] {
         "source" => &["--images"],
         "ingest" => &["--feeder", "--text", "--ref", "--locator"],
         "feed-git" => &["--chain", "--global"],
+        "feed-shell" | "feed-transcripts" | "feed-codex" | "feed-cursor" => &["--no-cache"],
+        "feed-markdown" => &["--watch", "--unwatch", "--list", "--no-cache"],
+        "feed-sync" => &[
+            "--no-cache",
+            "--budget-ms",
+            "--enable-adapter",
+            "--disable-adapter",
+        ],
         "capture" => &["--dry-run", "--image"],
         "capture-window" => &["--dry-run", "--grab"],
         "search" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
@@ -338,6 +349,7 @@ impl Cli {
                 | "feed-transcripts"
                 | "feed-codex"
                 | "feed-cursor"
+                | "feed-markdown"
         ) && let Some(word) = self.args.words.first()
         {
             return Err(Fail::Usage(format!(
@@ -372,16 +384,22 @@ impl Cli {
             self.embed_if_stored();
             return exit;
         }
-        if command == "feed-shell"
-            || command == "feed-transcripts"
-            || command == "feed-codex"
-            || command == "feed-cursor"
-        {
+        if matches!(
+            command.as_str(),
+            "feed-shell"
+                | "feed-transcripts"
+                | "feed-codex"
+                | "feed-cursor"
+                | "feed-markdown"
+                | "feed-sync"
+        ) {
             let exit = match command.as_str() {
                 "feed-shell" => self.feed_shell(wait),
                 "feed-transcripts" => self.feed_transcripts(wait),
                 "feed-codex" => self.feed_codex(wait),
-                _ => self.feed_cursor(wait),
+                "feed-cursor" => self.feed_cursor(wait),
+                "feed-markdown" => self.feed_markdown(wait),
+                _ => self.feed_sync(wait),
             };
             self.embed_if_stored();
             return exit;
