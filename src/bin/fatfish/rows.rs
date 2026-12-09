@@ -166,6 +166,30 @@ pub(crate) fn is_terminal_hidden(c: char) -> bool {
         )
 }
 
+/// `show --image` on a terminal: `recent`'s header row, the materialized image line, a blank line,
+/// then the sanitized full text.
+pub fn show_image(
+    hit: &mut Hit,
+    path_display: &str,
+    mime_type: &str,
+    width: u32,
+    height: u32,
+    now: OffsetDateTime,
+    offset: &dyn Fn(i64) -> UtcOffset,
+) -> String {
+    let body = std::mem::take(&mut hit.snippet);
+    let head = rows(std::slice::from_ref(hit), now, offset);
+    format!(
+        "{}\nImage: {} ({} {}x{})\n\n{}",
+        head.concat(),
+        path_display,
+        mime_type,
+        width,
+        height,
+        text(&body),
+    )
+}
+
 /// show's text on a terminal: every control, bidi override, and tag character
 /// (except newline and tab) becomes a space, so stored text can't drive or spoof the terminal.
 pub fn text(text: &str) -> String {

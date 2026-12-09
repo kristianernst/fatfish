@@ -266,6 +266,7 @@ impl Cli {
         let mut reader_cache = ReaderCache::new();
         let mut hook_cache = feed_git::GlobalHookCache::new();
         let mut sync_cache = feed::sync::SyncSessionCache::new();
+        let mut view_sweeper = super::media::ViewSweeper::new();
         let max_bytes = usize::try_from(MAX_INPUT_BYTES).unwrap_or(usize::MAX);
         loop {
             embed.reap(self);
@@ -313,6 +314,7 @@ impl Cli {
                 &mut reader_cache,
                 &mut hook_cache,
                 &mut sync_cache,
+                &mut view_sweeper,
             );
             drop(req);
             write_reply(&mut stdout, &id.0, reply)?;
@@ -322,6 +324,7 @@ impl Cli {
         Ok(0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_rpc(
         &self,
         req: &Value,
@@ -330,8 +333,10 @@ impl Cli {
         reader_cache: &mut ReaderCache,
         hook_cache: &mut feed_git::GlobalHookCache,
         sync_cache: &mut feed::sync::SyncSessionCache,
+        view_sweeper: &mut super::media::ViewSweeper,
     ) -> Result<SensitiveValue, Error> {
         let paths = self.paths.as_ref().expect("rpc paths");
+        view_sweeper.maybe_sweep(&paths.views);
         let clock = Rc::new(MonotonicClock::default());
         let cmd = req
             .get("cmd")
@@ -404,6 +409,7 @@ impl Cli {
                 show_value(&hit.0)
             }
             "show_image" => {
+                view_sweeper.sweep_now(&paths.views);
                 let id = req
                     .get("item_id")
                     .and_then(Value::as_str)
@@ -564,6 +570,7 @@ fn rpc_query(req: &Value) -> Result<Query, Error> {
             .feeders
             .push(Feeder::parse(name).ok_or_else(|| Error::of("usage"))?);
     }
+    query.images_only = opt_bool(req, "has_image")?;
     Ok(query)
 }
 
@@ -732,6 +739,7 @@ mod tests {
         let mut reader_cache = ReaderCache::new();
         let mut hook_cache = feed_git::GlobalHookCache::new();
         let mut sync_cache = feed::sync::SyncSessionCache::new();
+        let mut view_sweeper = crate::media::ViewSweeper::new();
         let mut spawned_pids: Vec<i32> = Vec::new();
 
         for i in 0..20usize {
@@ -750,6 +758,7 @@ mod tests {
                     &mut reader_cache,
                     &mut hook_cache,
                     &mut sync_cache,
+                    &mut view_sweeper,
                 )
                 .unwrap();
             assert_eq!(reply.0["status"], "ok");

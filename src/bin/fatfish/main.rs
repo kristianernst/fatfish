@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use fatfish::clock::MonotonicClock;
 use fatfish::engine::{
-    Ask, Brief, Consent, Engine, Error, Hit, Hold, Init, Line, Paths, Preview, Query, Reader,
-    Reads, Selector, Status,
+    Ask, Brief, Consent, DEFAULT_CONTEXT_MAX_IMAGES, Engine, Error, Hit, Hold, Init, Line,
+    MAX_CONTEXT_IMAGES, Paths, Preview, Query, Reader, Reads, Selector, Status,
 };
 use fatfish::ids::Feeder;
 use fatfish::journal::RUNTIME_TELEMETRY_OFF;
@@ -407,6 +407,7 @@ impl Cli {
             .then(|| self.brief(&query))
             .transpose()?;
         let resolved = resolve(self.args.home.as_deref())?;
+        media::sweep_views_best_effort(&resolved.views);
         if let Ok(onboard_dir) = fatfish::onboard::hot::onboard_root(&resolved) {
             let _ = fatfish::onboard::views::sweep_stale_views(
                 &onboard_dir,
@@ -545,7 +546,8 @@ impl Cli {
     }
 
     fn show_recent(&self, reader: &Reader, query: &Query) -> Result<u8, Fail> {
-        let filtered = self.args.has("--since") || self.args.has("--feeder");
+        let filtered =
+            self.args.has("--since") || self.args.has("--feeder") || self.args.has("--has-image");
         let empty = match filtered {
             true => "Nothing matched these filters. Loosen --since or --feeder",
             false => "Nothing stored yet. See fatfish ingest --help",
@@ -578,48 +580,7 @@ impl Cli {
             ));
         }
         if self.args.has("--image") {
-            if ids.len() > 1 {
-                return Err(Fail::Usage(
-                    "--image takes one --id. See fatfish show --help".into(),
-                ));
-            }
-            let id = ids[0];
-            let r = reader()?;
-            let mut hit = r.show(id)?;
-            let out = self.args.one("--out").map(Path::new);
-            let view = r.materialize_image(id, &paths.views, out)?;
-            if self.json {
-                #[derive(Serialize)]
-                struct ShowImage<'a> {
-                    #[serde(flatten)]
-                    item: ShowItem<'a>,
-                    image_path: &'a Path,
-                    mime_type: &'a str,
-                    width: u32,
-                    height: u32,
-                }
-                emit(ShowImage {
-                    item: show_item(&hit),
-                    image_path: &view.path,
-                    mime_type: &view.mime_type,
-                    width: view.width,
-                    height: view.height,
-                })?;
-            } else {
-                let text = std::mem::take(&mut hit.snippet);
-                let now = OffsetDateTime::now_utc();
-                let head = rows::rows(std::slice::from_ref(&hit), now, &local_offset);
-                say(&format!(
-                    "{}\nImage: {} ({} {}x{})\n\n{}",
-                    head.concat(),
-                    shown(&view.path, false),
-                    view.mime_type,
-                    view.width,
-                    view.height,
-                    rows::text(&text),
-                ))?;
-            }
-            return Ok(0);
+            return media::show_images(self, &ids, paths, reader);
         }
         let hits = if ids.len() == 1 {
             vec![reader()?.show(ids[0])?]
@@ -1018,7 +979,7 @@ impl Cli {
             since: self.args.one("--since").map(str::to_owned),
             feeders,
             snippet_bytes: snippet.map_or(defaults.snippet_bytes, |n| n as usize),
-            images_only: false,
+            images_only: self.args.has("--has-image"),
         })
     }
 
@@ -1113,11 +1074,21 @@ impl Cli {
                 .filter(|n| (100..=4000).contains(n))
                 .ok_or(Fail::Engine(Error::of("budget_invalid")))?,
         };
+        let max_images_arg = self.args.number(
+            "--max-images",
+            1..=MAX_CONTEXT_IMAGES as u64,
+            "--max-images must be 1 to 8, for example --max-images 3",
+        )?;
+        let max_images = match (self.args.has("--with-images"), max_images_arg) {
+            (_, Some(n)) => n as usize,
+            (true, None) => DEFAULT_CONTEXT_MAX_IMAGES,
+            (false, None) => 0,
+        };
         let brief = Brief {
             budget,
             since: query.since.clone(),
             feeders: query.feeders.clone(),
-            max_images: 0,
+            max_images,
         };
         Ok((terms, brief))
     }
