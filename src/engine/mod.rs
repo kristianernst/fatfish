@@ -11,6 +11,7 @@ mod lens;
 mod media;
 mod moments;
 mod secret;
+pub mod similar;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -27,6 +28,11 @@ pub use lens::Window;
 pub use media::{DEFAULT_CONTEXT_MAX_IMAGES, MAX_CONTEXT_IMAGES, MAX_SHOW_IMAGES, ShowImageItem};
 pub use moments::{Moment, group_moments_with_images};
 pub use secret::looks_secret;
+pub use similar::{
+    CAPTURE_NEAR_DUP_WINDOW_SECS, DEFAULT_SIMILAR_DISTANCE, DEFAULT_SIMILAR_LIMIT,
+    MAX_SIMILAR_LIMIT, NEAR_DUPLICATE_DISTANCE, SimilarHit, SimilarQuery,
+    TILE_CHANGED_BIT_THRESHOLD,
+};
 pub use status::{Continuity, Gap, Health, Source, State};
 pub(crate) use views::exclude_from_backup as exclude_from_backup_path;
 pub use views::{
@@ -231,6 +237,8 @@ pub struct Hit {
     pub snippet: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub near_duplicate_of: Option<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -992,6 +1000,29 @@ impl Engine {
         }
     }
 
+    /// Like [`Self::store_appshot`], also checking the last 24h of stored `tiled_dhash`
+    /// entries for an earlier visual near-duplicate when a paired appshot commits.
+    ///
+    /// Never drops the capture; returns `(store_outcome, near_duplicate_of)`.
+    pub fn store_appshot_with_near_dup(
+        &mut self,
+        appshot: &PreparedAppshot,
+        fallback_text: bool,
+    ) -> Result<(AppshotStore, Option<String>), Error> {
+        let stored = self.store_appshot(appshot, fallback_text)?;
+        let near_dup = match (&stored, appshot.tiled_dhash) {
+            (AppshotStore::Paired(id), Some(dhash)) => self.journal.find_nearest_prior_dhash(
+                &agents(),
+                &dhash,
+                NEAR_DUPLICATE_DISTANCE,
+                CAPTURE_NEAR_DUP_WINDOW_SECS,
+                Some(id),
+            )?,
+            _ => None,
+        };
+        Ok((stored, near_dup))
+    }
+
     fn build_appshot_submission(
         &mut self,
         workspace: WorkspaceId,
@@ -1306,6 +1337,16 @@ pub trait Reads {
     ) -> Result<(Vec<Moment>, Vec<Hit>), Error> {
         let fetched = fetch_recent_moments(self.journal(), query, now, offset)?;
         let grouped = fetched.moments;
+        // `fetched.pairs` comes directly from `recent_for_moments` (newest first by full
+        // nanosecond `wall_start_utc DESC, device_sequence DESC`), so reversing yields true
+        // chronological oldest-first ranks even for captures within the same wall-clock second.
+        let chronological_rank: std::collections::HashMap<String, usize> = fetched
+            .pairs
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(rank, (h, _))| (h.id.clone(), rank))
+            .collect();
         let mut hits: Vec<Option<Hit>> = fetched.pairs.into_iter().map(|(h, _)| Some(h)).collect();
         let chosen: Vec<usize> = {
             let mut index_by_id: std::collections::HashMap<&str, usize> =
@@ -1326,14 +1367,84 @@ pub trait Reads {
             }
             chosen
         };
-        let items: Vec<Hit> = chosen
+        let mut items: Vec<Hit> = chosen
             .into_iter()
             .filter_map(|idx| hits[idx].take())
             .collect();
         for h in hits.iter_mut().flatten() {
             scrub_hit(h);
         }
+        if !fetched.visual_ids.is_empty() {
+            let mut candidate_ids: Vec<&str> = Vec::new();
+            for moment in &grouped {
+                if moment.item_ids.len() < 2 {
+                    continue;
+                }
+                let count = moment
+                    .item_ids
+                    .iter()
+                    .filter(|id| fetched.visual_ids.contains(id.as_str()))
+                    .count();
+                if count >= 2 {
+                    for id in &moment.item_ids {
+                        if fetched.visual_ids.contains(id.as_str()) {
+                            candidate_ids.push(id.as_str());
+                        }
+                    }
+                }
+            }
+            if !candidate_ids.is_empty() {
+                let dhashes = self
+                    .journal()
+                    .dhash_by_observation_ids(&agents(), &candidate_ids)?;
+                moments::tag_near_duplicates(&grouped, &mut items, &dhashes, &chronological_rank);
+            }
+        }
         Ok((grouped, items))
+    }
+
+    /// Visually similar items across the 30-day retention window, nearest first
+    /// (tie-break by newest `wall_start_utc`, then id), never returning `id` itself.
+    ///
+    /// Returns `not_found` when `id` does not exist or has expired, and `image_not_found`
+    /// when `id` exists without a 128-byte `tiled_dhash`.
+    fn similar(&self, id: &str, query: &SimilarQuery) -> Result<Vec<SimilarHit>, Error> {
+        if !(1..=MAX_SIMILAR_LIMIT).contains(&query.limit)
+            || !query.max_distance.is_finite()
+            || !(0.0..=1.0).contains(&query.max_distance)
+            || !(40..=2000).contains(&query.snippet_bytes)
+        {
+            return Err(Error::of("usage"));
+        }
+        let since_canon = query
+            .since
+            .as_deref()
+            .map(|s| since(self.journal(), s))
+            .transpose()?;
+        let ws = agents();
+        let query_dhash = match self.journal().item_dhash(&ws, id)? {
+            None => return Err(Error::of("not_found")),
+            Some(None) => return Err(Error::of("image_not_found")),
+            Some(Some(dhash)) => dhash,
+        };
+        let records = self.journal().similar_records(
+            &ws,
+            &query_dhash,
+            Some(id),
+            query.max_distance,
+            since_canon.as_deref(),
+            query.limit,
+            TILE_CHANGED_BIT_THRESHOLD,
+        )?;
+        let mut out = Vec::with_capacity(records.len());
+        for (record, metrics) in records {
+            out.push(SimilarHit {
+                hit: hit(&record, query.snippet_bytes)?,
+                distance: metrics.distance,
+                changed_tiles: metrics.changed_tiles,
+            });
+        }
+        Ok(out)
     }
 
     /// One item by its id, its whole text as the snippet; `not_found` when no
@@ -1412,7 +1523,17 @@ pub trait Reads {
         let terms = (!words.is_empty()).then_some(terms);
         let (mut records, more) = journal.context(&agents(), terms, &filter)?;
         let one_hop_hits = surface_one_hop_onboard_briefs(journal, &words, &filter, &mut records)?;
-        let items: Vec<_> = records.iter().filter_map(fields).collect();
+        let visual_ids: Vec<&str> = records
+            .iter()
+            .filter(|r| r.image_availability != "unavailable")
+            .filter_map(|r| r.envelope["observation_id"].as_str())
+            .collect();
+        let dhashes = if visual_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            journal.dhash_by_observation_ids(&agents(), &visual_ids)?
+        };
+        let items: Vec<_> = records.iter().filter_map(|r| fields(r, &dhashes)).collect();
         let hop_refs: std::collections::BTreeMap<&str, usize> = one_hop_hits
             .iter()
             .map(|(id, count)| (id.as_str(), *count))
@@ -1827,7 +1948,10 @@ impl ReaderCache {
 }
 
 fn should_invalidate_on_error(err: &Error) -> bool {
-    !matches!(err.code, "not_found" | "usage" | "budget_invalid")
+    !matches!(
+        err.code,
+        "not_found" | "image_not_found" | "usage" | "budget_invalid"
+    )
 }
 
 fn is_readonly_shm_open_error(err: &Error) -> bool {
@@ -2138,9 +2262,12 @@ fn second(at: &str) -> Option<String> {
     at.replace_nanosecond(0).ok()?.format(&Rfc3339).ok()
 }
 
-/// A record's feeder, ref, locator, id, text, and whether an image is currently retained;
-/// none when its text has expired.
-fn fields(record: &Record) -> Option<context::Item<'_>> {
+/// A record's feeder, ref, locator, id, text, whether an image is currently retained,
+/// and optional `tiled_dhash`; none when its text has expired.
+fn fields<'a>(
+    record: &'a Record,
+    dhashes: &std::collections::HashMap<String, crate::appshot::TiledDhash>,
+) -> Option<context::Item<'a>> {
     let envelope = &record.envelope;
     let feeder = envelope["source"]["agent"]["feeder"]
         .as_str()
@@ -2155,12 +2282,14 @@ fn fields(record: &Record) -> Option<context::Item<'_>> {
         id,
         text: record.text.as_ref()?.as_str(),
         has_image: record.image_availability == "retained",
+        tiled_dhash: dhashes.get(id).copied(),
     })
 }
 
 struct FetchedMoments {
     moments: Vec<Moment>,
     pairs: Vec<(Hit, bool)>,
+    visual_ids: std::collections::HashSet<String>,
 }
 
 fn fetch_recent_moments(
@@ -2173,10 +2302,16 @@ fn fetch_recent_moments(
     let fetch_limit = query.limit.saturating_mul(8).clamp(80, 400);
     let records = journal.recent_for_moments(&agents(), &filter, fetch_limit)?;
     let mut pairs = Vec::with_capacity(records.len());
+    let mut visual_ids = std::collections::HashSet::new();
     for record in &records {
         let has_image = record.image_availability == "retained";
         match hit(record, query.snippet_bytes) {
-            Ok(h) => pairs.push((h, has_image)),
+            Ok(h) => {
+                if record.image_availability != "unavailable" {
+                    visual_ids.insert(h.id.clone());
+                }
+                pairs.push((h, has_image));
+            }
             Err(err) => {
                 for (h, _) in &mut pairs {
                     scrub_hit(h);
@@ -2187,7 +2322,11 @@ fn fetch_recent_moments(
     }
     let mut moments = moments::group_moments_with_images(&pairs, now, offset);
     moments.truncate(query.limit);
-    Ok(FetchedMoments { moments, pairs })
+    Ok(FetchedMoments {
+        moments,
+        pairs,
+        visual_ids,
+    })
 }
 
 fn scrub_hit(hit: &mut Hit) {
@@ -2200,6 +2339,9 @@ fn scrub_hit(hit: &mut Hit) {
     }
     hit.at.zeroize();
     hit.snippet.zeroize();
+    if let Some(dup) = &mut hit.near_duplicate_of {
+        dup.zeroize();
+    }
 }
 
 fn hits(records: Vec<Record>, query: &Query) -> Result<Vec<Hit>, Error> {
@@ -2226,6 +2368,7 @@ fn hit(record: &Record, snippet_bytes: usize) -> Result<Hit, Error> {
             at,
             snippet: journal::snippet(body, snippet_bytes),
             image: (record.image_availability == "retained").then_some(true),
+            near_duplicate_of: None,
         }),
         _ => Err(Error::of("internal")),
     }

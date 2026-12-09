@@ -8,4 +8,5 @@ mod image_ingest;
 mod key_file;
 mod onboard_e2e;
 mod recall_images;
+mod similar;
 mod sqlcipher_cold_init;

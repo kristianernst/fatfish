@@ -147,11 +147,11 @@ impl Cli {
                     Ok(prep) => prep,
                     Err(reject) => return self.report(&[Status::Rejected(reject)]),
                 };
-                match open()?.store_appshot(&prep, false)? {
-                    AppshotStore::Paired(id) => {
+                match open()?.store_appshot_with_near_dup(&prep, false)? {
+                    (AppshotStore::Paired(id), near_duplicate_of) => {
                         self.note_stored(1);
                         if self.json {
-                            emit(Ordered(&[
+                            let mut fields = vec![
                                 ("v", json!(1)),
                                 ("line", json!(1)),
                                 ("status", json!("ok")),
@@ -161,7 +161,11 @@ impl Cli {
                                 ("width", json!(prep.stored_width)),
                                 ("height", json!(prep.stored_height)),
                                 ("opaque_masks", json!(prep.opaque_masks.len())),
-                            ]))?;
+                            ];
+                            if let Some(earlier) = near_duplicate_of {
+                                fields.push(("near_duplicate_of", json!(earlier)));
+                            }
+                            emit(Ordered(&fields))?;
                         } else if let Some(title) = window_title(&prep.text) {
                             say(&captured_sentence(&prep.locator, title))?;
                         } else {
@@ -169,8 +173,8 @@ impl Cli {
                         }
                         Ok(0)
                     }
-                    AppshotStore::TextOnlyFallback(id) => self.report(&[Status::Ok(id)]),
-                    AppshotStore::Status(status) => self.report(&[status]),
+                    (AppshotStore::TextOnlyFallback(id), _) => self.report(&[Status::Ok(id)]),
+                    (AppshotStore::Status(status), _) => self.report(&[status]),
                 }
             }
             ParsedCapture::TextOnly {

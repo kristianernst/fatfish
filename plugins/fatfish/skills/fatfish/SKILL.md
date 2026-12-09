@@ -25,6 +25,8 @@ this machine, served back to you as context.
   `fatfish show --id <id> --image`. Open only what you need: the
   file is a plaintext copy that expires after 15 minutes, and
   anything you open enters your transcript.
+- Find visually similar screens from the last 30 days (even
+  after images age out): `fatfish similar --id <id>`.
 - Keep a picture the person asked you to keep:
     fatfish ingest --feeder note --ref <ref> --locator <repo> \
       --image <file.png> --text "what it shows and why"

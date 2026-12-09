@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use fatfish::clock::MonotonicClock;
 use fatfish::engine::{
-    Engine, Error, Hit, Line, MaterializedImage, Moment, Query, ReaderCache, Reads, Status, Window,
+    DEFAULT_SIMILAR_DISTANCE, Engine, Error, Hit, Line, MaterializedImage, Moment, Query,
+    ReaderCache, Reads, SimilarHit, SimilarQuery, Status, Window,
 };
 use fatfish::ids::Feeder;
 use serde::Serialize;
@@ -78,6 +79,15 @@ impl Scrub for Hit {
         }
         self.at.zeroize();
         self.snippet.zeroize();
+        if let Some(dup) = &mut self.near_duplicate_of {
+            dup.zeroize();
+        }
+    }
+}
+
+impl Scrub for SimilarHit {
+    fn scrub(&mut self) {
+        self.hit.scrub();
     }
 }
 
@@ -440,6 +450,17 @@ impl Cli {
                 .map(SensitiveValue)
                 .map_err(|_| Error::of("internal"))
             }
+            "similar" => {
+                let id = req
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::of("usage"))?;
+                let query = rpc_similar_query(req)?;
+                let hits = Scrubbed(
+                    reader_cache.with_reader(paths, clock, wait, |r| r.similar(id, &query))?,
+                );
+                similar_hits_value(&hits.0)
+            }
             // Write commands immediately drop the cached reader before opening Engine.
             "note" => {
                 reader_cache.invalidate();
@@ -574,7 +595,43 @@ fn rpc_query(req: &Value) -> Result<Query, Error> {
     Ok(query)
 }
 
+fn rpc_similar_query(req: &Value) -> Result<SimilarQuery, Error> {
+    let mut query = SimilarQuery {
+        max_distance: DEFAULT_SIMILAR_DISTANCE,
+        ..SimilarQuery::default()
+    };
+    if let Some(v) = req.get("limit").filter(|v| !v.is_null()) {
+        let n = v.as_u64().ok_or_else(|| Error::of("usage"))?;
+        query.limit = usize::try_from(n).map_err(|_| Error::of("usage"))?;
+    }
+    if let Some(v) = req.get("max_distance").filter(|v| !v.is_null()) {
+        let d = v.as_f64().ok_or_else(|| Error::of("usage"))?;
+        if !d.is_finite() || !(0.0..=1.0).contains(&d) {
+            return Err(Error::of("usage"));
+        }
+        query.max_distance = d;
+    }
+    if let Some(v) = req.get("snippet_bytes").filter(|v| !v.is_null()) {
+        let n = v.as_u64().ok_or_else(|| Error::of("usage"))?;
+        query.snippet_bytes = usize::try_from(n).map_err(|_| Error::of("usage"))?;
+    }
+    query.since = opt_str(req, "since")?.map(str::to_owned);
+    Ok(query)
+}
+
 fn hits_value(hits: &[Hit]) -> Result<SensitiveValue, Error> {
+    let mut out = SensitiveValue(Value::Array(Vec::with_capacity(hits.len())));
+    if let Value::Array(arr) = &mut out.0 {
+        for hit in hits {
+            arr.push(
+                serde_json::to_value(V1 { v: 1, body: hit }).map_err(|_| Error::of("internal"))?,
+            );
+        }
+    }
+    Ok(out)
+}
+
+fn similar_hits_value(hits: &[SimilarHit]) -> Result<SensitiveValue, Error> {
     let mut out = SensitiveValue(Value::Array(Vec::with_capacity(hits.len())));
     if let Value::Array(arr) = &mut out.0 {
         for hit in hits {

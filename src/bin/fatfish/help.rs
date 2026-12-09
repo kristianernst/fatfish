@@ -26,6 +26,7 @@ Commands
   capture-window
             Store the focused Linux window
   search    Find stored items that match every term
+  similar   Find visually similar stored screens
   recent    List the newest stored items
   show      Print one stored item in full
   context   Print a short brief for a task
@@ -66,6 +67,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("capture", CAPTURE),
     ("capture-window", CAPTURE_WINDOW),
     ("search", SEARCH),
+    ("similar", SIMILAR),
     ("recent", RECENT),
     ("show", SHOW),
     ("context", CONTEXT),
@@ -535,6 +537,36 @@ Example
     --id 5c2a9d40-1b7e-4c3a-9f2e-8d6b0a4c7e15
 ";
 
+const SIMILAR: &str = "\
+Usage: fatfish similar --id ID [options]
+
+Find visually similar stored screens using each item's
+4x4 tiled visual hash, nearest first (ties go to the
+newer item, then by id). Spans the full 30-day text
+retention window, even after 7-day image eviction.
+
+On a terminal it prints distance, changed tiles
+(X/16 tiles changed), time, locator, title and id.
+Piped or with --json, it prints one JSON line per hit
+with distance and changed_tiles. Zero hits means
+exit 1 with stdout empty and a hint on stderr.
+
+Options
+  --id ID           Target item id (required)
+  --limit N         Hits to print, 1 to 50
+                    (default 10)
+  --max-distance D  Distance cap, 0.0 to 1.0
+                    (default 0.22)
+  --since T         Only items since T:
+                    2h, 1d or RFC3339
+  --json            Print JSON on a terminal too
+
+Example
+  fatfish similar \\
+    --id 5c2a9d40-1b7e-4c3a-9f2e-8d6b0a4c7e15 \\
+    --limit 5
+";
+
 const CONTEXT: &str = "\
 Usage: fatfish context <terms...> [options]
        fatfish context --since T [options]
@@ -749,7 +781,8 @@ write one JSON reply line per request on stdout.
 Uses stdio pipes only, with no network or sockets.
 
 Commands: status, recent, moments, search, show,
-show_image, note, capture, sync. Closes on EOF.
+show_image, similar, note, capture, sync. Closes on
+EOF.
 ";
 
 const VERSION: &str = "\

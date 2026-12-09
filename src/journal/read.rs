@@ -888,7 +888,7 @@ fn forget_gaps(db: &Connection, scope: &Forget, due: Option<&str>) -> Result<u64
     Ok(integer(gaps)? as u64)
 }
 
-fn has_expired_observations(db: &Connection, now: &str) -> Result<bool, String> {
+pub(super) fn has_expired_observations(db: &Connection, now: &str) -> Result<bool, String> {
     Ok(db.scalar(
         "SELECT EXISTS(SELECT 1 FROM observations WHERE expires_at_utc<=?1)",
         &[Param::Text(now)],
@@ -997,7 +997,7 @@ pub(super) const CUT_PER_ROW: i64 = 4;
 /// Offset sentinel that disables the cut (`?nth < 0`).
 pub(super) const UNCUT: i64 = -1;
 /// Page size for keyset-paged loops (`Connection::query` caps results at 1000 rows).
-const QUERY_PAGE: usize = 1000;
+pub(super) const QUERY_PAGE: usize = 1000;
 // observations_by_source_locator covers locator, wall_start_utc and expires_at_utc,
 // so activity needs no table lookup. Plan pinned by journal::tests::plans.
 // ?1 source, ?2 workspace, ?3 now.
@@ -1065,7 +1065,9 @@ fn parse_row_owned(row: &mut [Cell]) -> Result<(String, Record), String> {
     Ok((id, record))
 }
 
-fn encode_id_array<S: AsRef<str> + serde::Serialize>(ids: &[S]) -> Result<String, String> {
+pub(super) fn encode_id_array<S: AsRef<str> + serde::Serialize>(
+    ids: &[S],
+) -> Result<String, String> {
     let fast = ids.iter().all(|id| {
         id.as_ref()
             .bytes()

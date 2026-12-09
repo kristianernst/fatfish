@@ -11,7 +11,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::appshot::TiledDhash;
 use crate::ids::Feeder;
+
+use super::similar::is_near_duplicate;
 
 /// RRF score prior applied to committed `onboard:<slug>` Task Briefs during `fatfish context`.
 pub const ONBOARD_BRIEF_RRF_PRIOR: f64 = 0.04;
@@ -35,6 +38,7 @@ pub(super) struct Item<'a> {
     pub id: &'a str,
     pub text: &'a str,
     pub has_image: bool,
+    pub tiled_dhash: Option<TiledDhash>,
 }
 
 /// True for a top-level committed Task Brief (`ref = "onboard:<slug>"`, not scene/frame children).
@@ -232,7 +236,8 @@ pub(super) fn split_revision(r: &str) -> (&str, u32) {
     (r, 1)
 }
 
-/// True when candidates contain window captures or any pair with high bigram overlap.
+/// True when candidates contain window captures, any visual near-duplicate pair,
+/// or any pair with high bigram overlap.
 fn needs_submodular(unique: &[(&Item<'_>, String)]) -> bool {
     if unique.len() <= 1 {
         return false;
@@ -241,6 +246,18 @@ fn needs_submodular(unique: &[(&Item<'_>, String)]) -> bool {
         return true;
     }
     let k = unique.len();
+    for i in 0..k {
+        let Some(da) = unique[i].0.tiled_dhash else {
+            continue;
+        };
+        for item_j in &unique[(i + 1)..k] {
+            if let Some(db) = item_j.0.tiled_dhash
+                && is_near_duplicate(&da, &db)
+            {
+                return true;
+            }
+        }
+    }
     let (lengths, inter) = pairwise_intersections(unique, false);
     for i in 0..k {
         let row_off = i * k;
@@ -421,9 +438,18 @@ fn pack_submodular<'a>(
         sim[row_off + i] = 1.0;
         for j in (i + 1)..k {
             let ov = inter[row_off + j];
-            if ov > 0 {
+            let mut s = if ov > 0 {
                 let union = lengths[i] + lengths[j] - ov;
-                let s = (ov as f32) / (union as f32);
+                (ov as f32) / (union as f32)
+            } else {
+                0.0
+            };
+            if let (Some(da), Some(db)) = (unique[i].0.tiled_dhash, unique[j].0.tiled_dhash)
+                && is_near_duplicate(&da, &db)
+            {
+                s = 1.0;
+            }
+            if s > 0.0 {
                 sim[row_off + j] = s;
                 sim[j * k + i] = s;
             }
@@ -1213,6 +1239,7 @@ mod tests {
             id: "id",
             text: "",
             has_image: false,
+            tiled_dhash: None,
         };
         assert_eq!(reference(&item), format!("{}...", "r".repeat(21)));
         let terms = "t".repeat(100);
@@ -1234,6 +1261,7 @@ mod tests {
             id: "id",
             text,
             has_image: false,
+            tiled_dhash: None,
         });
         let tight = pack(&["word"], None, &items, false, false, 115);
         assert!(
@@ -1281,6 +1309,7 @@ mod tests {
                 id,
                 text,
                 has_image: false,
+                tiled_dhash: None,
             })
             .collect();
         let terms = ["needle", &"t".repeat(100)];
@@ -1331,6 +1360,7 @@ mod tests {
                 id,
                 text,
                 has_image: false,
+                tiled_dhash: None,
             })
             .collect();
         for budget in (100..=4000).step_by(7).chain([4000]) {
@@ -1376,6 +1406,7 @@ mod tests {
                 id: "0000000-id",
                 text,
                 has_image: false,
+                tiled_dhash: None,
             })
             .collect();
         let whole: usize = texts.iter().map(|t| prefix + t.len()).sum();
@@ -1404,6 +1435,7 @@ mod tests {
                 id: "12345678-0000-4000-8000-000000000001",
                 text: "Design review frame",
                 has_image: true,
+                tiled_dhash: None,
             },
             Item {
                 feeder: Feeder::Window,
@@ -1412,6 +1444,7 @@ mod tests {
                 id: "abcdef12-0000-4000-8000-000000000002",
                 text: "Plain window text",
                 has_image: false,
+                tiled_dhash: None,
             },
         ];
         let out = pack(&[], Some("1d"), &items, false, false, 800);
@@ -1459,6 +1492,7 @@ mod tests {
                 id,
                 text,
                 has_image: false,
+                tiled_dhash: None,
             })
             .collect();
 
@@ -1498,6 +1532,7 @@ mod tests {
                 id: "00000001",
                 text: "Initial idea: try a 50ms sleep in auth refresh test.",
                 has_image: false,
+                tiled_dhash: None,
             },
             Item {
                 feeder: Feeder::Note,
@@ -1506,6 +1541,7 @@ mod tests {
                 id: "00000002",
                 text: "Swapped sleep for ManualClock; still investigating 401 retry.",
                 has_image: false,
+                tiled_dhash: None,
             },
             Item {
                 feeder: Feeder::Note,
@@ -1514,6 +1550,7 @@ mod tests {
                 id: "00000003",
                 text: "Auth refresh test green 200/200 with ManualClock and single 401 retry.",
                 has_image: false,
+                tiled_dhash: None,
             },
             Item {
                 feeder: Feeder::Note,
@@ -1522,6 +1559,7 @@ mod tests {
                 id: "00000004",
                 text: "Different repository note must not supersede fatfish note.",
                 has_image: false,
+                tiled_dhash: None,
             },
             Item {
                 feeder: Feeder::Note,
@@ -1530,6 +1568,7 @@ mod tests {
                 id: "00000005",
                 text: "Issue task-5 stays because there is no base task note.",
                 has_image: false,
+                tiled_dhash: None,
             },
             Item {
                 feeder: Feeder::Note,
@@ -1538,6 +1577,7 @@ mod tests {
                 id: "00000006",
                 text: "Issue task-26 stays alongside task-5.",
                 has_image: false,
+                tiled_dhash: None,
             },
             Item {
                 feeder: Feeder::Note,
@@ -1546,6 +1586,7 @@ mod tests {
                 id: "00000007",
                 text: "Date note 2026-12-12 stays.",
                 has_image: false,
+                tiled_dhash: None,
             },
             Item {
                 feeder: Feeder::Note,
@@ -1554,6 +1595,7 @@ mod tests {
                 id: "00000008",
                 text: "Date note 2026-12-15 stays.",
                 has_image: false,
+                tiled_dhash: None,
             },
         ];
         let out = pack(&["auth"], None, &items, false, false, 800);
@@ -1587,6 +1629,7 @@ mod tests {
                 id: "00000000",
                 text,
                 has_image: false,
+                tiled_dhash: None,
             })
             .collect();
         let out = pack(&[], Some("1d"), &items, false, false, 800);
@@ -1626,9 +1669,58 @@ mod tests {
                 id,
                 text,
                 has_image: false,
+                tiled_dhash: None,
             })
             .collect();
         let out = pack(&[], Some("1d"), &items, true, false, 800);
         assert!(out.len() <= 800 * 4);
+    }
+
+    #[test]
+    fn visual_near_duplicates_collapse_in_submodular_packing_while_distinct_survive() {
+        let base = TiledDhash([0x1111_2222_3333_4444; 16]);
+        let mut near = base;
+        near.0[0] ^= 0b111; // 3 bits / 1024 = 0.0029 <= NEAR_DUPLICATE_DISTANCE
+        let distinct = TiledDhash([0xaaaa_bbbb_cccc_dddd; 16]);
+
+        let items = [
+            Item {
+                feeder: Feeder::Window,
+                reference: None,
+                locator: Some("Editor"),
+                id: "1111111-0000-4000-8000-000000000001",
+                text: "Editor frame one with unique alpha words",
+                has_image: true,
+                tiled_dhash: Some(base),
+            },
+            Item {
+                feeder: Feeder::Window,
+                reference: None,
+                locator: Some("Editor"),
+                id: "2222222-0000-4000-8000-000000000002",
+                text: "Completely different OCR text beta gamma delta",
+                has_image: true,
+                tiled_dhash: Some(near),
+            },
+            Item {
+                feeder: Feeder::Window,
+                reference: None,
+                locator: Some("Browser"),
+                id: "3333333-0000-4000-8000-000000000003",
+                text: "Checkout dashboard metrics omega zeta",
+                has_image: true,
+                tiled_dhash: Some(distinct),
+            },
+        ];
+        let out = pack(&[], Some("1d"), &items, false, false, 800);
+        assert!(out.contains("1111111"), "lead frame should stay:\n{out}");
+        assert!(
+            !out.contains("2222222"),
+            "visual near-duplicate must collapse:\n{out}"
+        );
+        assert!(
+            out.contains("3333333"),
+            "visually distinct frame must stay:\n{out}"
+        );
     }
 }
