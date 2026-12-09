@@ -56,7 +56,11 @@ enum QACapture {
         window.setContentSize(Metric.window)
         window.layoutIfNeeded()
 
-        // Verify tab routing invariants.
+        // Verify tab routing invariants and default-off voice dictation opt-in.
+        guard !model.voiceNotesEnabled else {
+            print("QA FAIL: voiceNotesEnabled must default to false")
+            return 1
+        }
         model.openSettings(.updates)
         guard model.sheet == .settings, model.settingsTab == .updates else {
             print("QA FAIL: openSettings(.updates) failed to select updates tab")
@@ -293,9 +297,22 @@ enum QACapture {
                     await model.refreshTimeline()
                     await Snapshot.openSyntheticLightbox(model: model, itemID: "i3", scheme: .light)
                 },
+                Snapshot.RenderCase(name: "18-quicknote-image-1080x720-dark", scheme: .dark, expectedSize: Metric.window, view: AnyView(WindowWithQuickNoteStandIn(size: Metric.window))) {
+                    model.closeLightbox()
+                    model.clearSearch()
+                    await model.refreshTimeline()
+                    model.voiceNotesEnabled = true
+                },
+                Snapshot.RenderCase(name: "18-quicknote-image-1080x720-light", scheme: .light, expectedSize: Metric.window, view: AnyView(WindowWithQuickNoteStandIn(size: Metric.window))) {
+                    model.closeLightbox()
+                    model.clearSearch()
+                    await model.refreshTimeline()
+                    model.voiceNotesEnabled = true
+                },
             ]
 
         let status = await Snapshot.render(cases: cases, model: model, to: directory, okPrefix: "QA OK ", failPrefix: "QA FAIL: ")
+        model.voiceNotesEnabled = false
         if status == 0 {
             print("QA PASS: all \(cases.count) layout checks and assertions succeeded")
         }
@@ -332,6 +349,31 @@ private struct WindowWithSheetStandIn: View {
                 .compositingGroup()
                 .shadow(color: .black.opacity(scheme == .dark ? 0.42 : 0.14), radius: 22, y: 10)
                 .padding(.top, Metric.toolbarHeight + 8)
+        }
+        .frame(width: size.width, height: size.height)
+    }
+}
+
+/// Renders the Quick Note sheet with an attached synthetic picture centered inside the real window.
+private struct WindowWithQuickNoteStandIn: View {
+    @Environment(\.colorScheme) private var scheme
+    let size: CGSize
+
+    var body: some View {
+        let palette = AppPalette.of(scheme)
+        let card = RoundedRectangle(cornerRadius: Metric.cardRadius, style: .continuous)
+        ZStack(alignment: .top) {
+            WindowStandIn(size: size)
+            Color.black.opacity(scheme == .dark ? 0.35 : 0.08)
+            QuickNoteView(
+                initialText: "Checkout confirmation banner after switching to Apple Pay.",
+                initialAttachment: Snapshot.syntheticQuickNoteAttachment(scheme: scheme)
+            )
+            .clipShape(card)
+            .overlay { card.strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
+            .compositingGroup()
+            .shadow(color: .black.opacity(scheme == .dark ? 0.42 : 0.14), radius: 22, y: 10)
+            .padding(.top, Metric.toolbarHeight + 36)
         }
         .frame(width: size.width, height: size.height)
     }

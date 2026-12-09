@@ -23,6 +23,11 @@ struct QuickNoteView: View {
     @State private var scanTask: Task<Void, Never>?
     @State private var voice = VoiceNoteController()
 
+    init(initialText: String = "", initialAttachment: ImageIntake.Attachment? = nil) {
+        _text = State(initialValue: initialText)
+        _attachment = State(initialValue: initialAttachment)
+    }
+
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
         let field = RoundedRectangle(cornerRadius: Metric.rowRadius, style: .continuous)
