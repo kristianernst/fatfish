@@ -126,6 +126,7 @@ public actor SyntheticBackend: FatfishBackend {
             showImage(request["item_id"] as? String).map { $0 }
         case "note": store("note", locator: nil, text: request["text"] as? String ?? "").map { $0 }
         case "capture": capture(Data((request["window"] as? String ?? "").utf8)).map { $0 }
+        case "sync": sync(request).map { $0 }
         default: .failure(Refusal(code: "usage"))
         }
         return switch result {
@@ -319,6 +320,29 @@ public actor SyntheticBackend: FatfishBackend {
         sources.append(SourceStatus(feeder: feeder, state: state, lastActiveAt: old.lastActiveAt, imagesEnabled: images))
         sources.sort { Feeder.allCases.firstIndex(of: $0.feeder)! < Feeder.allCases.firstIndex(of: $1.feeder)! }
         return .success(["v": 1, "ok": true, "source": feeder.cliName, "state": state == .off || state == .paused ? state.rawValue : "enabled"])
+    }
+
+    private func sync(_ request: [String: Any]) -> Result<[String: Any], Refusal> {
+        if let rawFeeders = request["feeders"] {
+            guard let names = rawFeeders as? [String], names.allSatisfy({ Feeder(rawValue: $0) != nil }) else {
+                return .failure(Refusal(code: "usage"))
+            }
+        }
+        if let rawBudget = request["budget_ms"] {
+            guard !(rawBudget is Bool), let budget = rawBudget as? Int, budget >= 0 else {
+                return .failure(Refusal(code: "usage"))
+            }
+        }
+        return .success([
+            "stored": 0,
+            "duplicates": 0,
+            "tombstoned": 0,
+            "skipped_secrets": 0,
+            "rejected": 0,
+            "complete": true,
+            "dirty_files": 0,
+            "scanned_files": 0,
+        ])
     }
 
     private func syncFeeder(_ feeder: Feeder) -> Data {

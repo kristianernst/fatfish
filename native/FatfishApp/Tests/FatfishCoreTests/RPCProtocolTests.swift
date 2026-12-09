@@ -19,6 +19,21 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
             text(RPCRequest.moments(RPCQuery(feeders: [.window]), includeItems: true).line(id: 7))
                 == #"{"cmd":"moments","feeders":["window"],"id":7,"include_items":true,"limit":50,"snippet_bytes":2000}"# + "\n")
         #expect(text(RPCRequest.showImage(id: "5c2a9d40").line(id: 8)) == #"{"cmd":"show_image","id":8,"item_id":"5c2a9d40"}"# + "\n")
+        #expect(
+            text(RPCRequest.sync(feeders: [.shell, .transcript, .codex, .cursor], budgetMs: 250).line(id: 12))
+                == #"{"budget_ms":250,"cmd":"sync","feeders":["shell","transcript","codex","cursor"],"id":12}"# + "\n")
+    }
+
+    @Test func syncRequestEncodesFeedersAndBudgetForWarmRpc() {
+        #expect(
+            text(RPCCodec.syncRequest(id: 12, feeders: [.shell, .transcript, .codex, .cursor], budgetMs: 250))
+                == #"{"budget_ms":250,"cmd":"sync","feeders":["shell","transcript","codex","cursor"],"id":12}"# + "\n")
+        #expect(
+            text(RPCCodec.syncRequest(id: 13, feeders: [.transcript, .note]))
+                == #"{"budget_ms":250,"cmd":"sync","feeders":["transcript","note"],"id":13}"# + "\n")
+        #expect(
+            text(RPCCodec.syncRequest(id: 14, feeders: [], budgetMs: 100))
+                == #"{"budget_ms":100,"cmd":"sync","feeders":[],"id":14}"# + "\n")
     }
 
     @Test func aWindowTravelsAsOneLineWhateverItHolds() throws {
@@ -139,6 +154,41 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         #expect(throws: FatfishError.refused(code: "image_not_found")) {
             _ = try RPCCodec.result(ShownImage.self, rpcReply: missing)
         }
+    }
+
+    @Test func syncResultDecodesFullMinimalAndRefusalReplies() throws {
+        let fullReply = Data(
+            #"{"id":12,"ok":true,"result":{"stored":3,"duplicates":12,"tombstoned":1,"skipped_secrets":2,"rejected":4,"complete":true,"dirty_files":5,"scanned_files":136}}"#
+                .utf8)
+        let full = try RPCCodec.result(RPCSyncResult.self, rpcReply: fullReply)
+        #expect(
+            full
+                == RPCSyncResult(
+                    stored: 3, duplicates: 12, tombstoned: 1, skippedSecrets: 2,
+                    rejected: 4, complete: true, dirtyFiles: 5, scannedFiles: 136))
+
+        // Minimal test fixtures with only `stored` and `complete` default optional counters to 0.
+        let minimalReply = Data(#"{"id":13,"ok":true,"result":{"stored":7,"complete":false}}"#.utf8)
+        let minimal = try RPCCodec.result(RPCSyncResult.self, rpcReply: minimalReply)
+        #expect(minimal == RPCSyncResult(stored: 7, complete: false))
+
+        // Direct JSONDecoder (without convertFromSnakeCase) also decodes snake_case counters cleanly.
+        let directJSON = Data(
+            #"{"stored":1,"skipped_secrets":2,"complete":true,"dirty_files":3,"scanned_files":9}"#.utf8)
+        let direct = try JSONDecoder().decode(RPCSyncResult.self, from: directJSON)
+        #expect(direct == RPCSyncResult(stored: 1, skippedSecrets: 2, complete: true, dirtyFiles: 3, scannedFiles: 9))
+
+        // Missing required `stored` or `complete` fails closed as unreadable.
+        let missingStored = Data(#"{"id":14,"ok":true,"result":{"complete":true}}"#.utf8)
+        #expect(throws: FatfishError.unreadable) { _ = try RPCCodec.result(RPCSyncResult.self, rpcReply: missingStored) }
+        let missingComplete = Data(#"{"id":15,"ok":true,"result":{"stored":1}}"#.utf8)
+        #expect(throws: FatfishError.unreadable) { _ = try RPCCodec.result(RPCSyncResult.self, rpcReply: missingComplete) }
+
+        // Refusals map to typed FatfishError values.
+        let unsupported = Data(#"{"id":16,"ok":false,"code":"usage","retryable":false}"#.utf8)
+        #expect(throws: FatfishError.usage) { _ = try RPCCodec.result(RPCSyncResult.self, rpcReply: unsupported) }
+        let busy = Data(#"{"id":17,"ok":false,"code":"journal_writer_already_open","retryable":true}"#.utf8)
+        #expect(throws: FatfishError.busy) { _ = try RPCCodec.result(RPCSyncResult.self, rpcReply: busy) }
     }
 
     @Test func timestampsAreRfc3339WithOrWithoutAFraction() {

@@ -29,6 +29,8 @@ public enum RPCRequest: Hashable, Sendable {
     case note(text: String)
     /// The front window's accessibility tree, as `fatfish capture` reads it on stdin.
     case capture(window: Data)
+    /// One bounded, resumable file-feeder sync slice over `fatfish rpc`.
+    case sync(feeders: [Feeder], budgetMs: Int = 250)
 
     /// Search takes plain words, eight at most. A leading dash would read as an option in a one-shot run.
     /// Normalizes UTF-8 and strips NUL bytes so `Process.arguments` never encounters lone surrogates or NULs.
@@ -43,6 +45,7 @@ public enum RPCRequest: Hashable, Sendable {
     /// are repaired to U+FFFD rather than crashing `JSONSerialization`.
     public func line(id: Int) -> Data {
         struct Payload: Encodable {
+            let budgetMs: Int?
             let cmd: String
             let feeders: [String]?
             let id: Int
@@ -58,6 +61,7 @@ public enum RPCRequest: Hashable, Sendable {
             init(
                 cmd: String,
                 id: Int,
+                budgetMs: Int? = nil,
                 feeders: [String]? = nil,
                 ids: [String]? = nil,
                 includeItems: Bool? = nil,
@@ -68,6 +72,7 @@ public enum RPCRequest: Hashable, Sendable {
                 text: String? = nil,
                 window: String? = nil
             ) {
+                self.budgetMs = budgetMs
                 self.cmd = cmd
                 self.feeders = feeders
                 self.id = id
@@ -82,6 +87,7 @@ public enum RPCRequest: Hashable, Sendable {
             }
 
             enum CodingKeys: String, CodingKey {
+                case budgetMs = "budget_ms"
                 case cmd, feeders, id, ids
                 case includeItems = "include_items"
                 case itemId = "item_id"
@@ -115,6 +121,9 @@ public enum RPCRequest: Hashable, Sendable {
             Payload(cmd: "note", id: id, text: text)
         case .capture(let window):
             Payload(cmd: "capture", id: id, window: String(decoding: window, as: UTF8.self))
+        case .sync(let feeders, let budgetMs):
+            // `rpc` parses canonical feeder IDs (`Feeder::parse` in src/ids.rs), matching `rawValue`.
+            Payload(cmd: "sync", id: id, budgetMs: budgetMs, feeders: feeders.map(\.rawValue))
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -124,7 +133,78 @@ public enum RPCRequest: Hashable, Sendable {
     }
 }
 
+public struct RPCSyncResult: Decodable, Hashable, Sendable {
+    public let stored: Int
+    public let duplicates: Int
+    public let tombstoned: Int
+    public let skippedSecrets: Int
+    public let rejected: Int
+    public let complete: Bool
+    public let dirtyFiles: Int
+    public let scannedFiles: Int
+
+    public init(
+        stored: Int = 0,
+        duplicates: Int = 0,
+        tombstoned: Int = 0,
+        skippedSecrets: Int = 0,
+        rejected: Int = 0,
+        complete: Bool = true,
+        dirtyFiles: Int = 0,
+        scannedFiles: Int = 0
+    ) {
+        self.stored = stored
+        self.duplicates = duplicates
+        self.tombstoned = tombstoned
+        self.skippedSecrets = skippedSecrets
+        self.rejected = rejected
+        self.complete = complete
+        self.dirtyFiles = dirtyFiles
+        self.scannedFiles = scannedFiles
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case stored
+        case duplicates
+        case tombstoned
+        case skippedSecrets
+        case skipped_secrets
+        case rejected
+        case complete
+        case dirtyFiles
+        case dirty_files
+        case scannedFiles
+        case scanned_files
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        stored = try container.decode(Int.self, forKey: .stored)
+        complete = try container.decode(Bool.self, forKey: .complete)
+        duplicates = try container.decodeIfPresent(Int.self, forKey: .duplicates) ?? 0
+        tombstoned = try container.decodeIfPresent(Int.self, forKey: .tombstoned) ?? 0
+        skippedSecrets =
+            try container.decodeIfPresent(Int.self, forKey: .skippedSecrets)
+            ?? (try container.decodeIfPresent(Int.self, forKey: .skipped_secrets))
+            ?? 0
+        rejected = try container.decodeIfPresent(Int.self, forKey: .rejected) ?? 0
+        dirtyFiles =
+            try container.decodeIfPresent(Int.self, forKey: .dirtyFiles)
+            ?? (try container.decodeIfPresent(Int.self, forKey: .dirty_files))
+            ?? 0
+        scannedFiles =
+            try container.decodeIfPresent(Int.self, forKey: .scannedFiles)
+            ?? (try container.decodeIfPresent(Int.self, forKey: .scanned_files))
+            ?? 0
+    }
+}
+
 public enum RPCCodec {
+    /// One `fatfish rpc` `"sync"` request line: `{"budget_ms":250,"cmd":"sync","feeders":[...],"id":12}\n`.
+    public static func syncRequest(id: Int, feeders: [Feeder], budgetMs: Int = 250) -> Data {
+        RPCRequest.sync(feeders: feeders, budgetMs: budgetMs).line(id: id)
+    }
+
     /// The request a `fatfish rpc` reply line answers, or nil if none is named.
     public static func replyID(_ line: Data) -> Int? {
         struct IDOnly: Decodable { let id: Int }
