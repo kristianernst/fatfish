@@ -29,6 +29,34 @@ use crate::journal::Journal;
 use crate::storage::host::random_uuid;
 use crate::storage::{Cell, Param};
 
+pub const VISIBLE_SCREEN_TEXT_HEADING: &str = "## Visible screen text";
+
+/// Splits a stored `ax_diff` column into `(ax_only, ocr_text)` where `ocr_text` is the
+/// `## Visible screen text` section folded by `PipeRecorder` (or `None` when absent/empty).
+pub fn split_ax_and_ocr(ax_diff: &str) -> (&str, Option<&str>) {
+    const SEP: &str = "\n\n## Visible screen text\n";
+    const PREFIX: &str = "## Visible screen text\n";
+    if let Some((ax, ocr)) = ax_diff.rsplit_once(SEP) {
+        let ocr_trimmed = ocr.trim();
+        let ocr_opt = (!ocr_trimmed.is_empty()).then_some(ocr_trimmed);
+        return (ax.trim(), ocr_opt);
+    }
+    if let Some(ocr) = ax_diff.strip_prefix(PREFIX) {
+        let ocr_trimmed = ocr.trim();
+        let ocr_opt = (!ocr_trimmed.is_empty()).then_some(ocr_trimmed);
+        return ("", ocr_opt);
+    }
+    if ax_diff.trim() == VISIBLE_SCREEN_TEXT_HEADING {
+        return ("", None);
+    }
+    (ax_diff.trim(), None)
+}
+
+/// Extracts the `## Visible screen text` OCR body from a stored `ax_diff` column, if non-empty.
+pub fn extract_ocr_text(ax_diff: &str) -> Option<&str> {
+    split_ax_and_ocr(ax_diff).1
+}
+
 #[derive(Clone, Debug)]
 pub struct CommitOptions {
     pub target_frames: usize,
@@ -290,7 +318,12 @@ fn screen_commit_inputs(
         }
     }
     for n in notes {
-        if contains_secret_anywhere(&[&n.text]) {
+        if contains_secret_anywhere(&[&n.text])
+            || matches!(
+                crate::appshot::ocr::scan_text_for_secrets(&n.text),
+                Err(r) if r.code == "secret_detected"
+            )
+        {
             return Err("secret_detected".into());
         }
     }
@@ -331,6 +364,9 @@ fn prepare_keyframes(
         if contains_secret_anywhere(&[&f.window_title, &f.url, &f.ax_diff, &f.app]) {
             return Err("secret_detected".into());
         }
+        if let Some(ocr) = extract_ocr_text(&f.ax_diff) {
+            crate::appshot::ocr::scan_text_for_secrets(ocr).map_err(|r| r.code.to_owned())?;
+        }
         let raw_png = store.frame_png(seq, false)?.ok_or("missing_frame_png")?;
         let (nw, nh, scaled_png) = if let Some((w, h)) = png_ihdr_dims(&raw_png)
             && w.max(h) <= COLD_MAX_LONG_EDGE
@@ -370,11 +406,29 @@ fn prepare_keyframes(
         if !f.url.is_empty() {
             note_text.push_str(&format!("\nURL: {}", f.url));
         }
-        if !f.ax_diff.is_empty() {
-            note_text.push_str(&format!("\nDiff: {}", f.ax_diff));
+        let (ax_only, ocr_text) = split_ax_and_ocr(&f.ax_diff);
+        if !ax_only.is_empty() {
+            note_text.push_str(&format!("\nDiff: {ax_only}"));
+        }
+        if let Some(ocr) = ocr_text {
+            note_text.push_str("\n\n");
+            note_text.push_str(VISIBLE_SCREEN_TEXT_HEADING);
+            note_text.push('\n');
+            note_text.push_str(ocr);
         }
         if contains_secret_anywhere(&[&caption, &note_text]) {
             return Err("secret_detected".into());
+        }
+        const MAX_NOTE_BYTES: usize = 32 * 1024;
+        if note_text.len() > MAX_NOTE_BYTES {
+            let mut end = MAX_NOTE_BYTES;
+            while !note_text.is_char_boundary(end) {
+                end -= 1;
+            }
+            note_text.truncate(end);
+            if contains_secret_anywhere(&[&note_text]) {
+                return Err("secret_detected".into());
+            }
         }
         let locator = if !f.app.is_empty() {
             Some(sanitize_locator(&f.app))

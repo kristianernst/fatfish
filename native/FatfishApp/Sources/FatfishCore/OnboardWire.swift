@@ -51,6 +51,7 @@ public enum OnboardWireMessage: Hashable, Sendable {
         public var png: Data
         public var axDiff = ""
         public var axDelta = 0.0
+        public var ocrText: String?
         public var forceKeep = false
         public var userPinned = false
 
@@ -125,6 +126,9 @@ public enum OnboardWireMessage: Hashable, Sendable {
             wire.pngB64 = frame.png.base64EncodedString()
             wire.axDiff = Self.clean(frame.axDiff)
             wire.axDelta = frame.axDelta == 0 ? nil : frame.axDelta
+            wire.ocrText = frame.ocrText.flatMap(Self.clean).flatMap {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+            }
             wire.forceKeep = frame.forceKeep ? true : nil
             wire.userPinned = frame.userPinned ? true : nil
             return wire
@@ -198,6 +202,7 @@ public enum OnboardWireMessage: Hashable, Sendable {
         var pngB64: String?
         var axDiff: String?
         var axDelta: Double?
+        var ocrText: String?
         var forceKeep: Bool?
         var userPinned: Bool?
         var kind: String?
@@ -223,6 +228,7 @@ public enum OnboardWireMessage: Hashable, Sendable {
             case pngB64 = "png_b64"
             case axDiff = "ax_diff"
             case axDelta = "ax_delta"
+            case ocrText = "ocr_text"
             case forceKeep = "force_keep"
             case userPinned = "user_pinned"
             case startMs = "start_ms"

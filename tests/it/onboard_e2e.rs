@@ -786,3 +786,200 @@ None.
     );
     assert_eq!(code, 64);
 }
+
+#[test]
+fn onboard_keyframe_ocr_e2e_inspect_secret_drop_and_compact() {
+    let home = CliHome::new("ocr-e2e");
+    let (code, _, err) = home.run(&["init", "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = home.run(&["source", "enable", "notes"], "");
+    assert_eq!(code, 0, "{err}");
+
+    let (code, _, err) = home.run(
+        &[
+            "onboard",
+            "start",
+            "--slug",
+            "ocr-checkout",
+            "--mode",
+            "walkthrough",
+            "--repo",
+            home.0.to_str().unwrap(),
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let (code, out) = home.run_in_tty(&["session", "start", "--duration", "15m", "--json"], "");
+    assert_eq!(code, 0, "{out}");
+
+    let f1 = synthetic_png_b64(41);
+    let f2 = synthetic_png_b64(82);
+    let f3 = synthetic_png_b64(123);
+    let f4 = synthetic_png_b64(164);
+    let pipe_stream = [
+        // Clean keyframe with visible screen text + icon-glyph junk.
+        json!({
+            "type": "frame",
+            "ts_ms": 1_000,
+            "trigger": "click",
+            "app": "Figma",
+            "bundle": "com.figma.Desktop",
+            "window_title": "Checkout Spec",
+            "png_b64": f1,
+            "ocr_text": "8Z:tL\nD B <>\nKeep Apple Pay above the card form\nExpress wallet badge #1E2430",
+            "force_keep": true,
+            "user_pinned": true,
+        }),
+        // Keyframe whose ONLY secret is wrapped across lines in `ocr_text` -> ENTIRE frame dropped!
+        json!({
+            "type": "frame",
+            "ts_ms": 2_000,
+            "trigger": "click",
+            "app": "Terminal",
+            "bundle": "com.apple.Terminal",
+            "window_title": "deploy-logs",
+            "png_b64": f2,
+            "ocr_text": "API key\nsk-proj-AbCdEf\nGhIjKlMnOpQrStUvWx012345",
+            "force_keep": true,
+        }),
+        // Frame with junk-only `ocr_text` -> no empty `## Visible screen text` heading, no `ocr_text` in frames --json.
+        json!({
+            "type": "frame",
+            "ts_ms": 3_000,
+            "trigger": "visual",
+            "app": "Cursor",
+            "bundle": "com.todesktop.230313mzl4w4u92",
+            "window_title": "junk.rs",
+            "png_b64": f3,
+            "ocr_text": "8Z:tL\nD B <>",
+            "force_keep": false,
+        }),
+        // Frame without `ocr_text` -> backward compatible.
+        json!({
+            "type": "frame",
+            "ts_ms": 4_000,
+            "trigger": "visual",
+            "app": "Cursor",
+            "bundle": "com.todesktop.230313mzl4w4u92",
+            "window_title": "plain.rs",
+            "png_b64": f4,
+            "force_keep": false,
+        }),
+        json!({"type": "stop", "ts_ms": 6_000}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let (code, out, err) = home.run(
+        &[
+            "onboard",
+            "record",
+            "--slug",
+            "ocr-checkout",
+            "--holdback-ms",
+            "0",
+            "--json",
+        ],
+        &pipe_stream,
+    );
+    assert_eq!(code, 0, "{err}");
+    let rec: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(rec["stats"]["secret_drops"], 1);
+    assert_eq!(rec["stats"]["frames_accepted"], 3);
+
+    // `fatfish onboard frames --slug ocr-checkout --json` exposes `ocr_text` on OCR keyframes
+    // and leaves junk-only / non-OCR frames clean with no empty heading.
+    let (code, out, err) = home.run(
+        &["onboard", "frames", "--slug", "ocr-checkout", "--json"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let inspected: Value = serde_json::from_str(out.trim()).unwrap();
+    let frames = inspected["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 3);
+    assert!(
+        frames.iter().all(|f| f["window_title"] != "deploy-logs"),
+        "secret OCR frame must never appear in frames --json: {frames:?}"
+    );
+
+    let figma = frames
+        .iter()
+        .find(|f| f["window_title"] == "Checkout Spec")
+        .unwrap();
+    assert_eq!(
+        figma["ocr_text"],
+        "Keep Apple Pay above the card form\nExpress wallet badge #1E2430"
+    );
+    assert_eq!(
+        figma["ax_diff"],
+        "## Visible screen text\nKeep Apple Pay above the card form\nExpress wallet badge #1E2430"
+    );
+
+    let junk = frames
+        .iter()
+        .find(|f| f["window_title"] == "junk.rs")
+        .unwrap();
+    assert!(junk["ocr_text"].is_null());
+    assert_eq!(junk["ax_diff"], "");
+
+    let plain = frames
+        .iter()
+        .find(|f| f["window_title"] == "plain.rs")
+        .unwrap();
+    assert!(plain["ocr_text"].is_null());
+    assert_eq!(plain["ax_diff"], "");
+
+    // Write brief, confirm via PTY, and verify compacted keyframe OCR is recallable via `fatfish context`.
+    let brief_md = "\
+## Goal
+Keep Apple Pay button order intact in checkout.
+
+## Why
+Design spec calls out express wallet placement.
+
+## Decisions
+Preserve button hierarchy.
+
+## Constraints
+Do not touch card input tokenization.
+
+## Open questions
+None.
+
+## Anchors
+- repo:checkout
+- app:Figma
+";
+    let (code, _, err) = home.run(
+        &[
+            "onboard",
+            "brief",
+            "--slug",
+            "ocr-checkout",
+            "--stdin",
+            "--json",
+        ],
+        brief_md,
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let (code, out) = home.run_in_tty(
+        &["onboard", "confirm", "--slug", "ocr-checkout", "--json"],
+        "yes\n",
+    );
+    assert_eq!(code, 0, "{out}");
+    let conf = last_json_line(&out);
+    assert_eq!(conf["receipt"]["hot_shredded"], true);
+
+    let (code, ctx_out, err) = home.run(&["context", "Express wallet badge #1E2430"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        ctx_out.contains("Express wallet badge #1E2430")
+            || ctx_out.contains("[note onboard:ocr-checkout]"),
+        "compacted keyframe OCR must be discoverable via fatfish context: {ctx_out}"
+    );
+}

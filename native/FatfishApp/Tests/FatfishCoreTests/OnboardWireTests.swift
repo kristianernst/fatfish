@@ -27,16 +27,54 @@ private let png = SyntheticOnboardData.pixel
         frame.dirtyRect = .init(x: 1, y: 2, width: 30, height: 40)
         frame.axDiff = "+ button"
         frame.axDelta = 0.25
+        frame.ocrText = "Keep Apple Pay above the card form"
         frame.forceKeep = true
         frame.userPinned = true
         let line = try #require(OnboardWireMessage.frame(frame).line())
         let object = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
         #expect(Set(object.keys) == [
             "type", "ts_ms", "trigger", "app", "bundle", "window_title", "url", "cursor_x", "cursor_y", "dirty_rect", "png_b64", "ax_diff",
-            "ax_delta", "force_keep", "user_pinned",
+            "ax_delta", "ocr_text", "force_keep", "user_pinned",
         ])
         #expect(object["dirty_rect"] as? [String: Int] == ["x": 1, "y": 2, "width": 30, "height": 40])
         #expect(object["url"] as? String == "https://example.org/a/b")
+        #expect(object["ocr_text"] as? String == "Keep Apple Pay above the card form")
+    }
+
+    @Test func frameOCRTextRoundTripsAndOmitsNilOrEmpty() throws {
+        // Omitted when nil, empty, whitespace-only, or NUL-only.
+        for empty in [nil, "", "   \n\t  ", "\0"] {
+            var frame = OnboardWireMessage.Frame(tsMs: 3000, png: png)
+            frame.ocrText = empty
+            let line = try #require(OnboardWireMessage.frame(frame).line())
+            let object = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            #expect(object["ocr_text"] == nil)
+        }
+
+        // Encoded cleanly with newlines preserved and NULs stripped when present.
+        var keyframe = OnboardWireMessage.Frame(tsMs: 4000, png: png)
+        keyframe.forceKeep = true
+        keyframe.ocrText = "Keep Apple Pay\0\nPrimary CTA #1E2430"
+        let line = try #require(OnboardWireMessage.frame(keyframe).line())
+        let decoded = try JSONDecoder().decode(DecodedWireFrame.self, from: line)
+        #expect(decoded.type == "frame")
+        #expect(decoded.tsMs == 4000)
+        #expect(decoded.forceKeep == true)
+        #expect(decoded.ocrText == "Keep Apple Pay\nPrimary CTA #1E2430")
+    }
+
+    private struct DecodedWireFrame: Decodable {
+        let type: String
+        let tsMs: Int64
+        let forceKeep: Bool?
+        let ocrText: String?
+
+        enum CodingKeys: String, CodingKey {
+            case type
+            case tsMs = "ts_ms"
+            case forceKeep = "force_keep"
+            case ocrText = "ocr_text"
+        }
     }
 
     @Test func theOtherMessagesAreSpelledAsTheRecorderReadsThem() {

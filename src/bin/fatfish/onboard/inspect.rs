@@ -8,14 +8,34 @@ use std::time::Duration;
 
 use fatfish::clock::MonotonicClock;
 use fatfish::engine::{Paths, Reader, Reads};
-use fatfish::onboard::compact::{MAX_BRIEF_BYTES, show_committed_session};
-use fatfish::onboard::hot::{HotStore, VIEW_TTL_SECS, export_view_png, sweep_stale_views};
+use fatfish::onboard::compact::{MAX_BRIEF_BYTES, extract_ocr_text, show_committed_session};
+use fatfish::onboard::hot::{
+    HotFrameRow, HotStore, VIEW_TTL_SECS, export_view_png, sweep_stale_views,
+};
 use fatfish::onboard::segment::{group_utterances, segment_and_align};
 use fatfish::onboard::{contains_secret_anywhere, now_wall_ms};
+use serde::Serialize;
 use serde_json::json;
 use zeroize::Zeroizing;
 
 use super::{CmdFail, SubArgs, emit_json, require_slug, say};
+
+#[derive(Serialize)]
+struct FrameInspectView<'a> {
+    #[serde(flatten)]
+    frame: &'a HotFrameRow,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ocr_text: Option<&'a str>,
+}
+
+impl<'a> FrameInspectView<'a> {
+    fn from_row(frame: &'a HotFrameRow) -> Self {
+        Self {
+            ocr_text: extract_ocr_text(&frame.ax_diff),
+            frame,
+        }
+    }
+}
 
 fn optional_scene(args: &SubArgs) -> Result<Option<i64>, CmdFail> {
     args.one("--scene")
@@ -246,12 +266,14 @@ pub(super) fn scene(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
         .notes(Some(n))
         .map_err(|e| CmdFail::blocked("internal", e))?;
     if args.json {
+        let frames_json: Vec<FrameInspectView<'_>> =
+            frames.iter().map(FrameInspectView::from_row).collect();
         emit_json(&json!({
             "v": 1,
             "ok": true,
             "slug": slug,
             "scene": scene,
-            "frames": frames,
+            "frames": frames_json,
             "events": events,
             "transcript_words": words,
             "notes": notes,
@@ -295,7 +317,9 @@ pub(super) fn frames(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, 
         .frames(scene_id, 0)
         .map_err(|e| CmdFail::blocked("internal", e))?;
     if args.json {
-        emit_json(&json!({ "v": 1, "ok": true, "slug": slug, "frames": frames }))?;
+        let frames_json: Vec<FrameInspectView<'_>> =
+            frames.iter().map(FrameInspectView::from_row).collect();
+        emit_json(&json!({ "v": 1, "ok": true, "slug": slug, "frames": frames_json }))?;
     } else {
         for f in &frames {
             say(&format!(
@@ -369,7 +393,7 @@ pub(super) fn frame(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
             "v": 1,
             "ok": true,
             "slug": slug,
-            "frame": frame,
+            "frame": FrameInspectView::from_row(&frame),
             "agent_cited": true,
             "crop": crop,
             "exported_path": exported_path,

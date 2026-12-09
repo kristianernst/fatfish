@@ -1872,3 +1872,330 @@ None.
     let err = commit_to_journal(&mut engine, &root, store, CommitOptions::default()).unwrap_err();
     assert_eq!(err, "excluded_window_refused");
 }
+
+#[test]
+fn keyframe_ocr_folds_filters_junk_gates_secrets_and_compacts_cleanly() {
+    use super::compact::{extract_ocr_text, split_ax_and_ocr};
+
+    let home = ScratchHome::new("onboard-ocr");
+    let clock = Rc::new(ManualClock::new(1_791_446_400_000_000_000));
+    Engine::init(&home.paths, clock.clone(), Duration::ZERO).unwrap();
+    let mut engine = Engine::open(&home.paths, clock.clone(), Duration::ZERO).unwrap();
+    engine.set_source(Feeder::Note, Ask::Enable).unwrap();
+    let key = crate::engine::read_key_bytes(&home.paths).unwrap();
+    let root = onboard_root(&home.paths).unwrap();
+
+    let uuid = random_uuid().unwrap();
+    let store = HotStore::create(
+        &root,
+        &key,
+        &HotMeta {
+            session_uuid: uuid.clone(),
+            slug: "ocr-walkthrough".to_owned(),
+            mode: "walkthrough".to_owned(),
+            status: "active".to_owned(),
+            created_at_ms: 1_791_446_400_000,
+            hold_until_ms: None,
+            repo_root: "/workspace/checkout".to_owned(),
+            initial_guess_json: "{}".to_owned(),
+            draft_brief_md: String::new(),
+            stopped_at_ms: None,
+        },
+    )
+    .unwrap();
+
+    let (_, png1) = make_small_png(128, 96, 11);
+    let (_, png2) = make_small_png(128, 96, 77);
+    let (_, png3) = make_small_png(128, 96, 143);
+    let (_, png4) = make_small_png(128, 96, 199);
+    let (_, png5) = make_small_png(128, 96, 231);
+    let b1 = base64_encode(&png1);
+    let b2 = base64_encode(&png2);
+    let b3 = base64_encode(&png3);
+    let b4 = base64_encode(&png4);
+    let b5 = base64_encode(&png5);
+
+    let stream = [
+        // 1. Keyframe with clean OCR mixed with icon-glyph junk -> junk filtered, folded under heading.
+        json!({
+            "type": "frame",
+            "ts_ms": 1_791_446_401_000i64,
+            "trigger": "click",
+            "app": "Figma",
+            "bundle": "com.figma.Desktop",
+            "window_title": "Checkout Flow",
+            "png_b64": b1,
+            "ocr_text": "8Z:tL\nD B <>\nKeep Apple Pay above the card form\n10:42\nPrimary CTA #1E2430",
+            "force_keep": true,
+            "user_pinned": true,
+        }),
+        // 2. Keyframe whose ONLY secret is a wrapped secret below a label in `ocr_text` -> ENTIRE frame dropped!
+        json!({
+            "type": "frame",
+            "ts_ms": 1_791_446_402_000i64,
+            "trigger": "click",
+            "app": "Terminal",
+            "bundle": "com.apple.Terminal",
+            "window_title": "clean-shell",
+            "png_b64": b2,
+            "ocr_text": "API key\nsk-proj-AbCdEf\nGhIjKlMnOpQrStUvWx012345",
+            "force_keep": true,
+        }),
+        // 3. Keyframe with BOTH `ax_diff` and `ocr_text` -> covered line deduplicated, unique OCR folded cleanly.
+        json!({
+            "type": "frame",
+            "ts_ms": 1_791_446_403_000i64,
+            "trigger": "click",
+            "app": "Cursor",
+            "bundle": "com.todesktop.230313mzl4w4u92",
+            "window_title": "checkout.rs",
+            "png_b64": b3,
+            "ax_diff": "Ship the lens table today?",
+            "ocr_text": "Ship the lens table today?\nD B <>\nCheckout retry budget equals 3",
+            "force_keep": true,
+            "user_pinned": true,
+        }),
+        // 4. Frame with junk-only `ocr_text` -> no empty `## Visible screen text` heading!
+        json!({
+            "type": "frame",
+            "ts_ms": 1_791_446_404_000i64,
+            "trigger": "visual",
+            "app": "Cursor",
+            "bundle": "com.todesktop.230313mzl4w4u92",
+            "window_title": "junk-only.rs",
+            "png_b64": b4,
+            "ocr_text": "8Z:tL\nD B <>\n10:42",
+            "force_keep": false,
+        }),
+        // 5. Frame with omitted `ocr_text` -> backward-compatible clean `ax_diff`.
+        json!({
+            "type": "frame",
+            "ts_ms": 1_791_446_405_000i64,
+            "trigger": "visual",
+            "app": "Cursor",
+            "bundle": "com.todesktop.230313mzl4w4u92",
+            "window_title": "plain.rs",
+            "png_b64": b5,
+            "force_keep": false,
+        }),
+        json!({"type": "stop", "ts_ms": 1_791_446_410_000i64}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let mut rec = PipeRecorder::new(&store, 0);
+    let stats = rec.run_stream(Cursor::new(stream.as_bytes())).unwrap();
+    assert_eq!(
+        stats.secret_drops, 1,
+        "wrapped OCR secret must drop entire frame"
+    );
+    assert_eq!(stats.frames_accepted, 4);
+
+    let frames = store.frames(None, 0).unwrap();
+    assert_eq!(frames.len(), 4);
+    assert!(
+        frames.iter().all(|f| f.window_title != "clean-shell"),
+        "frame with secret in ocr_text must have zero rows and zero pixels stored"
+    );
+
+    // Frame 1: pure OCR folded into ax_diff without icon-glyph junk.
+    let f1 = frames
+        .iter()
+        .find(|f| f.window_title == "Checkout Flow")
+        .unwrap();
+    assert_eq!(
+        f1.ax_diff,
+        "## Visible screen text\nKeep Apple Pay above the card form\nPrimary CTA #1E2430"
+    );
+    assert_eq!(
+        extract_ocr_text(&f1.ax_diff),
+        Some("Keep Apple Pay above the card form\nPrimary CTA #1E2430")
+    );
+    assert_eq!(
+        split_ax_and_ocr(&f1.ax_diff),
+        (
+            "",
+            Some("Keep Apple Pay above the card form\nPrimary CTA #1E2430")
+        )
+    );
+
+    // Frame 3: AX + OCR combined cleanly with AX-covered line deduplicated.
+    let f3 = frames
+        .iter()
+        .find(|f| f.window_title == "checkout.rs")
+        .unwrap();
+    assert_eq!(
+        f3.ax_diff,
+        "Ship the lens table today?\n\n## Visible screen text\nCheckout retry budget equals 3"
+    );
+    assert_eq!(
+        split_ax_and_ocr(&f3.ax_diff),
+        (
+            "Ship the lens table today?",
+            Some("Checkout retry budget equals 3")
+        )
+    );
+
+    // Frame 4 (junk-only) and Frame 5 (no ocr_text): clean ax_diff, zero empty heading.
+    let f4 = frames
+        .iter()
+        .find(|f| f.window_title == "junk-only.rs")
+        .unwrap();
+    assert!(f4.ax_diff.is_empty());
+    assert_eq!(extract_ocr_text(&f4.ax_diff), None);
+
+    let f5 = frames
+        .iter()
+        .find(|f| f.window_title == "plain.rs")
+        .unwrap();
+    assert!(f5.ax_diff.is_empty());
+    assert_eq!(extract_ocr_text(&f5.ax_diff), None);
+
+    // Commit to cold journal and verify `## Visible screen text` flows cleanly into compacted notes
+    // and surfaces via `Reader::context`.
+    let brief = "\
+## Goal
+Keep Apple Pay button order intact during checkout refresh.
+
+## Why
+Design walkthrough clarified CTA hierarchy.
+
+## Decisions
+Preserve primary CTA placement and retry budget.
+
+## Constraints
+Do not touch payment webhook signing.
+
+## Open questions
+None.
+
+## Anchors
+- repo:checkout
+- app:Figma
+";
+    store.set_draft_brief(brief).unwrap();
+    let receipt = commit_to_journal(
+        &mut engine,
+        &root,
+        store,
+        CommitOptions {
+            target_frames: 16,
+            hold_24h: false,
+            now_ms: Some(1_791_446_420_000),
+        },
+    )
+    .unwrap();
+    assert!(receipt.frames_committed >= 2);
+    drop(engine);
+
+    let reader = Reader::open(&home.paths, clock, Duration::ZERO).unwrap();
+    let ws = crate::ids::WorkspaceId::parse("agents").unwrap();
+    let frame_note_id = match reader
+        .journal()
+        .db()
+        .scalar(
+            "SELECT item_id FROM session_frames WHERE session_id=?1 AND seq=?2",
+            &[
+                crate::storage::Param::Text(&uuid),
+                crate::storage::Param::Integer(f1.seq),
+            ],
+        )
+        .unwrap()
+    {
+        crate::storage::Cell::Text(id) => id,
+        other => panic!("expected frame item_id, got {other:?}"),
+    };
+    let rec = reader.journal().item(&ws, &frame_note_id).unwrap().unwrap();
+    let note_body = rec.text.as_deref().unwrap();
+    assert!(
+        note_body.contains(
+            "\n\n## Visible screen text\nKeep Apple Pay above the card form\nPrimary CTA #1E2430"
+        ),
+        "compacted keyframe note must preserve ## Visible screen text cleanly: {note_body}"
+    );
+    assert!(
+        !note_body.contains("Diff: ## Visible screen text"),
+        "must not prefix ## Visible screen text with Diff: {note_body}"
+    );
+    assert!(!note_body.contains("8Z:tL"));
+    assert!(!note_body.contains("D B <>"));
+
+    // Querying by a phrase that ONLY existed in keyframe OCR surfaces the compacted keyframe & brief!
+    let ctx = reader
+        .context("Primary CTA #1E2430", &Brief::default())
+        .unwrap();
+    assert!(
+        ctx.contains("Primary CTA #1E2430") || ctx.contains("[note onboard:ocr-walkthrough]"),
+        "OCR text folded into compacted keyframe note must be recallable via context: {ctx}"
+    );
+}
+
+#[test]
+fn compactor_defense_in_depth_rejects_wrapped_secret_in_hot_ax_diff_ocr() {
+    let home = ScratchHome::new("ocr-compact-secret");
+    let clock = Rc::new(ManualClock::new(1_791_446_400_000_000_000));
+    Engine::init(&home.paths, clock.clone(), Duration::ZERO).unwrap();
+    let mut engine = Engine::open(&home.paths, clock, Duration::ZERO).unwrap();
+    engine.set_source(Feeder::Note, Ask::Enable).unwrap();
+    let key = crate::engine::read_key_bytes(&home.paths).unwrap();
+    let root = onboard_root(&home.paths).unwrap();
+
+    let uuid = random_uuid().unwrap();
+    let store = HotStore::create(
+        &root,
+        &key,
+        &HotMeta {
+            session_uuid: uuid,
+            slug: "ocr-secret-defense".to_owned(),
+            mode: "walkthrough".to_owned(),
+            status: "stopped".to_owned(),
+            created_at_ms: 1_000,
+            hold_until_ms: None,
+            repo_root: "/tmp/r".to_owned(),
+            initial_guess_json: "{}".to_owned(),
+            draft_brief_md: "\
+## Goal
+Defense in depth check.
+## Why
+Verify compactor catches wrapped OCR secrets.
+## Decisions
+Scan folded OCR in prepare_keyframes.
+## Constraints
+None.
+## Open questions
+None.
+## Anchors
+- repo:r
+"
+            .to_owned(),
+            stopped_at_ms: Some(5_000),
+        },
+    )
+    .unwrap();
+    let (rgba, png) = make_small_png(64, 48, 21);
+    let sig = compute_signature(&rgba, 64, 48);
+    store
+        .insert_frame(&HotFrameInsert {
+            ts_ms: 2_000,
+            trigger: "click",
+            app: "Terminal",
+            bundle: "com.apple.Terminal",
+            window_title: "shell",
+            url: "",
+            cursor_x: None,
+            cursor_y: None,
+            dirty_rect_json: "{}",
+            width: 64,
+            height: 48,
+            png_bytes: &png,
+            crop_png_bytes: None,
+            signature: &sig,
+            ax_diff: "## Visible screen text\nAPI key\nsk-proj-AbCdEf\nGhIjKlMnOpQrStUvWx012345",
+            user_pinned: true,
+        })
+        .unwrap();
+    let err = commit_to_journal(&mut engine, &root, store, CommitOptions::default()).unwrap_err();
+    assert_eq!(err, "secret_detected");
+}
