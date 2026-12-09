@@ -91,6 +91,51 @@ expect_fail "headless-menu-no-nsapp" "$tmp/flaky-menu"
 printf '_ = NSApplication.shared\nmenu.performActionForItem(at: 0)\n' >"$tmp/flaky-menu/native/FatfishApp/Tests/AppKitTests/MenuTests.swift"
 expect_ok "headless-menu-with-nsapp" "$tmp/flaky-menu"
 
+# Version-sync guard: synced versions pass, 0.0.0 sentinel in AppModel.swift passes, any drift fails.
+cp -R "$tmp/clean" "$tmp/ver-ok"
+mkdir -p "$tmp/ver-ok/walker" \
+  "$tmp/ver-ok/plugins/fatfish/.claude-plugin" \
+  "$tmp/ver-ok/plugins/fatfish/.codex-plugin"
+printf '[package]\nname = "fatfish"\nversion = "0.2.4"\n' >"$tmp/ver-ok/Cargo.toml"
+printf '[package]\nname = "fatfish-walker"\nversion = "0.2.4"\n' >"$tmp/ver-ok/walker/Cargo.toml"
+printf 'settings:\n  base:\n    MARKETING_VERSION: "0.2.4"\n' >"$tmp/ver-ok/native/FatfishApp/project.yml"
+printf '{"name":"fatfish","version":"0.2.4"}\n' >"$tmp/ver-ok/plugins/fatfish/.claude-plugin/plugin.json"
+printf '{"name":"fatfish","version":"0.2.4"}\n' >"$tmp/ver-ok/plugins/fatfish/.codex-plugin/plugin.json"
+printf 'let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.4"\nlet v = AppVersion(parsing: raw) ?? AppVersion(major: 0, minor: 2, patch: 4)!\n' \
+  >"$tmp/ver-ok/native/FatfishApp/App/AppModel.swift"
+expect_ok "version-sync-ok" "$tmp/ver-ok"
+
+cp -R "$tmp/ver-ok" "$tmp/ver-sentinel"
+printf 'let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"\nlet v = AppVersion(parsing: raw) ?? AppVersion(major: 0, minor: 0, patch: 0)!\n' \
+  >"$tmp/ver-sentinel/native/FatfishApp/App/AppModel.swift"
+expect_ok "version-sync-appmodel-zero-sentinel" "$tmp/ver-sentinel"
+
+cp -R "$tmp/ver-ok" "$tmp/ver-drift-walker"
+printf '[package]\nname = "fatfish-walker"\nversion = "0.2.3"\n' >"$tmp/ver-drift-walker/walker/Cargo.toml"
+expect_fail "version-drift-walker" "$tmp/ver-drift-walker"
+
+cp -R "$tmp/ver-ok" "$tmp/ver-drift-project"
+printf 'settings:\n  base:\n    MARKETING_VERSION: "0.2.3"\n' >"$tmp/ver-drift-project/native/FatfishApp/project.yml"
+expect_fail "version-drift-project-yml" "$tmp/ver-drift-project"
+
+cp -R "$tmp/ver-ok" "$tmp/ver-drift-claude-plugin"
+printf '{"name":"fatfish","version":"0.2.3"}\n' >"$tmp/ver-drift-claude-plugin/plugins/fatfish/.claude-plugin/plugin.json"
+expect_fail "version-drift-claude-plugin" "$tmp/ver-drift-claude-plugin"
+
+cp -R "$tmp/ver-ok" "$tmp/ver-drift-codex-plugin"
+printf '{"name":"fatfish","version":"0.2.3"}\n' >"$tmp/ver-drift-codex-plugin/plugins/fatfish/.codex-plugin/plugin.json"
+expect_fail "version-drift-codex-plugin" "$tmp/ver-drift-codex-plugin"
+
+cp -R "$tmp/ver-ok" "$tmp/ver-drift-appmodel-str"
+printf 'let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.3"\n' \
+  >"$tmp/ver-drift-appmodel-str/native/FatfishApp/App/AppModel.swift"
+expect_fail "version-drift-appmodel-string" "$tmp/ver-drift-appmodel-str"
+
+cp -R "$tmp/ver-ok" "$tmp/ver-drift-appmodel-ctor"
+printf 'let v = AppVersion(major: 0, minor: 2, patch: 3)!\n' \
+  >"$tmp/ver-drift-appmodel-ctor/native/FatfishApp/App/AppModel.swift"
+expect_fail "version-drift-appmodel-ctor" "$tmp/ver-drift-appmodel-ctor"
+
 # Real repo passes.
 expect_ok "real-repo" "$PWD"
 echo "test-hygiene: ok"

@@ -50,14 +50,34 @@ fn core_window_exclusion_covers_password_managers_auth_prompts_and_private_windo
         ("com.roboform.desktop", "RoboForm", "Vault"),
         ("com.apple.CoreAuthUI", "CoreAuthUI", "Prompt"),
         ("io.trezor.suite", "Trezor Suite", "Wallet"),
+        ("com.strongboxsafe.strongbox", "Strongbox", "Vault"),
+        ("com.strongboxsafe.mac.pro", "Helper", "Main"),
+        ("com.mstarke.macpass", "MacPass", "Vault"),
+        ("org.example.strongbox.viewer", "Viewer", "Main"),
+        ("org.example.macpass.helper", "Helper", "Main"),
         ("org.fatfish.app", "fatfish", "Timeline"),
+        ("sh.fatfish.inspector", "Fatfish Inspector", "Debug"),
+        // Auth prompt titles aligned with WindowExclusion.swift.
+        ("com.apple.Finder", "Finder", "Unlock Login Keychain"),
+        (
+            "com.apple.installer",
+            "Installer",
+            "Installer wants to make changes",
+        ),
+        ("com.apple.Safari", "Safari", "Touch ID"),
+        ("com.apple.Terminal", "Terminal", "Enter your password"),
+        ("com.apple.Terminal", "Terminal", "Enter passphrase for key"),
         // App-name-only check when bundle_id is empty or generic.
         ("", "1Password", "Main"),
         ("", "Passwords", "All Passwords"),
         ("", "Wallet", "Cards"),
+        ("", "Strongbox", "Passwords"),
+        ("", "MacPass", "Passwords.kdbx"),
         ("org.unknown.Wrapper", "1Password 8", "Vault"),
         ("org.unknown.Wrapper", "Keychain Access", "Login"),
         ("org.unknown.Wrapper", "Ledger Live 2.8", "Portfolio"),
+        ("org.unknown.Wrapper", "Strongbox Pro", "Vault"),
+        ("org.unknown.Wrapper", "MacPass 0.8", "Vault"),
     ];
     for (bundle, app, title) in excluded_app_cases {
         assert_eq!(
@@ -87,6 +107,42 @@ fn core_window_exclusion_covers_password_managers_auth_prompts_and_private_windo
         ("microsoft-edge", "Microsoft Edge", "Docs [InPrivate]"),
         ("epiphany", "Web", "Docs — Privat vindue"),
         ("", "Firefox", "Page - Private"),
+        // Explicit private markers across any app.
+        ("org.unknown.Browser", "Browser", "New Incognito Tab"),
+        ("org.unknown.Browser", "Browser", "Docs [Incognito]"),
+        // Modern macOS browsers + browser-scoped private/Tor markers.
+        (
+            "com.apple.SafariTechnologyPreview",
+            "Safari Technology Preview",
+            "Search — Private",
+        ),
+        (
+            "org.mozilla.firefoxdeveloperedition",
+            "Firefox Developer Edition",
+            "Docs — Private — Firefox Developer Edition",
+        ),
+        ("org.mozilla.nightly", "Firefox Nightly", "New Private Tab"),
+        (
+            "com.duckduckgo.macos.browser",
+            "DuckDuckGo",
+            "Page - Private - DuckDuckGo",
+        ),
+        (
+            "net.mullvad.mullvadbrowser",
+            "Mullvad Browser",
+            "Search [Private]",
+        ),
+        ("company.thebrowser.dia", "Dia", "New Private Window"),
+        ("company.thebrowser.dia", "Dia", "Docs - Private"),
+        ("com.brave.Browser", "Brave", "New Tor Window"),
+        ("com.kagi.kagimacos", "Orion", "Docs (Private) - Orion"),
+        // App-name-only browser detection for browser-scoped private markers.
+        ("", "Firefox Developer Edition", "Page - Private"),
+        ("", "Safari Technology Preview", "Page — Private"),
+        ("", "Orion", "Docs [Private]"),
+        ("", "DuckDuckGo", "New Private Tab"),
+        ("", "Mullvad Browser", "Page - Private - Mullvad"),
+        ("", "Dia", "Page — Private — Dia"),
     ];
     for (bundle, app, title) in private_window_cases {
         assert_eq!(
@@ -110,6 +166,22 @@ fn core_window_exclusion_covers_password_managers_auth_prompts_and_private_windo
             "org.mozilla.firefox",
             "Firefox",
             "Release notes — Mozilla Firefox",
+        ),
+        ("company.thebrowser.dia", "Dia", "Release notes — Dia"),
+        (
+            "com.duckduckgo.macos.browser",
+            "DuckDuckGo",
+            "Private repo — GitHub",
+        ),
+        (
+            "com.microsoft.VSCode",
+            "VS Code",
+            "notes - private - draft.md",
+        ),
+        (
+            "com.apple.Terminal",
+            "Terminal",
+            "tor window manager docs — zsh",
         ),
     ];
     for (bundle, app, title) in allowed_cases {

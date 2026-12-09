@@ -182,6 +182,96 @@ PY
   fi
 fi
 
+# 7. Version-sync guard across Cargo.toml, walker/Cargo.toml, project.yml, plugin
+# manifests, and any non-0.0.0 semver fallback in AppModel.swift.
+if [ -f Cargo.toml ]; then
+  if ! python3 - <<'PY'
+import json, os, re, sys
+
+def cargo_package_version(path):
+    in_pkg = False
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("["):
+                in_pkg = (line == "[package]")
+                continue
+            if in_pkg:
+                m = re.match(r'^version\s*=\s*"([^"]+)"$', line)
+                if m:
+                    return m.group(1)
+    return None
+
+errors = []
+root_ver = cargo_package_version("Cargo.toml")
+if not root_ver:
+    errors.append("  Cargo.toml: missing [package] version")
+else:
+    if os.path.isfile("walker/Cargo.toml"):
+        wver = cargo_package_version("walker/Cargo.toml")
+        if wver != root_ver:
+            errors.append(f"  walker/Cargo.toml: version {wver!r} != Cargo.toml {root_ver!r}")
+
+    proj_path = "native/FatfishApp/project.yml"
+    if os.path.isfile(proj_path):
+        proj_txt = open(proj_path, "r", encoding="utf-8", errors="replace").read()
+        m = re.search(r'^\s*MARKETING_VERSION\s*:\s*["\']?([^\s"\'#]+)["\']?', proj_txt, re.M)
+        mver = m.group(1) if m else None
+        if mver != root_ver:
+            errors.append(f"  {proj_path}: MARKETING_VERSION {mver!r} != Cargo.toml {root_ver!r}")
+
+    for manifest in (
+        "plugins/fatfish/.claude-plugin/plugin.json",
+        "plugins/fatfish/.codex-plugin/plugin.json",
+    ):
+        if os.path.isfile(manifest):
+            try:
+                data = json.load(open(manifest, "r", encoding="utf-8"))
+                pver = data.get("version")
+            except Exception as exc:
+                errors.append(f"  {manifest}: invalid JSON ({exc})")
+                continue
+            if pver != root_ver:
+                errors.append(f"  {manifest}: version {pver!r} != Cargo.toml {root_ver!r}")
+
+    app_model = "native/FatfishApp/App/AppModel.swift"
+    if os.path.isfile(app_model):
+        semver_str_re = re.compile(r'"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)"')
+        app_ver_ctor_re = re.compile(
+            r'AppVersion\s*\(\s*major\s*:\s*(\d+)\s*,\s*minor\s*:\s*(\d+)\s*,\s*patch\s*:\s*(\d+)\s*\)'
+        )
+        with open(app_model, "r", encoding="utf-8", errors="replace") as f:
+            for lineno, raw in enumerate(f, 1):
+                code = raw.split("//", 1)[0]
+                if not code.strip():
+                    continue
+                for m in app_ver_ctor_re.finditer(code):
+                    ver = f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
+                    if ver != "0.0.0" and ver != root_ver:
+                        errors.append(
+                            f"  {app_model}:{lineno}: AppVersion fallback {ver!r} != Cargo.toml {root_ver!r} (use 0.0.0 sentinel or match Cargo.toml)"
+                        )
+                if any(tok in code for tok in ("??", "Version", "CFBundleShortVersionString")):
+                    for m in semver_str_re.finditer(code):
+                        ver = m.group(1)
+                        if ver != "0.0.0" and ver != root_ver:
+                            errors.append(
+                                f"  {app_model}:{lineno}: semver fallback {ver!r} != Cargo.toml {root_ver!r} (use 0.0.0 sentinel or match Cargo.toml)"
+                            )
+
+if errors:
+    print("hygiene: FAIL version sync mismatch:", file=sys.stderr)
+    for e in errors:
+        print(e, file=sys.stderr)
+    sys.exit(1)
+PY
+  then
+    fails=$((fails + 1))
+  fi
+fi
+
 if [ "$fails" -ne 0 ]; then
   echo "hygiene: $fails check(s) failed" >&2
   exit 1

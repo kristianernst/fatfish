@@ -41,6 +41,7 @@ pub struct RingEntry {
 
 /// Computes the retention utility $U(i)$ for entry `idx` among currently surviving items
 /// sorted chronologically. Returns `f64::INFINITY` for pinned items.
+#[cfg(test)]
 pub fn retention_utility(entries: &[RingEntry], alive: &[bool], idx: usize, now_secs: f64) -> f64 {
     utility_at(entries.len(), |i| &entries[i], alive, idx, now_secs)
 }
@@ -91,6 +92,7 @@ fn utility_with_neighbors(
     WEIGHT_RECENCY * recency + WEIGHT_SPACING * spacing + WEIGHT_NOVELTY * novelty
 }
 
+#[cfg(test)]
 fn utility_at<'a>(
     len: usize,
     entry_at: impl Fn(usize) -> &'a RingEntry,
