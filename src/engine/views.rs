@@ -18,15 +18,10 @@ pub const BACKUP_EXCLUDE_XATTR: &str = "com.apple.metadata:com_apple_backup_excl
 pub const BACKUP_EXCLUDE_VALUE: [u8; 61] = *b"bplist00\x5f\x10\x11com.apple.backupd\x08\
     \0\0\0\0\0\0\x01\x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x1c";
 
-/// Applies Time Machine exclusion xattr on macOS (best effort, no-op on other OSes).
-pub(crate) fn exclude_from_backup_path(path: &Path) {
-    exclude_from_backup(path);
-}
-
 /// Keeps a path out of Time Machine, best effort: a failure leaves the path where it is.
 /// Linux has no standard backup flag.
 #[cfg(target_os = "macos")]
-pub(super) fn exclude_from_backup(path: &Path) {
+pub(crate) fn exclude_from_backup(path: &Path) {
     use std::os::unix::ffi::OsStrExt;
     let (Ok(cpath), Ok(name)) = (
         std::ffi::CString::new(path.as_os_str().as_bytes()),
@@ -49,7 +44,7 @@ pub(super) fn exclude_from_backup(path: &Path) {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn exclude_from_backup(_path: &Path) {}
+pub(crate) fn exclude_from_backup(_path: &Path) {}
 
 /// Materializes a retained image to `out_path` or default owner-only `0700`
 /// `<views_dir>/<id>.<ext>` atomically (`0600`, `O_NOFOLLOW | O_EXCL`, Time-Machine excluded).
@@ -164,6 +159,10 @@ fn verify_reusable_cache_view(dest: &Path, bytes: &[u8]) -> Result<(), Error> {
 /// Writes an image view file atomically (`0600` + `O_NOFOLLOW | O_EXCL` temp + `hard_link`),
 /// refusing symlinks and never clobbering existing files blindly. Sets the Time Machine
 /// exclusion xattr on macOS before publish.
+///
+/// Transient default-cache views (`!explicit_out`) skip `sync_all()` barriers because callers
+/// typically unlink them shortly after reading; explicit `--out` writes (`explicit_out`) keep
+/// both file and parent-directory `sync_all()` durability barriers.
 pub(super) fn write_view_atomically(
     dest: &Path,
     bytes: &[u8],
@@ -208,7 +207,13 @@ pub(super) fn write_view_atomically(
         .map_err(|_| Error::of("internal"))?;
     let written = file
         .write_all(bytes)
-        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            if explicit_out {
+                sync_file(&file)
+            } else {
+                Ok(())
+            }
+        })
         .map(|()| exclude_from_backup(&tmp))
         .and_then(|()| fs::hard_link(&tmp, dest));
     let _ = fs::remove_file(&tmp);
@@ -223,8 +228,22 @@ pub(super) fn write_view_atomically(
         Err(_) => return Err(Error::of("internal")),
     }
     exclude_from_backup(dest);
-    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    if explicit_out {
+        let _ = fs::File::open(dir).and_then(|d| sync_dir(&d));
+    }
     Ok(())
+}
+
+fn sync_file(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    test_sync_counts::record_file_sync();
+    file.sync_all()
+}
+
+fn sync_dir(dir: &fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    test_sync_counts::record_dir_sync();
+    dir.sync_all()
 }
 
 pub(super) fn surface_one_hop_onboard_briefs(
@@ -341,5 +360,183 @@ pub(super) fn cleanup_forgotten_onboard_views(journal: &Journal, selector: &Sele
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test_sync_counts {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FILE_SYNCS: Cell<usize> = const { Cell::new(0) };
+        static DIR_SYNCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn reset() {
+        FILE_SYNCS.with(|c| c.set(0));
+        DIR_SYNCS.with(|c| c.set(0));
+    }
+
+    pub(super) fn record_file_sync() {
+        FILE_SYNCS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn record_dir_sync() {
+        DIR_SYNCS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn counts() -> (usize, usize) {
+        (FILE_SYNCS.with(Cell::get), DIR_SYNCS.with(Cell::get))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::host::{TempDir, random_uuid};
+
+    #[cfg(target_os = "macos")]
+    fn has_backup_exclusion_xattr(path: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let cname = std::ffi::CString::new(BACKUP_EXCLUDE_XATTR).unwrap();
+        let mut buf = [0u8; 64];
+        // SAFETY: valid NUL-terminated C strings and output buffer.
+        let n = unsafe {
+            libc::getxattr(
+                cpath.as_ptr(),
+                cname.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        n as usize == BACKUP_EXCLUDE_VALUE.len()
+            && buf[..BACKUP_EXCLUDE_VALUE.len()] == BACKUP_EXCLUDE_VALUE
+    }
+
+    #[test]
+    fn transient_cache_view_skips_fsync_while_explicit_out_syncs_file_and_dir() {
+        let root = TempDir(
+            std::env::temp_dir().join(format!("fatfish-view-sync-{}", random_uuid().unwrap())),
+        );
+        let views_dir = root.0.join("cache").join("views");
+        ensure_private_views_dir(&views_dir).unwrap();
+        let payload = b"RIFF....WEBPVP8 synthetic-view-bytes";
+
+        // Default transient cache write (`explicit_out = false`): zero fsyncs, 0600, atomic.
+        test_sync_counts::reset();
+        let cache_dest = views_dir.join("item-1.webp");
+        write_view_atomically(&cache_dest, payload, false).unwrap();
+        assert_eq!(test_sync_counts::counts(), (0, 0));
+        assert_eq!(fs::read(&cache_dest).unwrap(), payload);
+        assert_eq!(
+            fs::symlink_metadata(&cache_dest).unwrap().mode() & 0o777,
+            0o600
+        );
+        #[cfg(target_os = "macos")]
+        assert!(has_backup_exclusion_xattr(&cache_dest));
+        // Re-using an identical default cache view succeeds with zero fsyncs.
+        write_view_atomically(&cache_dest, payload, false).unwrap();
+        assert_eq!(test_sync_counts::counts(), (0, 0));
+        // No leftover `.fatfish-view.*` temp files.
+        let leftovers: Vec<_> = fs::read_dir(&views_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".fatfish-view.")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        // Explicit `--out` write (`explicit_out = true`): keeps BOTH file and parent-dir fsyncs.
+        test_sync_counts::reset();
+        let out_dest = root.0.join("exported.webp");
+        write_view_atomically(&out_dest, payload, true).unwrap();
+        assert_eq!(test_sync_counts::counts(), (1, 1));
+        assert_eq!(fs::read(&out_dest).unwrap(), payload);
+        assert_eq!(
+            fs::symlink_metadata(&out_dest).unwrap().mode() & 0o777,
+            0o600
+        );
+        #[cfg(target_os = "macos")]
+        assert!(has_backup_exclusion_xattr(&out_dest));
+
+        // Explicit `--out` still refuses overwriting an existing file without extra fsyncs.
+        test_sync_counts::reset();
+        let err = write_view_atomically(&out_dest, payload, true).unwrap_err();
+        assert_eq!(err.code, "view_exists");
+        assert_eq!(test_sync_counts::counts(), (0, 0));
+    }
+
+    #[test]
+    fn materialize_image_skips_fsync_for_default_views_dir_and_syncs_explicit_out() {
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        use zeroize::Zeroizing;
+
+        use super::super::{AppshotStore, Engine, Paths};
+        use crate::appshot::{APPSHOT_WEBP_PROJECTION, PreparedAppshot, webp::synthetic_webp_vp8l};
+        use crate::clock::ManualClock;
+
+        let root = TempDir(
+            std::env::temp_dir().join(format!("fatfish-mat-sync-{}", random_uuid().unwrap())),
+        );
+        let paths = Paths::under(&root.0).unwrap();
+        let clock: Rc<dyn crate::clock::WallClock> =
+            Rc::new(ManualClock::new(1_790_812_800_000_000_000));
+        Engine::init(&paths, clock.clone(), Duration::ZERO).unwrap();
+        let mut engine = Engine::open(&paths, clock, Duration::ZERO).unwrap();
+        engine.set_window_images(true).unwrap();
+
+        let webp = synthetic_webp_vp8l(64, 48);
+        let appshot = PreparedAppshot {
+            locator: "SyntheticApp".into(),
+            reference: Some("mat-sync-1".into()),
+            text: Zeroizing::new("Synthetic window capture for view sync test".into()),
+            mime_type: "image/webp",
+            projection_version: APPSHOT_WEBP_PROJECTION,
+            image_bytes: Zeroizing::new(webp.clone()),
+            original_width: 64,
+            original_height: 48,
+            stored_width: 64,
+            stored_height: 48,
+            pixels_per_unit: 1.0,
+            opaque_masks: Vec::new(),
+            tiled_dhash: None,
+            pinned: false,
+        };
+        let AppshotStore::Paired(id) = engine.store_appshot(&appshot, false).unwrap() else {
+            panic!("expected paired appshot");
+        };
+
+        // Default cache view (`out_path = None`): zero fsyncs.
+        test_sync_counts::reset();
+        let cached = engine.materialize_image(&id, &paths.views, None).unwrap();
+        assert_eq!(test_sync_counts::counts(), (0, 0));
+        assert_eq!(cached.path, paths.views.join(format!("{id}.webp")));
+        assert_eq!(fs::read(&cached.path).unwrap(), webp);
+        assert_eq!(
+            fs::symlink_metadata(&cached.path).unwrap().mode() & 0o777,
+            0o600
+        );
+
+        // Explicit `--out` (`out_path = Some(...)`): durable file + parent-dir fsyncs.
+        test_sync_counts::reset();
+        let out_file = root.0.join("user-export.webp");
+        let exported = engine
+            .materialize_image(&id, &paths.views, Some(&out_file))
+            .unwrap();
+        assert_eq!(test_sync_counts::counts(), (1, 1));
+        assert_eq!(exported.path, out_file);
+        assert_eq!(fs::read(&exported.path).unwrap(), webp);
+        assert_eq!(
+            fs::symlink_metadata(&exported.path).unwrap().mode() & 0o777,
+            0o600
+        );
     }
 }

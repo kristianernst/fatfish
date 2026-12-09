@@ -23,7 +23,7 @@ use keyfile::{
 pub use lens::Window;
 pub use moments::{Moment, group_moments_with_images};
 pub use status::{Continuity, Gap, Health, Source, State};
-pub(crate) use views::exclude_from_backup_path;
+pub(crate) use views::exclude_from_backup as exclude_from_backup_path;
 pub use views::{BACKUP_EXCLUDE_VALUE, BACKUP_EXCLUDE_XATTR};
 use views::{cleanup_forgotten_onboard_views, exclude_from_backup, surface_one_hop_onboard_briefs};
 
