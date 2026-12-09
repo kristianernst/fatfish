@@ -263,6 +263,7 @@ impl Cli {
         let mut buf = Zeroizing::new(Vec::new());
         let mut embed = BackgroundEmbed::default();
         let mut reader_cache = ReaderCache::new();
+        let mut hook_cache = feed_git::GlobalHookCache::new();
         let max_bytes = usize::try_from(MAX_INPUT_BYTES).unwrap_or(usize::MAX);
         loop {
             embed.reap(self);
@@ -303,7 +304,8 @@ impl Cli {
                 }
             };
             let id = SensitiveValue(req.0.get("id").cloned().unwrap_or(Value::Null));
-            let reply = self.dispatch_rpc(&req.0, wait, &mut embed, &mut reader_cache);
+            let reply =
+                self.dispatch_rpc(&req.0, wait, &mut embed, &mut reader_cache, &mut hook_cache);
             drop(req);
             write_reply(&mut stdout, &id.0, reply)?;
         }
@@ -318,6 +320,7 @@ impl Cli {
         wait: Duration,
         embed: &mut BackgroundEmbed,
         reader_cache: &mut ReaderCache,
+        hook_cache: &mut feed_git::GlobalHookCache,
     ) -> Result<SensitiveValue, Error> {
         let paths = self.paths.as_ref().expect("rpc paths");
         let clock = Rc::new(MonotonicClock::default());
@@ -328,7 +331,7 @@ impl Cli {
         match cmd {
             "status" => {
                 let health = reader_cache.with_reader(paths, clock, wait, |r| r.status())?;
-                let hook = feed_git::global_hook_installed(paths);
+                let hook = hook_cache.is_installed(paths);
                 serde_json::to_value(status::payload(&health, &local_offset, hook))
                     .map(SensitiveValue)
                     .map_err(|_| Error::of("internal"))
@@ -683,6 +686,7 @@ mod tests {
         };
         let mut embed = BackgroundEmbed::default();
         let mut reader_cache = ReaderCache::new();
+        let mut hook_cache = feed_git::GlobalHookCache::new();
         let mut spawned_pids: Vec<i32> = Vec::new();
 
         for i in 0..20usize {
@@ -694,7 +698,13 @@ mod tests {
                 "ref": format!("rpc-z-{i}")
             });
             let reply = cli
-                .dispatch_rpc(&req, Duration::from_secs(5), &mut embed, &mut reader_cache)
+                .dispatch_rpc(
+                    &req,
+                    Duration::from_secs(5),
+                    &mut embed,
+                    &mut reader_cache,
+                    &mut hook_cache,
+                )
                 .unwrap();
             assert_eq!(reply.0["status"], "ok");
             if let Some(child) = embed.backfill.as_ref() {
