@@ -1,7 +1,7 @@
 import Foundation
 
 /// Layer-1 pre-capture exclusions enforced before walking Accessibility on macOS,
-/// aligned with `src/appshot/redact.rs` and `walker/src/image.rs`.
+/// aligned with `src/appshot/redact.rs`.
 public enum WindowExclusion {
     public enum Reason: Equatable, Sendable {
         case excludedApp
@@ -144,6 +144,7 @@ public enum WindowExclusion {
         "org.mozilla.firefoxdeveloperedition",
         "com.microsoft.edgemac",
         "company.thebrowser.browser",
+        "company.thebrowser.dia",
         "com.kagi.kagimacos",
         "com.vivaldi.vivaldi",
         "com.operasoftware.opera",
@@ -170,6 +171,7 @@ public enum WindowExclusion {
         "vivaldi",
         "opera",
         "arc",
+        "dia",
         "zen",
         "zen browser",
         "orion",

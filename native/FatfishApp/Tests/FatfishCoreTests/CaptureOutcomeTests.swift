@@ -131,6 +131,10 @@ import Testing
         #expect(WindowExclusion.checkWindowTitle("Unlock your vault") == .excludedApp)
         #expect(WindowExclusion.checkWindowTitle("Sign in with passkey") == .excludedApp)
         #expect(WindowExclusion.checkWindowTitle("Release notes — Safari", bundleID: "com.apple.Safari") == nil)
+        #expect(WindowExclusion.isBrowserBundle("company.thebrowser.dia"))
+        #expect(WindowExclusion.isBrowser(bundleID: nil, appName: "Dia"))
+        #expect(WindowExclusion.checkWindowTitle("Docs - Private", bundleID: "company.thebrowser.dia") == .privateWindow)
+        #expect(WindowExclusion.checkWindowTitle("Docs (Private)", bundleID: nil, appName: "Dia") == .privateWindow)
         #expect(WindowExclusion.isExcludedApp(bundleID: "com.apple.systempreferences.security.extension", appName: "Privacy"))
     }
 }

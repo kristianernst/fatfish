@@ -255,7 +255,7 @@ final class OnboardModel {
             } catch {
                 guard isActive(generation) else { return }
                 // Surface non-secret `say` failures while keeping the person's typed sentence in the draft.
-                notice = OnboardNotice(error: error, command: "fatfish onboard start")
+                notice = OnboardNotice(error: error, command: "fatfish onboard say")
             }
         }
     }
