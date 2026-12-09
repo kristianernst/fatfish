@@ -20,7 +20,8 @@ use time::OffsetDateTime;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
-    Cli, Fail, MAX_INPUT_BYTES, Ordered, V1, feed_git, hold_code, local_offset, show_item, status,
+    Cli, Fail, MAX_INPUT_BYTES, Ordered, V1, feed, feed_git, hold_code, local_offset, show_item,
+    status,
 };
 
 /// JSON value whose string/key buffers are scrubbed on drop so plaintext never lingers across
@@ -264,6 +265,7 @@ impl Cli {
         let mut embed = BackgroundEmbed::default();
         let mut reader_cache = ReaderCache::new();
         let mut hook_cache = feed_git::GlobalHookCache::new();
+        let mut sync_cache = feed::sync::SyncSessionCache::new();
         let max_bytes = usize::try_from(MAX_INPUT_BYTES).unwrap_or(usize::MAX);
         loop {
             embed.reap(self);
@@ -304,8 +306,14 @@ impl Cli {
                 }
             };
             let id = SensitiveValue(req.0.get("id").cloned().unwrap_or(Value::Null));
-            let reply =
-                self.dispatch_rpc(&req.0, wait, &mut embed, &mut reader_cache, &mut hook_cache);
+            let reply = self.dispatch_rpc(
+                &req.0,
+                wait,
+                &mut embed,
+                &mut reader_cache,
+                &mut hook_cache,
+                &mut sync_cache,
+            );
             drop(req);
             write_reply(&mut stdout, &id.0, reply)?;
         }
@@ -321,6 +329,7 @@ impl Cli {
         embed: &mut BackgroundEmbed,
         reader_cache: &mut ReaderCache,
         hook_cache: &mut feed_git::GlobalHookCache,
+        sync_cache: &mut feed::sync::SyncSessionCache,
     ) -> Result<SensitiveValue, Error> {
         let paths = self.paths.as_ref().expect("rpc paths");
         let clock = Rc::new(MonotonicClock::default());
@@ -474,6 +483,41 @@ impl Cli {
                     embed.schedule(self);
                 }
                 Ok(status_value(&status))
+            }
+            "sync" => {
+                let budget_ms = match req.get("budget_ms") {
+                    None | Some(Value::Null) => feed::sync::DEFAULT_BUDGET_MS,
+                    Some(v) => v
+                        .as_u64()
+                        .ok_or_else(|| Error::of("usage"))?
+                        .clamp(feed::sync::MIN_BUDGET_MS, feed::sync::MAX_BUDGET_MS),
+                };
+                let no_cache = opt_bool(req, "no_cache")?;
+                let feeders = match req.get("feeders") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let arr = v.as_array().ok_or_else(|| Error::of("usage"))?;
+                        let mut list = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let name = item.as_str().ok_or_else(|| Error::of("usage"))?;
+                            list.push(Feeder::parse(name).ok_or_else(|| Error::of("usage"))?);
+                        }
+                        Some(list)
+                    }
+                };
+                let opts = feed::sync::SyncOptions {
+                    feeders,
+                    budget_ms,
+                    no_cache,
+                };
+                let report =
+                    feed::sync::run_sync(paths, wait, &opts, Some(sync_cache), Some(reader_cache))?;
+                if report.stored > 0 {
+                    embed.schedule(self);
+                }
+                serde_json::to_value(report)
+                    .map(SensitiveValue)
+                    .map_err(|_| Error::of("internal"))
             }
             _ => Err(Error::of("usage")),
         }
@@ -687,6 +731,7 @@ mod tests {
         let mut embed = BackgroundEmbed::default();
         let mut reader_cache = ReaderCache::new();
         let mut hook_cache = feed_git::GlobalHookCache::new();
+        let mut sync_cache = feed::sync::SyncSessionCache::new();
         let mut spawned_pids: Vec<i32> = Vec::new();
 
         for i in 0..20usize {
@@ -704,6 +749,7 @@ mod tests {
                     &mut embed,
                     &mut reader_cache,
                     &mut hook_cache,
+                    &mut sync_cache,
                 )
                 .unwrap();
             assert_eq!(reply.0["status"], "ok");

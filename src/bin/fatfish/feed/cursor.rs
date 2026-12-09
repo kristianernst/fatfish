@@ -2,7 +2,8 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::fs;
+use std::fs::File;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -14,7 +15,16 @@ use time::{
 };
 use zeroize::Zeroizing;
 
-use super::{DAYS, MAX_TEXT, OptStr, SkipCounts, clean, cut, home, utc_second};
+#[cfg(test)]
+use super::SkipCounts;
+use super::cache::{CacheEntry, CacheKey, FLAG_FUTURE, SLOT_CURSOR};
+use super::jsonl::{
+    DirListingCache, FileStat, JsonlReader, list_dir, lstat_regular, open_regular_nofollow,
+};
+use super::{
+    DAYS, MAX_TEXT, OptStr, ParseCounts, check_window, clean, cut, home, push_line, utc_second,
+    window_start,
+};
 use crate::{Cli, Fail};
 
 /// Harness-injected `<user_query>` prefixes (CursorDump parser.rs INJECTED_QUERY_PREFIXES,
@@ -702,55 +712,58 @@ fn cursor_prompt(entry: &CursorLine<'_>) -> CursorPromptOutcome {
 /// `file_birth` is present and older than the window skip every prompt as
 /// `old session`. When birth is young or unavailable, keep the prior carry /
 /// mtime behaviour.
-fn cursor_lines(
-    bytes: &[u8],
+fn parse_cursor_raw_line(
+    raw: &[u8],
+    prompts: &mut Vec<(CursorPrompt, bool)>,
+    counts: &mut ParseCounts,
+) {
+    if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        return;
+    }
+    let Ok(entry) = serde_json::from_slice::<CursorLine<'_>>(raw) else {
+        counts.skip.unknown_shape += 1;
+        return;
+    };
+    match cursor_prompt(&entry) {
+        CursorPromptOutcome::Prompt(mut prompt) => {
+            let mut bad_time = false;
+            match &entry.timestamp {
+                TimestampField::Absent => {}
+                TimestampField::Str(s) => match OffsetDateTime::parse(s, &Rfc3339) {
+                    Ok(at) => {
+                        if prompt.own_at.is_none() {
+                            prompt.own_at = Some(at);
+                        }
+                    }
+                    Err(_) => bad_time = true,
+                },
+                TimestampField::InvalidType => bad_time = true,
+            }
+            prompts.push((prompt, bad_time));
+        }
+        CursorPromptOutcome::SkipQuiet => {}
+        CursorPromptOutcome::UnknownRole => counts.skip.unknown_role += 1,
+        CursorPromptOutcome::UnknownShape => counts.skip.unknown_shape += 1,
+    }
+}
+
+fn finalize_cursor_prompts(
+    prompts: Vec<(CursorPrompt, bool)>,
     session_id: &str,
     locator: &str,
     file_mtime: OffsetDateTime,
     file_birth: Option<OffsetDateTime>,
     now: OffsetDateTime,
-) -> (Vec<Line>, usize, SkipCounts) {
-    let since = now - time::Duration::days(DAYS);
-    let (mut secret, mut skip) = (0, SkipCounts::default());
-    let mut prompts: Vec<(CursorPrompt, bool)> = Vec::new();
-    for raw in bytes.split(|b| *b == b'\n') {
-        if raw.iter().all(|b| b.is_ascii_whitespace()) {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_slice::<CursorLine<'_>>(raw) else {
-            skip.unknown_shape += 1;
-            continue;
-        };
-        match cursor_prompt(&entry) {
-            CursorPromptOutcome::Prompt(mut prompt) => {
-                let mut bad_time = false;
-                match &entry.timestamp {
-                    TimestampField::Absent => {}
-                    TimestampField::Str(s) => match OffsetDateTime::parse(s, &Rfc3339) {
-                        Ok(at) => {
-                            if prompt.own_at.is_none() {
-                                prompt.own_at = Some(at);
-                            }
-                        }
-                        Err(_) => bad_time = true,
-                    },
-                    TimestampField::InvalidType => bad_time = true,
-                }
-                prompts.push((prompt, bad_time));
-            }
-            CursorPromptOutcome::SkipQuiet => continue,
-            CursorPromptOutcome::UnknownRole => skip.unknown_role += 1,
-            CursorPromptOutcome::UnknownShape => skip.unknown_shape += 1,
-        }
-    }
-
+    counts: &mut ParseCounts,
+) -> Vec<Line> {
+    let since = window_start(now);
     let first_parsed = prompts
         .iter()
         .find_map(|(p, bad)| if *bad { None } else { p.own_at });
     let birth_old = file_birth.is_some_and(|birth| birth <= since);
     if first_parsed.is_none() && birth_old {
-        skip.old_session += prompts.len();
-        return (Vec::new(), 0, skip);
+        counts.skip.old_session += prompts.len();
+        return Vec::new();
     }
 
     let mut lines = Vec::new();
@@ -760,7 +773,7 @@ fn cursor_lines(
     for (prompt, bad_time) in prompts {
         prompt_n += 1;
         if bad_time {
-            skip.bad_timestamp += 1;
+            counts.skip.bad_timestamp += 1;
             continue;
         }
         let at = if let Some(own) = prompt.own_at {
@@ -769,7 +782,7 @@ fn cursor_lines(
         } else if let Some(first) = first_parsed {
             // Leading untagged with an old birth: do not borrow a later tag.
             if last_parsed.is_none() && birth_old {
-                skip.old_session += 1;
+                counts.skip.old_session += 1;
                 continue;
             }
             // Before the first parsed tag: first parsed. After: last parsed before.
@@ -777,24 +790,93 @@ fn cursor_lines(
         } else {
             file_mtime
         };
-        if at <= since || at > now {
+        if !check_window(at, since, now, counts) {
             continue;
         }
         let raw_ref = format!("{session_id}:{prompt_n}");
         let captured = utc_second(at);
-        match Line::with_captured(
-            Feeder::Cursor,
-            Zeroizing::new(prompt.text),
-            Some(cut(&raw_ref, 200)),
-            locator,
-            Some(captured),
-        ) {
-            Ok(line) => lines.push(line),
-            Err(reject) if reject.code == "secret_detected" => secret += 1,
-            Err(_) => {}
-        }
+        push_line(
+            &mut lines,
+            counts,
+            Line::with_captured(
+                Feeder::Cursor,
+                Zeroizing::new(prompt.text),
+                Some(cut(&raw_ref, 200)),
+                locator,
+                Some(captured),
+            ),
+        );
     }
-    (lines, secret, skip)
+    lines
+}
+
+pub(super) struct CursorStreamResult {
+    pub lines: Vec<Line>,
+    pub counts: ParseCounts,
+}
+
+/// Streams a Cursor JSONL transcript from offset 0 over `reader`'s reused 256 KiB buffer.
+pub(super) fn parse_file(
+    reader: &mut JsonlReader,
+    file: &mut File,
+    stat: &FileStat,
+    session_id: &str,
+    locator: &str,
+    now: OffsetDateTime,
+) -> std::io::Result<CursorStreamResult> {
+    let mut prompts = Vec::new();
+    let mut counts = ParseCounts::default();
+    reader.stream_file(file, stat.size, 0, None, true, |raw| {
+        parse_cursor_raw_line(raw, &mut prompts, &mut counts);
+        ControlFlow::Continue(())
+    })?;
+    let file_mtime = stat.mtime_odt().unwrap_or(now);
+    let file_birth = stat.birth_odt();
+    let lines = finalize_cursor_prompts(
+        prompts,
+        session_id,
+        locator,
+        file_mtime,
+        file_birth,
+        now,
+        &mut counts,
+    );
+    Ok(CursorStreamResult { lines, counts })
+}
+
+#[cfg(test)]
+fn cursor_lines(
+    bytes: &[u8],
+    session_id: &str,
+    locator: &str,
+    file_mtime: OffsetDateTime,
+    file_birth: Option<OffsetDateTime>,
+    now: OffsetDateTime,
+) -> (Vec<Line>, usize, SkipCounts) {
+    let mut reader = JsonlReader::new();
+    let mut prompts = Vec::new();
+    let mut counts = ParseCounts::default();
+    let _ = reader.stream_reader(
+        std::io::Cursor::new(bytes),
+        0,
+        Some(bytes.len() as u64),
+        None,
+        true,
+        |raw| {
+            parse_cursor_raw_line(raw, &mut prompts, &mut counts);
+            ControlFlow::Continue(())
+        },
+    );
+    let lines = finalize_cursor_prompts(
+        prompts,
+        session_id,
+        locator,
+        file_mtime,
+        file_birth,
+        now,
+        &mut counts,
+    );
+    (lines, counts.secrets, counts.skip)
 }
 
 /// `$CURSOR_CONFIG_DIR`, else `~/.cursor`. Third-party readers (deja-vu) use
@@ -806,79 +888,106 @@ fn cursor_home() -> Option<PathBuf> {
     }
 }
 
-fn cursor_projects_dir() -> Option<PathBuf> {
+pub(super) fn default_root() -> Option<PathBuf> {
     Some(cursor_home()?.join("projects"))
+}
+
+#[cfg(test)]
+fn cursor_projects_dir() -> Option<PathBuf> {
+    default_root()
 }
 
 /// `*.jsonl` under each project's `agent-transcripts/`: nested
 /// `<session>/<session>.jsonl` (current) or flat `*.jsonl` (older). Never
-/// opens `subagents/`. Symlinks are skipped (no follow).
-fn cursor_files(root: &Path) -> Vec<(PathBuf, String, String)> {
-    let since = SystemTime::now() - Duration::from_secs(DAYS as u64 * 86_400);
+/// opens `subagents/`. Symlinks are skipped via `lstat` (no follow).
+pub(super) fn discover_files(
+    root: &Path,
+    mut dir_cache: Option<&mut DirListingCache>,
+    sweep_start: SystemTime,
+    use_dir_cache: bool,
+) -> Vec<(PathBuf, FileStat, String, String)> {
+    let since = sweep_start
+        .checked_sub(Duration::from_secs(DAYS as u64 * 86_400))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
     let mut files = Vec::new();
-    let Ok(projects) = fs::read_dir(root) else {
+    let Some(projects) = list_dir(root, dir_cache.as_deref_mut(), sweep_start, use_dir_cache)
+    else {
         return files;
     };
-    for project in projects.flatten() {
-        let Ok(ft) = project.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() || !ft.is_dir() {
+    for project in projects.iter() {
+        if !project.is_dir {
             continue;
         }
-        let locator = clean(&project.file_name().to_string_lossy());
-        let transcripts = project.path().join("agent-transcripts");
-        let Ok(tmeta) = fs::symlink_metadata(&transcripts) else {
+        let locator = clean(&project.name.to_string_lossy());
+        let transcripts = root.join(&project.name).join("agent-transcripts");
+        let Some(entries) = list_dir(
+            &transcripts,
+            dir_cache.as_deref_mut(),
+            sweep_start,
+            use_dir_cache,
+        ) else {
             continue;
         };
-        if tmeta.file_type().is_symlink() || !tmeta.is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&transcripts) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if ft.is_dir() {
-                let name = entry.file_name().to_string_lossy().into_owned();
+        for entry in entries.iter() {
+            let path = transcripts.join(&entry.name);
+            if entry.is_dir {
+                let name = entry.name.to_string_lossy().into_owned();
                 if name == "subagents" {
                     continue;
                 }
                 let nested = path.join(format!("{name}.jsonl"));
-                let Ok(meta) = fs::symlink_metadata(&nested) else {
+                let Some(stat) = lstat_regular(&nested) else {
                     continue;
                 };
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    continue;
+                if stat.modified_since(since) {
+                    files.push((nested, stat, name, locator.clone()));
                 }
-                let recent = meta.modified().is_ok_and(|at| at >= since);
-                if recent {
-                    files.push((nested, name, locator.clone()));
-                }
-            } else if ft.is_file() {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            } else if entry.is_file {
+                let name = entry.name.to_str().unwrap_or("");
                 if !name.ends_with(".jsonl") {
                     continue;
                 }
                 let session = name.trim_end_matches(".jsonl").to_owned();
-                let recent = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|at| at >= since);
-                if recent {
-                    files.push((path, session, locator.clone()));
+                let Some(stat) = lstat_regular(&path) else {
+                    continue;
+                };
+                if stat.modified_since(since) {
+                    files.push((path, stat, session, locator.clone()));
                 }
             }
         }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files
+}
+
+#[cfg(test)]
+fn cursor_files(root: &Path) -> Vec<(PathBuf, String, String)> {
+    discover_files(root, None, SystemTime::now(), false)
+        .into_iter()
+        .map(|(p, _, session, loc)| (p, session, loc))
+        .collect()
+}
+
+pub(super) fn build_cache_entry(
+    key: &CacheKey,
+    path_tag: [u8; 16],
+    stat: &FileStat,
+    result: &CursorStreamResult,
+) -> CacheEntry {
+    let flags = if result.counts.saw_future {
+        FLAG_FUTURE
+    } else {
+        0
+    };
+    CacheEntry {
+        path_tag,
+        stat_tag: key.stat_tag(stat),
+        offset: 0,
+        counter: 0,
+        flags,
+        tail_tag: [0u8; 8],
+    }
 }
 
 impl Cli {
@@ -889,7 +998,7 @@ impl Cli {
             "No Cursor CLI transcripts found. Pass the folder, for example ~/.cursor/projects",
             wait,
             |arg| match arg {
-                None => cursor_projects_dir(),
+                None => default_root(),
                 Some(dir) => {
                     let path = PathBuf::from(dir);
                     // Accept CURSOR_CONFIG_DIR / ~/.cursor or its projects/ folder.
@@ -900,34 +1009,41 @@ impl Cli {
                     })
                 }
             },
-            |root, now| {
-                let (mut lines, mut secret, mut skip) = (Vec::new(), 0, SkipCounts::default());
-                let system_to_odt = |st: SystemTime| {
-                    let secs = st.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
-                    OffsetDateTime::from_unix_timestamp(secs).ok()
-                };
-                for (file, session_id, locator) in cursor_files(root) {
-                    let Ok(bytes) = fs::read(&file) else {
+            |root, now, sweep_start, cache, key| {
+                let mut reader = JsonlReader::new();
+                let mut lines = Vec::new();
+                let mut counts = ParseCounts::default();
+                let mut updates = Vec::new();
+                for (path, stat, session_id, locator) in
+                    discover_files(root, None, sweep_start, false)
+                {
+                    let path_tag = key.map(|k| k.path_tag(SLOT_CURSOR, &path));
+                    let stat_tag = key.map(|k| k.stat_tag(&stat));
+                    if let (Some(c), Some(pt), Some(st)) = (cache, path_tag, stat_tag)
+                        && c.is_clean(&pt, &st, &stat, sweep_start)
+                    {
+                        continue;
+                    }
+                    let Ok((mut file, open_stat)) = open_regular_nofollow(&path) else {
                         continue;
                     };
-                    let meta = fs::metadata(&file).ok();
-                    let file_mtime = meta
-                        .as_ref()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(system_to_odt)
-                        .unwrap_or(now);
-                    // Birth time (statx btime / macOS creation): gates mtime-only sessions.
-                    let file_birth = meta
-                        .as_ref()
-                        .and_then(|m| m.created().ok())
-                        .and_then(system_to_odt);
-                    let (more, skipped, more_skip) =
-                        cursor_lines(&bytes, &session_id, &locator, file_mtime, file_birth, now);
-                    lines.extend(more);
-                    secret += skipped;
-                    skip.add(more_skip);
+                    let Ok(res) = parse_file(
+                        &mut reader,
+                        &mut file,
+                        &open_stat,
+                        &session_id,
+                        &locator,
+                        now,
+                    ) else {
+                        continue;
+                    };
+                    if let (Some(k), Some(pt)) = (key, path_tag) {
+                        updates.push(build_cache_entry(k, pt, &open_stat, &res));
+                    }
+                    lines.extend(res.lines);
+                    counts.add(res.counts);
                 }
-                (lines, secret, skip)
+                (lines, counts, updates)
             },
         )
     }
@@ -935,6 +1051,8 @@ impl Cli {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::feed::rfc3339;
     use crate::feed::test_support::{HOME_ENV, captured_rfc3339, now, refs, texts};

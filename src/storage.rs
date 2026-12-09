@@ -3,6 +3,7 @@ mod connection;
 pub(crate) mod host;
 
 pub(crate) use connection::{Cell, Connection, Param, VerifiedCipher};
+pub use host::{PrivatePathError, check_private_owner_and_mode, verify_private_dir};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::OnceLock;

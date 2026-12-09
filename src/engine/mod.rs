@@ -26,15 +26,15 @@ pub use moments::{Moment, group_moments_with_images};
 pub use secret::looks_secret;
 pub use status::{Continuity, Gap, Health, Source, State};
 pub(crate) use views::exclude_from_backup as exclude_from_backup_path;
-pub use views::{BACKUP_EXCLUDE_VALUE, BACKUP_EXCLUDE_XATTR};
-use views::{cleanup_forgotten_onboard_views, exclude_from_backup, surface_one_hop_onboard_briefs};
+pub use views::{BACKUP_EXCLUDE_VALUE, BACKUP_EXCLUDE_XATTR, exclude_from_backup};
+use views::{cleanup_forgotten_onboard_views, surface_one_hop_onboard_briefs};
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::json;
@@ -52,9 +52,11 @@ use crate::journal::{
     SYNTHETIC_DEVICE, Snapshot, StoredImage, TEXT_ENCODING, approved_text, wall_utc,
 };
 use crate::storage::StorageProbe;
-use crate::storage::host::{fill_random, random_key, random_uuid};
+use crate::storage::host::{fill_random, random_key, random_uuid, retry_busy};
 
 const WORKSPACE: &str = "agents";
+const FEED_ROOTS_KEY: &str = "feed_roots";
+const AGENT_ADAPTERS_KEY: &str = "agent_adapters";
 const MAX_LINES: usize = 500;
 const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WAIT: Duration = Duration::from_secs(60);
@@ -310,6 +312,36 @@ pub struct MaterializedImage {
     pub height: u32,
 }
 
+/// Snapshot of journal identity and monotonic progress for `feed-stat.v1` invalidation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SyncToken {
+    pub owner_id: String,
+    pub next_device_sequence: i64,
+    pub feed_epoch: u64,
+}
+
+/// Outcome of [`Engine::ingest_feed_lines`]: per-line statuses plus how many feeder lines
+/// were suppressed by active 30-day forget tombstones.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct FeedIngestReport {
+    pub statuses: Vec<Status>,
+    pub tombstoned: usize,
+}
+
+/// Revision resolution for a Markdown note section against live and tombstoned notes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NoteRevision {
+    /// Emit a new note (base ref or next revision `-2`, `-3`, ...).
+    New(String),
+    /// Latest live revision already matches the section text byte-for-byte.
+    Unchanged {
+        reference: String,
+        observation_id: String,
+    },
+    /// Candidate revision has an active 30-day forget tombstone.
+    Tombstoned(String),
+}
+
 pub struct Engine {
     journal: Journal,
     monotonic: MonotonicClock,
@@ -332,6 +364,7 @@ fn ingest_diag(line: usize, error: &Error) {
 
 enum AdmittedPlan {
     Done(Status),
+    Tombstoned,
     Write { now_ns: u64, sub_id: SubmissionId },
 }
 
@@ -470,13 +503,34 @@ impl Engine {
         if input.len() > MAX_INPUT_BYTES || lines.len() > MAX_LINES {
             return Err(Error::of("batch_too_large"));
         }
-        self.ingest_batch(lines.into_iter().map(Line::parse), input.len() as u64)
+        self.ingest_batch(
+            lines.into_iter().map(Line::parse),
+            input.len() as u64,
+            false,
+        )
+        .map(|report| report.statuses)
     }
 
     /// One result per pre-validated `Line`, in order. Enforces the same 500-line /
     /// 8 MiB batch cap, single consent read, lazy write transaction, and per-line
     /// savepoint rollback semantics as [`Self::ingest`] without a JSON round-trip.
     pub fn ingest_lines(&mut self, lines: Vec<Line>) -> Result<Vec<Status>, Error> {
+        self.ingest_lines_inner(lines, false)
+            .map(|report| report.statuses)
+    }
+
+    /// Like [`Self::ingest_lines`], but checks active 30-day forget tombstones for any
+    /// line carrying a `ref`. Tombstoned items are skipped (counted in `tombstoned` and
+    /// not emitted as failures) so forgotten feeder items stay forgotten for 30 days.
+    pub fn ingest_feed_lines(&mut self, lines: Vec<Line>) -> Result<FeedIngestReport, Error> {
+        self.ingest_lines_inner(lines, true)
+    }
+
+    fn ingest_lines_inner(
+        &mut self,
+        lines: Vec<Line>,
+        check_tombstones: bool,
+    ) -> Result<FeedIngestReport, Error> {
         let incoming = lines
             .iter()
             .map(|line| line.approx_bytes() as u64)
@@ -487,15 +541,21 @@ impl Engine {
         self.ingest_batch(
             lines.into_iter().map(|line| Ok(Ingested::Item(line))),
             incoming,
+            check_tombstones,
         )
     }
 
-    fn ingest_batch<I>(&mut self, items: I, incoming_bytes: u64) -> Result<Vec<Status>, Error>
+    fn ingest_batch<I>(
+        &mut self,
+        items: I,
+        incoming_bytes: u64,
+        check_tombstones: bool,
+    ) -> Result<FeedIngestReport, Error>
     where
         I: IntoIterator<Item = Result<Ingested, Reject>>,
     {
         let mut read_tx = false;
-        let result = self.ingest_batch_inner(items, incoming_bytes, &mut read_tx);
+        let result = self.ingest_batch_inner(items, incoming_bytes, check_tombstones, &mut read_tx);
         if read_tx {
             let _ = self.journal.db().execute("ROLLBACK", &[]);
         }
@@ -506,13 +566,15 @@ impl Engine {
         &mut self,
         items: I,
         incoming_bytes: u64,
+        check_tombstones: bool,
         read_tx: &mut bool,
-    ) -> Result<Vec<Status>, Error>
+    ) -> Result<FeedIngestReport, Error>
     where
         I: IntoIterator<Item = Result<Ingested, Reject>>,
     {
         let iter = items.into_iter();
         let mut statuses = Vec::with_capacity(iter.size_hint().0);
+        let mut tombstoned = 0usize;
         let (mut failed, mut batch) = (None, false);
         let mut consent: Option<consent::Book> = None;
         let workspace = agents();
@@ -530,9 +592,9 @@ impl Engine {
                 Ingested::Item(line) => line.feeder,
                 Ingested::Gap(feeder) => *feeder,
             };
-            // Hold one read-only DEFERRED transaction across consent + duplicate probes
-            // so 100%-duplicate batches acquire a single WAL read-mark instead of one
-            // per item, while still performing zero WAL writes or fsyncs.
+            // Hold one read-only DEFERRED transaction across consent + duplicate/tombstone probes
+            // so 100%-duplicate or tombstoned batches acquire a single WAL read-mark instead of
+            // one per item, while still performing zero WAL writes or fsyncs.
             if !batch && !*read_tx && !self.journal.batch_open() {
                 self.journal.db().execute("BEGIN DEFERRED", &[])?;
                 *read_tx = true;
@@ -547,17 +609,22 @@ impl Engine {
                 statuses.push(Status::Refused { feeder, hold });
                 continue;
             }
-            // Check captured time bounds and existing refs before lazily opening a write
-            // transaction, so refused, out-of-window, or 100%-duplicate batches execute
-            // zero SQLite write transactions and zero WAL fsyncs.
+            // Check captured time bounds and existing/tombstoned refs before lazily opening a
+            // write transaction, so refused, out-of-window, tombstoned, or 100%-duplicate batches
+            // execute zero SQLite write transactions and zero WAL fsyncs.
             let stored = match item {
                 Ingested::Item(line) => {
                     let src = match &cached_src {
                         Some((cached_feeder, src)) if *cached_feeder == line.feeder => src,
                         _ => &cached_src.insert((line.feeder, source(line.feeder))).1,
                     };
-                    match self.check_existing_admitted_in(&line, &workspace, src) {
+                    match self.check_existing_admitted_in(&line, &workspace, src, check_tombstones)
+                    {
                         Ok(AdmittedPlan::Done(status)) => Ok(status),
+                        Ok(AdmittedPlan::Tombstoned) => {
+                            tombstoned += 1;
+                            continue;
+                        }
                         Ok(AdmittedPlan::Write { now_ns, sub_id }) => {
                             if !batch {
                                 if *read_tx {
@@ -567,7 +634,17 @@ impl Engine {
                                 self.journal.begin_batch(incoming_bytes)?;
                                 batch = true;
                             }
-                            self.store_prepared(&line, &workspace, src, now_ns, sub_id)
+                            let res = self.store_prepared(&line, &workspace, src, now_ns, sub_id);
+                            if check_tombstones
+                                && matches!(res, Ok(Status::Ok(_)))
+                                && line.feeder == Feeder::Note
+                                && let Some(reference) = line.reference()
+                                && reference.starts_with("md:")
+                            {
+                                let (base, rev) = context::split_revision(reference);
+                                self.journal.record_md_head_in_tx(src, base, rev)?;
+                            }
+                            res
                         }
                         Err(error) if !batch => return Err(error),
                         Err(error) => Err(error),
@@ -607,7 +684,13 @@ impl Engine {
         if batch {
             self.journal.commit_batch()?;
         }
-        failed.map_or(Ok(statuses), Err)
+        failed.map_or(
+            Ok(FeedIngestReport {
+                statuses,
+                tombstoned,
+            }),
+            Err,
+        )
     }
 
     /// Stores one line under its ref's keyed id, so a stored ref is a `dup`. A `captured`
@@ -646,6 +729,7 @@ impl Engine {
         line: &Line,
         workspace: &WorkspaceId,
         src: &SourceId,
+        check_tombstones: bool,
     ) -> Result<AdmittedPlan, Error> {
         let now_ns = self.journal.wall_now_ns();
         let now = OffsetDateTime::from_unix_timestamp_nanos(now_ns.into())
@@ -663,19 +747,27 @@ impl Engine {
                 field: Some(("captured", issue)),
             })));
         }
-        match self.resolve_submission_id(workspace, src, line.feeder, line.item.reference())? {
-            Ok(sub_id) => Ok(AdmittedPlan::Write { now_ns, sub_id }),
-            Err(dup) => Ok(AdmittedPlan::Done(dup)),
+        match self.resolve_submission_id(
+            workspace,
+            src,
+            line.feeder,
+            line.item.reference(),
+            check_tombstones,
+        )? {
+            ResolveId::Write(sub_id) => Ok(AdmittedPlan::Write { now_ns, sub_id }),
+            ResolveId::Dup(dup) => Ok(AdmittedPlan::Done(dup)),
+            ResolveId::Tombstoned => Ok(AdmittedPlan::Tombstoned),
         }
     }
 
     fn store_admitted(&mut self, line: &Line) -> Result<Status, Error> {
         let (workspace, src) = (agents(), source(line.feeder));
-        match self.check_existing_admitted_in(line, &workspace, &src)? {
+        match self.check_existing_admitted_in(line, &workspace, &src, false)? {
             AdmittedPlan::Write { now_ns, sub_id } => {
                 self.store_prepared(line, &workspace, &src, now_ns, sub_id)
             }
             AdmittedPlan::Done(status) => Ok(status),
+            AdmittedPlan::Tombstoned => unreachable!("store_admitted disables tombstone check"),
         }
     }
 
@@ -725,19 +817,23 @@ impl Engine {
         src: &SourceId,
         feeder: Feeder,
         reference: Option<&str>,
-    ) -> Result<Result<SubmissionId, Status>, Error> {
+        check_tombstones: bool,
+    ) -> Result<ResolveId, Error> {
         match reference {
             Some(r) => {
                 let id = self.journal.ref_submission_id(feeder, r);
                 if let Some(stored) = self.journal.observation_for(workspace, src, &id)? {
-                    return Ok(Err(Status::Dup(Some(stored))));
+                    return Ok(ResolveId::Dup(Status::Dup(Some(stored))));
                 }
-                Ok(Ok(id))
+                if check_tombstones && self.journal.is_tombstoned(src, &id)? {
+                    return Ok(ResolveId::Tombstoned);
+                }
+                Ok(ResolveId::Write(id))
             }
             None => {
                 let raw = random_uuid().map_err(|_| Error::of("internal"))?;
                 SubmissionId::parse(&raw)
-                    .map(Ok)
+                    .map(ResolveId::Write)
                     .map_err(|_| Error::of("internal"))
             }
         }
@@ -843,9 +939,11 @@ impl Engine {
             &src,
             Feeder::Window,
             line.item.reference(),
+            false,
         )? {
-            Ok(id) => id,
-            Err(dup) => return Ok(AppshotStore::Status(dup)),
+            ResolveId::Write(id) => id,
+            ResolveId::Dup(dup) => return Ok(AppshotStore::Status(dup)),
+            ResolveId::Tombstoned => unreachable!("appshot disables tombstone check"),
         };
 
         let submission =
@@ -1043,6 +1141,53 @@ impl Engine {
     /// `None` when this source may store. Off when it was never enabled.
     pub fn source_hold(&self, feeder: Feeder) -> Result<Option<Hold>, Error> {
         self.admit(feeder)
+    }
+
+    /// Snapshot of `(owner_id, next_device_sequence, feed_epoch)` for `feed-stat.v1`.
+    pub fn sync_token(&self) -> Result<SyncToken, Error> {
+        Reads::sync_token(self)
+    }
+
+    /// Encrypted canonical watched Markdown folders (`schema_meta['feed_roots']`).
+    pub fn feed_roots(&self) -> Result<Vec<String>, Error> {
+        Reads::feed_roots(self)
+    }
+
+    /// Updates `schema_meta['feed_roots']` (sorted, deduplicated), bumping `feed_epoch`
+    /// atomically when the list changes. Returns `true` if modified.
+    pub fn set_feed_roots(&mut self, roots: &[String]) -> Result<bool, Error> {
+        self.store_string_list_meta(FEED_ROOTS_KEY, roots)
+    }
+
+    /// Encrypted opt-in extra agent adapters (`schema_meta['agent_adapters']`), default empty.
+    pub fn agent_adapters(&self) -> Result<Vec<String>, Error> {
+        Reads::agent_adapters(self)
+    }
+
+    /// Updates `schema_meta['agent_adapters']` (sorted, deduplicated), bumping `feed_epoch`
+    /// atomically when the list changes. Returns `true` if modified.
+    pub fn set_agent_adapters(&mut self, adapters: &[String]) -> Result<bool, Error> {
+        self.store_string_list_meta(AGENT_ADAPTERS_KEY, adapters)
+    }
+
+    fn store_string_list_meta(&mut self, key: &str, items: &[String]) -> Result<bool, Error> {
+        let mut normalized: Vec<String> = Vec::with_capacity(items.len());
+        for item in items {
+            if item.is_empty() || item.chars().any(char::is_control) {
+                return Err(Error::of("usage"));
+            }
+            normalized.push(item.clone());
+        }
+        normalized.sort();
+        normalized.dedup();
+        let current = read_string_list_meta(&self.journal, key)?;
+        if current == normalized {
+            return Ok(false);
+        }
+        let encoded = serde_json::to_string(&normalized).map_err(|_| Error::of("internal"))?;
+        self.journal
+            .store_schema_meta_bumping_epoch(key, &encoded)?;
+        Ok(true)
     }
 
     /// Returns how many items and coverage gaps were forgotten.
@@ -1263,6 +1408,127 @@ pub trait Reads {
     /// The oldest open coverage gap and the journal's formatted `generated_at`, if any.
     fn open_gap(&self) -> Result<Option<(Gap, String)>, Error> {
         status::open_gap(self.journal())
+    }
+
+    /// Snapshot of `(owner_id, next_device_sequence, feed_epoch)` for `feed-stat.v1`.
+    fn sync_token(&self) -> Result<SyncToken, Error> {
+        let (owner_id, next_device_sequence, feed_epoch) = self.journal().sync_token()?;
+        Ok(SyncToken {
+            owner_id,
+            next_device_sequence,
+            feed_epoch,
+        })
+    }
+
+    /// `None` when `feeder` may store. Off when it was never enabled.
+    fn source_hold(&self, feeder: Feeder) -> Result<Option<Hold>, Error> {
+        let book = consent::Book::decode(self.journal().read_source_consent()?.as_deref())
+            .map_err(|_| Error::of("internal"))?;
+        Ok(book.hold(feeder))
+    }
+
+    /// Canonical watched Markdown folder paths from encrypted `schema_meta['feed_roots']`.
+    fn feed_roots(&self) -> Result<Vec<String>, Error> {
+        read_string_list_meta(self.journal(), FEED_ROOTS_KEY)
+    }
+
+    /// Opt-in extra agent adapters from encrypted `schema_meta['agent_adapters']`.
+    fn agent_adapters(&self) -> Result<Vec<String>, Error> {
+        read_string_list_meta(self.journal(), AGENT_ADAPTERS_KEY)
+    }
+
+    /// Resolves whether a Markdown note section (`base_ref`, `text`) is unchanged,
+    /// tombstoned, or needs a new/bumped revision (`base`, `base-2`, `base-3`, ...).
+    /// Uses the persisted `mdhead` pointer in `schema_meta` so expired earlier revisions
+    /// (`base`, `-2`) never cause a live or forgotten `-3`+ head to wrap back to `base`.
+    fn resolve_note_revision(&self, base_ref: &str, text: &str) -> Result<NoteRevision, Error> {
+        let journal = self.journal();
+        let ws = agents();
+        let src = source(Feeder::Note);
+
+        let rev_ref = |rev: u32| -> String {
+            if rev == 1 {
+                base_ref.to_owned()
+            } else {
+                format!("{base_ref}-{rev}")
+            }
+        };
+
+        let probe_live = |reference: &str| -> Result<Option<String>, Error> {
+            let id = journal.ref_submission_id(Feeder::Note, reference);
+            journal.observation_for(&ws, &src, &id).map_err(Error::from)
+        };
+
+        let stored_head = journal.md_head(&src, base_ref)?;
+        let start = stored_head.max(1);
+        let start_ref = rev_ref(start);
+
+        let (mut latest_rev, mut latest_ref, mut latest_obs) =
+            if let Some(obs_id) = probe_live(&start_ref)? {
+                (start, start_ref, obs_id)
+            } else if stored_head > 0 {
+                // Persisted head is not live: if it was explicitly forgotten, keep it tombstoned
+                // rather than falling back to `base` or advancing past the forgotten head.
+                if journal.is_ref_tombstoned(&src, Feeder::Note, &start_ref)? {
+                    return Ok(NoteRevision::Tombstoned(start_ref));
+                }
+                let next_rev = stored_head
+                    .checked_add(1)
+                    .ok_or_else(|| Error::of("internal"))?;
+                let next_ref = rev_ref(next_rev);
+                if let Some(obs_id) = probe_live(&next_ref)? {
+                    (next_rev, next_ref, obs_id)
+                } else if journal.is_ref_tombstoned(&src, Feeder::Note, &next_ref)? {
+                    return Ok(NoteRevision::Tombstoned(next_ref));
+                } else {
+                    // Earlier head naturally expired after 30 days without being forgotten:
+                    // advance monotonically instead of wrapping back to `base`.
+                    return Ok(NoteRevision::New(next_ref));
+                }
+            } else {
+                // No persisted head yet (legacy/direct-ingested note): probe `base` and `-2`.
+                if journal.is_ref_tombstoned(&src, Feeder::Note, base_ref)? {
+                    return Ok(NoteRevision::Tombstoned(base_ref.to_owned()));
+                }
+                let rev2 = rev_ref(2);
+                if let Some(obs_id) = probe_live(&rev2)? {
+                    (2u32, rev2, obs_id)
+                } else if journal.is_ref_tombstoned(&src, Feeder::Note, &rev2)? {
+                    return Ok(NoteRevision::Tombstoned(rev2));
+                } else {
+                    return Ok(NoteRevision::New(base_ref.to_owned()));
+                }
+            };
+
+        // Advance to the highest contiguous live revision (`-2`, `-3`, ...).
+        while let Some(next_rev) = latest_rev.checked_add(1) {
+            let candidate = rev_ref(next_rev);
+            if let Some(obs_id) = probe_live(&candidate)? {
+                latest_rev = next_rev;
+                latest_ref = candidate;
+                latest_obs = obs_id;
+            } else {
+                break;
+            }
+        }
+
+        let unchanged = journal
+            .item(&ws, &latest_obs)?
+            .is_some_and(|record| record.text.as_deref().map(String::as_str) == Some(text));
+        if unchanged {
+            return Ok(NoteRevision::Unchanged {
+                reference: latest_ref,
+                observation_id: latest_obs,
+            });
+        }
+        let next_rev = latest_rev
+            .checked_add(1)
+            .ok_or_else(|| Error::of("internal"))?;
+        let next_ref = rev_ref(next_rev);
+        if journal.is_ref_tombstoned(&src, Feeder::Note, &next_ref)? {
+            return Ok(NoteRevision::Tombstoned(next_ref));
+        }
+        Ok(NoteRevision::New(next_ref))
     }
 }
 
@@ -1592,21 +1858,12 @@ fn lock_shared_waiting(
     journal: &Journal,
     wait: Duration,
 ) -> Result<journal::SharedLockGuard, Error> {
-    let start = Instant::now();
-    let mut delay = Duration::from_millis(5);
-    loop {
-        match journal.lock_shared() {
-            Err(code)
-                if code == "journal_writer_already_open" && start.elapsed() + delay <= wait =>
-            {
-                let mut jitter = [0u8];
-                let _ = fill_random(&mut jitter);
-                std::thread::sleep(delay + delay * u32::from(jitter[0]) / 512);
-                delay = (delay * 2).min(Duration::from_millis(50));
-            }
-            result => return result.map_err(Error::from),
-        }
-    }
+    retry_busy(
+        wait,
+        |code: &String| code == "journal_writer_already_open",
+        || journal.lock_shared(),
+    )
+    .map_err(Error::from)
 }
 
 impl Engine {
@@ -1756,31 +2013,37 @@ fn waiting<T>(
     key: &[u8; 32],
     wait: Duration,
     retry_missing: bool,
-    mut open: impl FnMut() -> Result<T, String>,
+    open: impl FnMut() -> Result<T, String>,
 ) -> Result<T, Error> {
-    let start = Instant::now();
-    let mut delay = Duration::from_millis(5);
-    loop {
-        match open() {
-            Err(code)
-                if (code == "journal_writer_already_open"
-                    || (retry_missing && code == "journal_missing_no_reset"))
-                    && start.elapsed() + delay <= wait =>
-            {
-                let mut jitter = [0u8];
-                let _ = fill_random(&mut jitter);
-                std::thread::sleep(delay + delay * u32::from(jitter[0]) / 512);
-                delay = (delay * 2).min(Duration::from_millis(50));
-            }
-            Err(code) if code == "journal_schema_version_blocked" => {
-                let stored = journal::stored_format(&paths.journal, key);
-                return Err(Error {
-                    newer_format: stored.ok().and_then(|f| journal::newer_format_line(&f)),
-                    ..Error::of(&code)
-                });
-            }
-            result => return result.map_err(Error::from),
+    match retry_busy(
+        wait,
+        |code: &String| {
+            code == "journal_writer_already_open"
+                || (retry_missing && code == "journal_missing_no_reset")
+        },
+        open,
+    ) {
+        Err(code) if code == "journal_schema_version_blocked" => {
+            let stored = journal::stored_format(&paths.journal, key);
+            Err(Error {
+                newer_format: stored.ok().and_then(|f| journal::newer_format_line(&f)),
+                ..Error::of(&code)
+            })
         }
+        result => result.map_err(Error::from),
+    }
+}
+
+enum ResolveId {
+    Write(SubmissionId),
+    Dup(Status),
+    Tombstoned,
+}
+
+fn read_string_list_meta(journal: &Journal, key: &str) -> Result<Vec<String>, Error> {
+    match journal.read_schema_meta(key)? {
+        None => Ok(Vec::new()),
+        Some(raw) => serde_json::from_str::<Vec<String>>(&raw).map_err(|_| Error::of("internal")),
     }
 }
 

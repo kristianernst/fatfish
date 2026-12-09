@@ -19,6 +19,9 @@ Commands
             Store prompts you typed to Codex CLI
   feed-cursor
             Store prompts you typed to Cursor CLI
+  feed-markdown
+            Store Markdown folders as notes
+  feed-sync Sync all enabled local file sources
   capture   Store the front window's text
   capture-window
             Store the focused Linux window
@@ -58,6 +61,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("feed-transcripts", FEED_TRANSCRIPTS),
     ("feed-codex", FEED_CODEX),
     ("feed-cursor", FEED_CURSOR),
+    ("feed-markdown", FEED_MARKDOWN),
+    ("feed-sync", FEED_SYNC),
     ("capture", CAPTURE),
     ("capture-window", CAPTURE_WINDOW),
     ("search", SEARCH),
@@ -261,15 +266,16 @@ Example
 ";
 
 const FEED_SHELL: &str = "\
-Usage: fatfish feed-shell [<history-file>...]
+Usage: fatfish feed-shell [--no-cache]
+       [<history-file>...]
 
 Store shell commands from the last 30 days, oldest
 first. With no file, it reads $HISTFILE, else
-~/.zsh_history and ~/.bash_history. zsh and bash
-histories are read. A history without times keeps
-its newest 500 commands, dated when they're stored.
-A re-run stores nothing new: each command is kept
-once, by its time and text.
+~/.zsh_history, ~/.bash_history and fish_history.
+zsh, bash and fish histories are read. A history
+without times keeps its newest 500 commands, dated
+when they're stored. A re-run stores nothing new:
+each command is kept once, by its time and text.
 
 Commands that may hold a secret are skipped, never
 sent: a token, key, password or auth word, a
@@ -284,14 +290,16 @@ Enable shell first. Off or paused stores nothing.
   fatfish source enable shell
 
 Options
-  --json   Print JSON on a terminal too
+  --no-cache  Ignore feed-stat.v1 and rescan all
+  --json      Print JSON on a terminal too
 
 Example
   fatfish feed-shell
 ";
 
 const FEED_TRANSCRIPTS: &str = "\
-Usage: fatfish feed-transcripts [<folder>]
+Usage: fatfish feed-transcripts [--no-cache]
+       [<folder>]
 
 Store the prompts you typed to Claude Code in the
 last 30 days, oldest first, one item per prompt,
@@ -312,14 +320,15 @@ nothing.
   fatfish source enable transcripts
 
 Options
-  --json   Print JSON on a terminal too
+  --no-cache  Ignore feed-stat.v1 and rescan all
+  --json      Print JSON on a terminal too
 
 Example
   fatfish feed-transcripts
 ";
 
 const FEED_CODEX: &str = "\
-Usage: fatfish feed-codex [<folder>]
+Usage: fatfish feed-codex [--no-cache] [<folder>]
 
 Store the prompts you typed to the Codex CLI in the
 last 30 days, oldest first, one item per prompt,
@@ -342,14 +351,15 @@ Enable codex first. Off or paused stores nothing.
   fatfish source enable codex
 
 Options
-  --json   Print JSON on a terminal too
+  --no-cache  Ignore feed-stat.v1 and rescan all
+  --json      Print JSON on a terminal too
 
 Example
   fatfish feed-codex
 ";
 
 const FEED_CURSOR: &str = "\
-Usage: fatfish feed-cursor [<folder>]
+Usage: fatfish feed-cursor [--no-cache] [<folder>]
 
 Store the prompts you typed to the Cursor CLI in
 the last 30 days, oldest first, one item per
@@ -376,10 +386,61 @@ nothing.
   fatfish source enable cursor
 
 Options
-  --json   Print JSON on a terminal too
+  --no-cache  Ignore feed-stat.v1 and rescan all
+  --json      Print JSON on a terminal too
 
 Example
   fatfish feed-cursor
+";
+
+const FEED_MARKDOWN: &str = "\
+Usage: fatfish feed-markdown <dir> [--watch]
+       [--unwatch] [--no-cache] [--json]
+       fatfish feed-markdown --list [--json]
+
+Store local Markdown files from <dir> as notes, split
+at #, ## and ### headings under 32 KB per section.
+Skips hidden folders, .git, node_modules, target and
+symlinks. Re-running skips unchanged sections and
+bumps edited sections (-2, -3).
+
+Enable notes first. Off or paused stores nothing.
+  fatfish source enable notes
+
+Options
+  --watch     Save <dir> so feed-sync watches it
+  --unwatch   Remove <dir> from watched folders
+  --list      List watched Markdown folders
+  --no-cache  Ignore feed-stat.v1 and rescan all
+  --json      Print JSON on a terminal too
+
+Example
+  fatfish feed-markdown ~/notes --watch
+";
+
+const FEED_SYNC: &str = "\
+Usage: fatfish feed-sync [--no-cache] [--budget-ms N]
+       [--enable-adapter NAME]
+       [--disable-adapter NAME] [--json]
+
+Sync all enabled local file sources (shell, Claude,
+Codex, Cursor and watched Markdown folders) in one
+resumable pass using the HMAC stat cache. Unchanged
+files do zero writer opens.
+
+Extra agent adapters (such as aider) are off by
+default until opted in with --enable-adapter.
+
+Options
+  --no-cache              Ignore feed-stat.v1 cache
+  --budget-ms N           Slice budget, 50 to 5000 ms
+                          (default 250)
+  --enable-adapter NAME   Enable an opt-in adapter
+  --disable-adapter NAME  Disable an opt-in adapter
+  --json                  Print JSON on a terminal too
+
+Example
+  fatfish feed-sync --budget-ms 250
 ";
 
 const SEARCH: &str = "\
@@ -678,8 +739,8 @@ Serve newline-delimited JSON requests on stdin and
 write one JSON reply line per request on stdout.
 Uses stdio pipes only, with no network or sockets.
 
-Commands: status, recent, search, show, note,
-capture. Closes cleanly on EOF.
+Commands: status, recent, moments, search, show,
+show_image, note, capture, sync. Closes on EOF.
 ";
 
 const VERSION: &str = "\

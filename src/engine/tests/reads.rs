@@ -1481,3 +1481,242 @@ fn init_rename_failure_rolls_back_newly_published_key_after_inode_check() {
         "rollback must NOT unlink a key file whose inode/contents changed"
     );
 }
+
+#[test]
+fn sync_token_source_hold_meta_and_feed_tombstones_work_on_reader_and_engine() {
+    let (home, mut engine) = home_at("2026-10-08T08:00:00Z");
+    engine.set_source(Feeder::Shell, Ask::Enable).unwrap();
+    engine.set_source(Feeder::Codex, Ask::Enable).unwrap();
+    engine.set_source(Feeder::Codex, Ask::Pause).unwrap();
+    engine.set_source(Feeder::Note, Ask::Enable).unwrap();
+
+    let tok0 = engine.sync_token().unwrap();
+    assert!(!tok0.owner_id.is_empty());
+    assert_eq!(tok0.next_device_sequence, 1);
+
+    // Encrypted schema_meta helpers: empty by default, bump feed_epoch ONLY on change.
+    assert!(engine.feed_roots().unwrap().is_empty());
+    assert!(engine.agent_adapters().unwrap().is_empty());
+    assert!(!engine.set_feed_roots(&[]).unwrap());
+    assert_eq!(engine.sync_token().unwrap().feed_epoch, tok0.feed_epoch);
+
+    assert!(
+        engine
+            .set_feed_roots(&["/tmp/b".into(), "/tmp/a".into(), "/tmp/a".into()])
+            .unwrap()
+    );
+    let tok1 = engine.sync_token().unwrap();
+    assert_eq!(tok1.feed_epoch, tok0.feed_epoch + 1);
+    assert_eq!(engine.feed_roots().unwrap(), ["/tmp/a", "/tmp/b"]);
+    assert!(
+        !engine
+            .set_feed_roots(&["/tmp/a".into(), "/tmp/b".into()])
+            .unwrap()
+    );
+    assert_eq!(engine.sync_token().unwrap().feed_epoch, tok1.feed_epoch);
+
+    assert!(engine.set_agent_adapters(&["aider".into()]).unwrap());
+    let tok2 = engine.sync_token().unwrap();
+    assert_eq!(tok2.feed_epoch, tok1.feed_epoch + 1);
+    assert_eq!(engine.agent_adapters().unwrap(), ["aider"]);
+
+    // Ingest feeder lines, forget one, then verify ingest_feed_lines suppresses the tombstone
+    // while explicit manual Engine::ingest still succeeds unaffected.
+    let shell_line = Line::new(
+        Feeder::Shell,
+        Zeroizing::new("cargo test --workspace".into()),
+        Some("sh-ref-1"),
+        Some("zsh_history"),
+    )
+    .unwrap();
+    let note_line = Line::new(
+        Feeder::Note,
+        Zeroizing::new("# Arch\nVersion 1".into()),
+        Some("md:abcd1234#arch"),
+        Some("docs"),
+    )
+    .unwrap();
+    let report = engine
+        .ingest_feed_lines(vec![shell_line, note_line])
+        .unwrap();
+    assert_eq!(report.tombstoned, 0);
+    assert_eq!(report.statuses.len(), 2);
+    let Status::Ok(shell_id) = &report.statuses[0] else {
+        panic!("expected ok shell status");
+    };
+    let Status::Ok(note_id) = &report.statuses[1] else {
+        panic!("expected ok note status");
+    };
+
+    // Note revision resolution: unchanged returns Unchanged, modified returns New(-2).
+    assert_eq!(
+        engine
+            .resolve_note_revision("md:abcd1234#arch", "# Arch\nVersion 1")
+            .unwrap(),
+        NoteRevision::Unchanged {
+            reference: "md:abcd1234#arch".into(),
+            observation_id: note_id.clone(),
+        }
+    );
+    assert_eq!(
+        engine
+            .resolve_note_revision("md:abcd1234#arch", "# Arch\nVersion 2")
+            .unwrap(),
+        NoteRevision::New("md:abcd1234#arch-2".into())
+    );
+
+    // Forget both items (records 30-day tombstones for shell AND note).
+    engine.forget(&Selector::Id(shell_id.clone())).unwrap();
+    engine.forget(&Selector::Id(note_id.clone())).unwrap();
+
+    // Reads::source_hold, Reads::sync_token, Reads::feed_roots, Reads::agent_adapters,
+    // and Reads::resolve_note_revision all work on a read-only Reader (zero writer opens!).
+    drop(engine);
+    let r = reader(&home);
+    assert_eq!(r.source_hold(Feeder::Shell).unwrap(), None);
+    assert_eq!(r.source_hold(Feeder::Codex).unwrap(), Some(Hold::Paused));
+    assert_eq!(r.source_hold(Feeder::Cursor).unwrap(), Some(Hold::Off));
+    assert_eq!(r.feed_roots().unwrap(), ["/tmp/a", "/tmp/b"]);
+    assert_eq!(r.agent_adapters().unwrap(), ["aider"]);
+    assert_eq!(
+        r.resolve_note_revision("md:abcd1234#arch", "# Arch\nVersion 1")
+            .unwrap(),
+        NoteRevision::Tombstoned("md:abcd1234#arch".into())
+    );
+    let r_tok = r.sync_token().unwrap();
+    assert_eq!(r_tok.owner_id, tok0.owner_id);
+    assert!(r_tok.feed_epoch > tok2.feed_epoch);
+    drop(r);
+
+    // Re-feeding forgotten items via ingest_feed_lines suppresses both without storing or failing.
+    let mut engine = home.open().unwrap();
+    let seq_before = engine.sync_token().unwrap().next_device_sequence;
+    let suppressed = engine
+        .ingest_feed_lines(vec![
+            Line::new(
+                Feeder::Shell,
+                Zeroizing::new("cargo test --workspace".into()),
+                Some("sh-ref-1"),
+                Some("zsh_history"),
+            )
+            .unwrap(),
+            Line::new(
+                Feeder::Note,
+                Zeroizing::new("# Arch\nVersion 1".into()),
+                Some("md:abcd1234#arch"),
+                Some("docs"),
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+    assert_eq!(suppressed.tombstoned, 2);
+    assert!(suppressed.statuses.is_empty());
+    assert_eq!(
+        engine.sync_token().unwrap().next_device_sequence,
+        seq_before,
+        "tombstoned feed lines must not advance device_sequence or store items"
+    );
+
+    // Explicit manual `Engine::ingest` ignores tombstones and stores normally.
+    let manual = engine
+        .ingest(br#"{"v":1,"feeder":"note","text":"Manual note","ref":"md:abcd1234#arch"}"#)
+        .unwrap();
+    assert!(matches!(manual[..], [Status::Ok(_)]));
+}
+
+#[test]
+fn resolve_note_revision_handles_expired_early_revisions_and_forgotten_head() {
+    let (home, mut engine) = home_at("2026-08-01T08:00:00Z");
+    let base = "md:feedbeef12345678#phase";
+
+    // Store revision 1 on Aug 1, revision 2 on Aug 2, and revision 3 on Aug 25.
+    let rev1 = Line::new(
+        Feeder::Note,
+        Zeroizing::new("## Phase\nVersion 1".into()),
+        Some(base),
+        Some("docs"),
+    )
+    .unwrap();
+    let r1 = engine.ingest_feed_lines(vec![rev1]).unwrap();
+    assert!(matches!(r1.statuses[..], [Status::Ok(_)]));
+
+    home.set("2026-08-02T08:00:00Z");
+    assert_eq!(
+        engine
+            .resolve_note_revision(base, "## Phase\nVersion 2")
+            .unwrap(),
+        NoteRevision::New(format!("{base}-2"))
+    );
+    let rev2 = Line::new(
+        Feeder::Note,
+        Zeroizing::new("## Phase\nVersion 2".into()),
+        Some(&format!("{base}-2")),
+        Some("docs"),
+    )
+    .unwrap();
+    assert!(matches!(
+        engine.ingest_feed_lines(vec![rev2]).unwrap().statuses[..],
+        [Status::Ok(_)]
+    ));
+
+    home.set("2026-08-25T08:00:00Z");
+    assert_eq!(
+        engine
+            .resolve_note_revision(base, "## Phase\nVersion 3")
+            .unwrap(),
+        NoteRevision::New(format!("{base}-3"))
+    );
+    let rev3 = Line::new(
+        Feeder::Note,
+        Zeroizing::new("## Phase\nVersion 3".into()),
+        Some(&format!("{base}-3")),
+        Some("docs"),
+    )
+    .unwrap();
+    let r3 = engine.ingest_feed_lines(vec![rev3]).unwrap();
+    let rev3_id = match &r3.statuses[..] {
+        [Status::Ok(id)] => id.clone(),
+        other => panic!("unexpected rev3 status: {other:?}"),
+    };
+
+    // Advance to Sep 5: revisions 1 (Aug 1) and 2 (Aug 2) have expired (>30 days),
+    // while revision 3 (Aug 25) is still live!
+    home.set("2026-09-05T08:00:00Z");
+    engine.journal_mut().expire("2026-09-05T08:00:00Z").unwrap();
+
+    // Unchanged rev 3 MUST resolve as Unchanged (never fall back to `base`!).
+    assert_eq!(
+        engine
+            .resolve_note_revision(base, "## Phase\nVersion 3")
+            .unwrap(),
+        NoteRevision::Unchanged {
+            reference: format!("{base}-3"),
+            observation_id: rev3_id.clone(),
+        }
+    );
+    // An edit to rev 3 MUST advance to `-4` (never `base` or `-2`!).
+    assert_eq!(
+        engine
+            .resolve_note_revision(base, "## Phase\nVersion 4")
+            .unwrap(),
+        NoteRevision::New(format!("{base}-4"))
+    );
+
+    // Forget live rev 3: MUST stay Tombstoned even though `base` and `-2` are absent,
+    // and MUST remain Tombstoned even past day 31 (untimed note tombstone never expires).
+    engine.forget(&Selector::Id(rev3_id)).unwrap();
+    assert_eq!(
+        engine
+            .resolve_note_revision(base, "## Phase\nVersion 3")
+            .unwrap(),
+        NoteRevision::Tombstoned(format!("{base}-3"))
+    );
+    home.set("2026-10-20T08:00:00Z");
+    engine.journal_mut().expire("2026-10-20T08:00:00Z").unwrap();
+    assert_eq!(
+        engine
+            .resolve_note_revision(base, "## Phase\nVersion 3")
+            .unwrap(),
+        NoteRevision::Tombstoned(format!("{base}-3"))
+    );
+}

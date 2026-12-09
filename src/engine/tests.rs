@@ -5,6 +5,7 @@ use crate::storage::{Cell, VerifiedCipher};
 use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::time::Instant;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use zeroize::Zeroizing;
 

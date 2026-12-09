@@ -3,12 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
 use crate::ids::Feeder;
 use crate::journal::{Filter, Journal, Record};
-use crate::storage::host::fill_random;
+use crate::storage::host::{
+    PrivatePathError, fill_random, verify_private_dir, verify_private_file,
+};
 
 use super::{Error, MaterializedImage, Reads, Selector, agents};
 
@@ -21,7 +23,7 @@ pub const BACKUP_EXCLUDE_VALUE: [u8; 61] = *b"bplist00\x5f\x10\x11com.apple.back
 /// Keeps a path out of Time Machine, best effort: a failure leaves the path where it is.
 /// Linux has no standard backup flag.
 #[cfg(target_os = "macos")]
-pub(crate) fn exclude_from_backup(path: &Path) {
+pub fn exclude_from_backup(path: &Path) {
     use std::os::unix::ffi::OsStrExt;
     let (Ok(cpath), Ok(name)) = (
         std::ffi::CString::new(path.as_os_str().as_bytes()),
@@ -44,7 +46,7 @@ pub(crate) fn exclude_from_backup(path: &Path) {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn exclude_from_backup(_path: &Path) {}
+pub fn exclude_from_backup(_path: &Path) {}
 
 /// Materializes a retained image to `out_path` or default owner-only `0700`
 /// `<views_dir>/<id>.<ext>` atomically (`0600`, `O_NOFOLLOW | O_EXCL`, Time-Machine excluded).
@@ -95,19 +97,9 @@ fn ensure_private_dir(dir: &Path, create_parents: bool) -> Result<(), Error> {
             .create(gp)
             .map_err(|_| Error::of("view_unsafe"))?;
     }
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            let euid = unsafe { libc::geteuid() };
-            if meta.file_type().is_symlink()
-                || !meta.is_dir()
-                || meta.uid() != euid
-                || meta.mode() & 0o077 != 0
-            {
-                return Err(Error::of("view_unsafe"));
-            }
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
+    match verify_private_dir(dir) {
+        Ok(_) => {}
+        Err(PrivatePathError::Missing) => {
             DirBuilder::new()
                 .mode(0o700)
                 .create(dir)
@@ -132,15 +124,7 @@ fn ensure_private_views_dir(views_dir: &Path) -> Result<(), Error> {
 /// Verifies an already-materialized default-cache view file is a regular owner-only file
 /// (never a symlink) with byte-identical contents before reusing it.
 fn verify_reusable_cache_view(dest: &Path, bytes: &[u8]) -> Result<(), Error> {
-    let meta = fs::symlink_metadata(dest).map_err(|_| Error::of("view_unsafe"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(Error::of("view_unsafe"));
-    }
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    if meta.uid() != euid || meta.mode() & 0o077 != 0 {
-        return Err(Error::of("view_unsafe"));
-    }
+    verify_private_file(dest).map_err(|_| Error::of("view_unsafe"))?;
     let mut existing = Vec::new();
     let mut file = OpenOptions::new()
         .read(true)
@@ -304,9 +288,7 @@ pub(super) fn cleanup_forgotten_onboard_views(journal: &Journal, selector: &Sele
         return;
     }
     let views_dir = root.join("views");
-    if crate::onboard::verify_private_dir(&root).is_err()
-        || crate::onboard::verify_private_dir(&views_dir).is_err()
-    {
+    if verify_private_dir(&root).is_err() || verify_private_dir(&views_dir).is_err() {
         return;
     }
     let Ok(entries) = fs::read_dir(&views_dir) else {
@@ -349,7 +331,7 @@ pub(super) fn cleanup_forgotten_onboard_views(journal: &Journal, selector: &Sele
             // Wipe exported cold-frame view PNGs whenever a session is forgotten (even with
             // `--hold 24h`) or a frame/ref/feeder is forgotten; active hot `f-*.png` views stay intact.
             let sess_views = views_dir.join(uuid);
-            if crate::onboard::verify_private_dir(&sess_views).is_ok()
+            if verify_private_dir(&sess_views).is_ok()
                 && let Ok(files) = fs::read_dir(&sess_views)
             {
                 for f in files.flatten() {
@@ -392,6 +374,8 @@ mod test_sync_counts {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt;
+
     use super::*;
     use crate::storage::host::{TempDir, random_uuid};
 
