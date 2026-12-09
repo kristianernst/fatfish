@@ -39,8 +39,9 @@ import Testing
 
     static let codes = [
         "empty_text", "secret_detected", "appshot_excluded_app", "appshot_private_window", "source_disabled", "source_paused",
-        "window_images_disabled", "invalid_image", "text_too_large", "batch_too_large", "invalid_json", "unknown_field",
-        "field_invalid", "write_failed", "source_state_unreadable", "internal", "a_code_from_next_year",
+        "window_images_disabled", "invalid_image", "ocr_required", "ocr_timeout", "ocr_unavailable", "text_too_large",
+        "batch_too_large", "invalid_json", "unknown_field", "field_invalid", "write_failed", "source_state_unreadable",
+        "internal", "a_code_from_next_year",
     ]
 
     @Test(arguments: codes)
@@ -73,6 +74,46 @@ import Testing
         #expect(CaptureOutcome(error: .sourceOff) == .captureOff)
         #expect(CaptureOutcome(error: .sourcePaused) == .capturePaused)
         #expect(CaptureOutcome(error: .busy) == .failed(FatfishError.busy.sentence))
+    }
+
+    @Test func savedCarriesImageDroppedAndNearDuplicateMetadata() throws {
+        let dropped = try Self.outcome(
+            #"{"v":1,"line":1,"status":"ok","id":"5c2a","image":false,"image_dropped":"ocr_required"}"#)
+        #expect(dropped == .saved(id: "5c2a", app: "Editor", hasImage: false, imageDropped: "ocr_required", nearDuplicateOf: nil))
+        #expect(dropped.isStored)
+        #expect(dropped.imageDropped == "ocr_required")
+        #expect(dropped.nearDuplicateOf == nil)
+        #expect(dropped.sentence == "Saved text only")
+        #expect(dropped.actions == [.undo])
+
+        let nearDup = try Self.outcome(
+            #"{"v":1,"line":1,"status":"ok","id":"7f1b","image":true,"near_duplicate_of":"5c2a"}"#)
+        #expect(nearDup == .saved(id: "7f1b", app: "Editor", hasImage: true, imageDropped: nil, nearDuplicateOf: "5c2a"))
+        #expect(nearDup.imageDropped == nil)
+        #expect(nearDup.nearDuplicateOf == "5c2a")
+        #expect(nearDup.sentence == "Saved")
+        #expect(nearDup.actions == [.undo])
+
+        #expect(CaptureOutcome.looksLikeSecret.imageDropped == nil)
+        #expect(CaptureOutcome.looksLikeSecret.nearDuplicateOf == nil)
+    }
+
+    @Test func ocrAndImageRejectionCodesMapToHumanSentences() throws {
+        #expect(
+            try Self.outcome(#"{"v":1,"line":1,"status":"rejected","code":"ocr_required"}"#)
+                == .failed("Image couldn't be scanned; nothing stored"))
+        #expect(
+            try Self.outcome(#"{"v":1,"line":1,"status":"rejected","code":"ocr_timeout"}"#)
+                == .failed("Image scan timed out; try again in a moment"))
+        #expect(
+            try Self.outcome(#"{"v":1,"line":1,"status":"rejected","code":"ocr_unavailable"}"#)
+                == .failed("On-device image scanning isn't available on this Mac"))
+        #expect(
+            try Self.outcome(#"{"v":1,"line":1,"status":"rejected","code":"invalid_image"}"#)
+                == .failed("That image couldn't be read"))
+        #expect(
+            CaptureOutcome(error: .refused(code: "ocr_unavailable"))
+                == .failed("On-device image scanning isn't available on this Mac"))
     }
 
     @Test func onlyWhatIsStoredCanBeTakenBack() {

@@ -88,6 +88,15 @@ private func item(_ id: String, _ time: String, _ kind: ItemKind = .appshot, _ a
     func noSyntheticRowStacksMoreThanThree(moment: Moment) {
         #expect((1...Moment.maxStackedApps).contains(moment.leadItems.count))
     }
+
+    @Test func nearDuplicateOfDefaultsToNilAndPreservesExplicitID() {
+        let plain = item("a", "09:00")
+        #expect(plain.nearDuplicateOf == nil)
+        let dup = MomentItem(
+            id: "b", kind: .appshot, app: AppIdentity(name: "Design"),
+            title: "Design b", capturedAt: at(7, "09:01"), hasImage: true, nearDuplicateOf: "a")
+        #expect(dup.nearDuplicateOf == "a")
+    }
 }
 
 @Suite struct DaySectionTests {
@@ -119,21 +128,49 @@ private func item(_ id: String, _ time: String, _ kind: ItemKind = .appshot, _ a
 
 @Suite struct SearchScopeTests {
     @Test func scopesReadAsTheUISaysThem() {
-        #expect(SearchScope.allCases.map(\.label) == ["All", "Windows", "Notes", "Code"])
+        #expect(SearchScope.allCases.map(\.label) == ["All", "Windows", "Notes", "Code", "Pictures"])
     }
 
     @Test func everyFeederIsInExactlyOneNarrowScope() {
         for feeder in Feeder.allCases {
-            #expect(SearchScope.allCases.filter { $0 != .all && $0.contains(feeder.kind) }.count == 1)
+            #expect(SearchScope.allCases.filter { $0 != .all && $0 != .pictures && $0.contains(feeder.kind) }.count == 1)
             #expect(SearchScope.all.contains(feeder.kind))
+            #expect(SearchScope.pictures.contains(feeder.kind))
         }
     }
 
     @Test func aScopeAsksFatfishForItsFeedersOnly() {
         #expect(SearchScope.all.feeders.isEmpty)
+        #expect(SearchScope.pictures.feeders.isEmpty)
         #expect(SearchScope.appshots.feeders == [.window])
         #expect(SearchScope.notes.feeders == [.note])
         #expect(SearchScope.code.feeders == [.git, .shell, .transcript, .codex, .cursor])
+    }
+
+    @Test func picturesScopeSetsHasImageAndMatchesPicturedItemsAcrossKinds() {
+        #expect(SearchScope.pictures.hasImage)
+        for scope in SearchScope.allCases where scope != .pictures {
+            #expect(!scope.hasImage)
+        }
+        let picturedWindow = MomentItem(id: "w1", kind: .appshot, app: AppIdentity(name: "Design"), title: "W", capturedAt: at(7, "10:00"), hasImage: true)
+        let plainWindow = MomentItem(id: "w2", kind: .appshot, app: AppIdentity(name: "Design"), title: "W", capturedAt: at(7, "10:01"), hasImage: false)
+        let picturedNote = MomentItem(id: "n1", kind: .note, app: AppIdentity(name: "Notes"), title: "N", capturedAt: at(7, "10:02"), hasImage: true)
+        let plainNote = MomentItem(id: "n2", kind: .note, app: AppIdentity(name: "Notes"), title: "N", capturedAt: at(7, "10:03"), hasImage: false)
+        let codeItem = MomentItem(id: "c1", kind: .code, app: AppIdentity(name: "Git"), title: "C", capturedAt: at(7, "10:04"), hasImage: false)
+
+        #expect(SearchScope.pictures.matches(picturedWindow))
+        #expect(!SearchScope.pictures.matches(plainWindow))
+        #expect(SearchScope.pictures.matches(picturedNote))
+        #expect(!SearchScope.pictures.matches(plainNote))
+        #expect(!SearchScope.pictures.matches(codeItem))
+
+        #expect(SearchScope.appshots.matches(plainWindow))
+        #expect(!SearchScope.appshots.matches(picturedNote))
+        #expect(SearchScope.notes.matches(picturedNote))
+        #expect(SearchScope.notes.matches(plainNote))
+        #expect(SearchScope.code.matches(codeItem))
+        #expect(SearchScope.all.matches(plainWindow))
+        #expect(SearchScope.all.matches(picturedNote))
     }
 
     @Test func sourcesAreNamedForAPersonAndForTheCLI() {

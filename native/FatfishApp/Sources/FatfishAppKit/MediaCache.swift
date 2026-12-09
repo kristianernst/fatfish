@@ -9,6 +9,7 @@ import Observation
 @Observable
 public final class MediaCache {
     public static let defaultMaxCachedPictures = 12
+    public static let defaultMaxCachedFullPictures = 4
     public static let defaultMaxMissingPictures = 256
     public static let defaultMaxCachedIcons = 64
 
@@ -24,6 +25,7 @@ public final class MediaCache {
     @ObservationIgnored private var pictureGeneration = 0
     @ObservationIgnored private var iconGeneration = 0
     @ObservationIgnored private var pictureCache: BoundedLRU<MomentItem.ID, NSImage>
+    @ObservationIgnored private var fullPictureCache: BoundedLRU<MomentItem.ID, NSImage>
     @ObservationIgnored private var missingPictureCache: BoundedLRU<MomentItem.ID, Bool>
     @ObservationIgnored private var pictureLoading: Set<MomentItem.ID> = []
     @ObservationIgnored private var iconCache: BoundedLRU<String, NSImage?>
@@ -31,12 +33,14 @@ public final class MediaCache {
 
     public init(
         maxCachedPictures: Int = defaultMaxCachedPictures,
+        maxCachedFullPictures: Int = defaultMaxCachedFullPictures,
         maxMissingPictures: Int = defaultMaxMissingPictures,
         maxCachedIcons: Int = defaultMaxCachedIcons,
         viewsDirectory: URL = SecureImageLoader.defaultViewsDirectory()
     ) {
         self.viewsDirectory = viewsDirectory
         self.pictureCache = BoundedLRU(capacity: maxCachedPictures)
+        self.fullPictureCache = BoundedLRU(capacity: maxCachedFullPictures)
         self.missingPictureCache = BoundedLRU(capacity: maxMissingPictures)
         self.iconCache = BoundedLRU(capacity: maxCachedIcons)
     }
@@ -44,6 +48,7 @@ public final class MediaCache {
     public func clearPictures() {
         pictureGeneration += 1
         pictureCache.removeAll()
+        fullPictureCache.removeAll()
         missingPictureCache.removeAll()
         pictures = [:]
         missingPictures = []
@@ -104,6 +109,47 @@ public final class MediaCache {
             pictureCache.insert(decoded, for: item.id)
             pictures = pictureCache.storage
         }
+    }
+
+    /// Loads a full-resolution picture for the lightbox (bounded by `maxPixelSize` and an LRU of
+    /// `defaultMaxCachedFullPictures` entries), always unlinking the materialized view file
+    /// immediately after `fstat` and never poisoning `missingPictures` on cancellation or `.busy`.
+    public func loadFullPicture(
+        for item: MomentItem,
+        maxPixelSize: Int = 1568,
+        fetchURL: () async throws(FatfishError) -> URL
+    ) async -> NSImage? {
+        if let cached = fullPictureCache.touch(item.id) {
+            return cached
+        }
+        if missingPictureCache.touch(item.id) != nil {
+            return nil
+        }
+        let generation = pictureGeneration
+
+        let url: URL
+        do throws(FatfishError) {
+            url = try await fetchURL()
+        } catch .notFound, .refused(code: "image_not_found") {
+            if !Task.isCancelled, generation == pictureGeneration {
+                markPictureMissing(item.id)
+            }
+            return nil
+        } catch {
+            // Cancellation, `.busy`, or transient/unsafe errors never poison `missingPictures`.
+            return nil
+        }
+
+        // Always unlink & decode off MainActor so no materialized view file is left behind,
+        // even if the lightbox task was cancelled after `show_image` already materialized it.
+        let decoded = await SecureImageLoader.loadAndUnlinkThumbnail(
+            atPath: url.path,
+            viewsDirectory: viewsDirectory,
+            maxPixelSize: maxPixelSize
+        )
+        guard !Task.isCancelled, generation == pictureGeneration, let decoded else { return nil }
+        fullPictureCache.insert(decoded, for: item.id)
+        return decoded
     }
 
     /// Asynchronously resolves and caches 36x36 rasterized icons for `apps` in one batch off MainActor.

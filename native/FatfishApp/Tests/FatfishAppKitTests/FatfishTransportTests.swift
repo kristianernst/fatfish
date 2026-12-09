@@ -638,7 +638,7 @@ struct RealFatfishTests {
         // Nothing is stored until the person turns the source on.
         #expect(await client.note("Before consent") == .captureOff)
         try await client.setSource(.note, .enable)
-        guard case .saved(let note?, "Notes", false) = await client.note("Swapped the sleep for a clock\nNext: watch CI") else {
+        guard case .saved(let note?, "Notes", false, _, _) = await client.note("Swapped the sleep for a clock\nNext: watch CI") else {
             Issue.record("the note was not stored")
             return
         }
@@ -650,7 +650,7 @@ struct RealFatfishTests {
         let window = Data(#"{"v":1,"app":"TextEdit","bundle":"com.apple.TextEdit","nodes":[{"depth":0,"role":"AXWindow","title":"Release notes"},{"depth":1,"role":"AXTextArea","value":"Ship the HUD"}]}"#.utf8)
         #expect(await client.capture(window: window, app: "TextEdit") == .captureOff)
         try await client.setSource(.window, .enable)
-        guard case .saved(let shot?, "TextEdit", _) = await client.capture(window: window, app: "TextEdit") else {
+        guard case .saved(let shot?, "TextEdit", _, _, _) = await client.capture(window: window, app: "TextEdit") else {
             Issue.record("the window was not stored")
             return
         }
@@ -684,7 +684,7 @@ struct RealFatfishTests {
             ],
             image: imagePayload,
             ocr: OCRResult(status: .ok, lines: [])))
-        guard case .saved(let picturedShot?, "TextEdit", true) = await client.captureWithImage(window: picturedWindow, app: "TextEdit") else {
+        guard case .saved(let picturedShot?, "TextEdit", true, _, _) = await client.captureWithImage(window: picturedWindow, app: "TextEdit") else {
             Issue.record("the window with picture was not stored")
             return
         }

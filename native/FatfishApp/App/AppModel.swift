@@ -126,6 +126,12 @@ final class AppModel {
     private(set) var inspectedText: String?
     private(set) var inspectedError: String?
     private(set) var inspectedPicture: NSImage?
+    var lightboxItem: MomentItem?
+    private(set) var lightboxText: String?
+    private(set) var lightboxPicture: NSImage?
+    private(set) var lightboxSimilar: [SimilarHit] = []
+    private(set) var isLoadingLightbox = false
+    private(set) var lightboxError: String?
     private(set) var hud: AppshotPreview?
     private(set) var forget = Forget.idle
     /// Brief guard on entering `.confirming` so a double-click on "Forget…" cannot immediately hit "Forget for good".
@@ -164,7 +170,15 @@ final class AppModel {
             }
         }
     }
+    /// Opt-in voice note dictation toggle for Quick Note (strictly default OFF; never requests microphone access).
+    var voiceNotesEnabled = false {
+        didSet {
+            guard !isSynthetic, voiceNotesEnabled != oldValue else { return }
+            UserDefaults.standard.set(voiceNotesEnabled, forKey: Self.voiceNotesEnabledKey)
+        }
+    }
 
+    private static let voiceNotesEnabledKey = "org.fatfish.voiceNotesEnabled"
     private static let feederSyncInterval: Duration = .seconds(120)
     private static let manualFeederSyncCooldown: Duration = .seconds(10)
 
@@ -174,6 +188,8 @@ final class AppModel {
     @ObservationIgnored private var updatePollTask: Task<Void, Never>?
     @ObservationIgnored private var updateActionTask: Task<Void, Never>?
     @ObservationIgnored private var inspectTask: Task<Void, Never>?
+    @ObservationIgnored private var lightboxTask: Task<Void, Never>?
+    @ObservationIgnored private var lightboxGeneration = 0
     @ObservationIgnored private var hudTimer: Task<Void, Never>?
     @ObservationIgnored private var forgetArmTask: Task<Void, Never>?
     @ObservationIgnored private var syntheticCaptures = 0
@@ -206,6 +222,7 @@ final class AppModel {
             permissions = PermissionProbe.read()
             setupStep = SetupProgressStore.load()
             automaticUpdateChecksEnabled = UpdatePreferencesStore.isAutomaticCheckEnabled()
+            voiceNotesEnabled = UserDefaults.standard.bool(forKey: Self.voiceNotesEnabledKey)
             let savedShortcuts = ShortcutPreferencesStore.loadPair()
             captureShortcut = savedShortcuts.capture
             onboardShortcut = savedShortcuts.onboard
@@ -400,6 +417,7 @@ final class AppModel {
         updatePollTask?.cancel()
         updateActionTask?.cancel()
         inspectTask?.cancel()
+        lightboxTask?.cancel()
         hudTimer?.cancel()
         forgetArmTask?.cancel()
         onboard.shutdown()
@@ -563,6 +581,7 @@ final class AppModel {
         notice = nil
         cancelForget()
         inspect(nil)
+        closeLightbox()
     }
 
     func move(_ delta: Int) {
@@ -630,6 +649,100 @@ final class AppModel {
         inspect(items.first { $0.id == itemSelection } ?? items.first(where: \.hasImage) ?? items.first)
     }
 
+    /// Opens the multimodal lightbox for `item`, loading full text, full-resolution picture,
+    /// and visually similar items concurrently.
+    func openLightbox(for item: MomentItem) {
+        lightboxTask?.cancel()
+        lightboxTask = nil
+        lightboxGeneration += 1
+        let generation = lightboxGeneration
+        lightboxItem = item
+        lightboxText = nil
+        lightboxPicture = nil
+        lightboxSimilar = []
+        lightboxError = nil
+        isLoadingLightbox = true
+
+        let itemID = item.id
+        let wantsImage = item.hasImage
+        let synthetic = isSynthetic
+        let client = self.client
+        let media = self.media
+
+        lightboxTask = Task { [weak self] in
+            defer {
+                if let self, !Task.isCancelled, self.lightboxGeneration == generation, self.lightboxItem?.id == itemID {
+                    self.isLoadingLightbox = false
+                }
+            }
+
+            async let textResult: Result<String, FatfishError> = {
+                do throws(FatfishError) {
+                    return .success(try await client.text(of: itemID))
+                } catch {
+                    return .failure(error)
+                }
+            }()
+
+            async let similarResult: [SimilarHit] = {
+                guard wantsImage else { return [] }
+                return (try? await client.similar(to: itemID)) ?? []
+            }()
+
+            let picture: NSImage?
+            if wantsImage {
+                if synthetic {
+                    picture = Self.renderSyntheticPicture(for: item)
+                } else {
+                    picture = await media.loadFullPicture(for: item) { () async throws(FatfishError) in
+                        try await client.image(of: itemID)
+                    }
+                }
+            } else {
+                picture = nil
+            }
+
+            let (loadedText, loadedSimilar) = await (textResult, similarResult)
+            guard let self, !Task.isCancelled, self.lightboxGeneration == generation, self.lightboxItem?.id == itemID else { return }
+
+            switch loadedText {
+            case .success(let text):
+                self.lightboxText = text
+                self.lightboxError = nil
+            case .failure(let error):
+                self.lightboxError = error.sentence
+            }
+            self.lightboxPicture = picture
+            self.lightboxSimilar = loadedSimilar
+        }
+    }
+
+    /// Closes the lightbox, cancels any in-flight loads, and clears held text, pixels, and neighbors.
+    func closeLightbox() {
+        lightboxTask?.cancel()
+        lightboxTask = nil
+        lightboxGeneration += 1
+        lightboxItem = nil
+        lightboxText = nil
+        lightboxPicture = nil
+        lightboxSimilar = []
+        isLoadingLightbox = false
+        lightboxError = nil
+    }
+
+    private static func renderSyntheticPicture(for item: MomentItem) -> NSImage? {
+        guard let drawn = SyntheticFatfishData.pictures[item.id] else { return nil }
+        let isDark = (NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) ?? .darkAqua) == .darkAqua
+        let renderer = ImageRenderer(
+            content: MiniWindow(picture: drawn, title: item.title)
+                .frame(width: 640, height: 400)
+                .environment(\.colorScheme, isDark ? .dark : .light)
+        )
+        renderer.scale = 2
+        guard let cgImage = renderer.cgImage else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: 640, height: 400))
+    }
+
     func ensureIcon(for app: String) async {
         guard !isSynthetic else { return }
         await media.ensureIcon(for: app)
@@ -693,7 +806,7 @@ final class AppModel {
         guard let preview = hud else { return }
         switch action {
         case .undo:
-            guard case .saved(let id?, _, _) = preview.outcome else { return }
+            guard case .saved(let id?, _, _, _, _) = preview.outcome else { return }
             do {
                 try await client.forget(.item(id))
                 show(nil)
@@ -727,6 +840,15 @@ final class AppModel {
 
     func saveNote(_ text: String) async -> CaptureOutcome {
         let outcome = await client.note(text)
+        if outcome.isStored {
+            sheet = nil
+            await refresh()
+        }
+        return outcome
+    }
+
+    func saveImageNote(payload: Data) async -> CaptureOutcome {
+        let outcome = await client.ingestImageNote(payload: payload)
         if outcome.isStored {
             sheet = nil
             await refresh()

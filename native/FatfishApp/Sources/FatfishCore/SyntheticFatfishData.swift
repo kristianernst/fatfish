@@ -106,16 +106,24 @@ public actor SyntheticBackend: FatfishBackend {
             return Self.line(["id": id, "ok": false, "code": "invalid_json", "retryable": false])
         }
         let feeders = request["feeders"] as? [String] ?? []
+        let hasImage = request["has_image"] as? Bool ?? false
         let result: Result<Any, Refusal> = switch request["cmd"] as? String {
         case "status": .success(status())
-        case "recent": .success(list(feeders: feeders).map(\.object))
+        case "recent": .success(list(feeders: feeders, hasImage: hasImage).map(\.object))
         case "moments":
             .success(
                 moments(
                     feeders: feeders,
+                    hasImage: hasImage,
                     limit: request["limit"] as? Int,
                     includeItems: request["include_items"] as? Bool ?? false))
-        case "search": .success(list(feeders: feeders, terms: (request["terms"] as? String ?? "").split(separator: " ").map(String.init)).map(\.object))
+        case "search":
+            .success(
+                list(
+                    feeders: feeders,
+                    terms: (request["terms"] as? String ?? "").split(separator: " ").map(String.init),
+                    hasImage: hasImage
+                ).map(\.object))
         case "show":
             if let ids = request["ids"] as? [String] {
                 .success(showMany(ids))
@@ -124,6 +132,8 @@ public actor SyntheticBackend: FatfishBackend {
             }
         case "show_image":
             showImage(request["item_id"] as? String).map { $0 }
+        case "similar":
+            similar(request).map { $0 }
         case "note": store("note", locator: nil, text: request["text"] as? String ?? "").map { $0 }
         case "capture": capture(Data((request["window"] as? String ?? "").utf8)).map { $0 }
         case "sync": sync(request).map { $0 }
@@ -141,12 +151,14 @@ public actor SyntheticBackend: FatfishBackend {
         case "init":
             return Self.line(["v": 1, "ok": true, "key_path": "~/.config/fatfish/agents.key", "journal_path": "~/.local/share/fatfish/agents/", "capture_enabled": false])
         case "recent" where options.has("--moments"):
-            return Self.line(moments(feeders: options.all("--feeder")))
+            return Self.line(moments(feeders: options.all("--feeder"), hasImage: options.has("--has-image")))
         case "show" where options.has("--image"):
             // The made-up journal keeps no pictures. The app draws a stand-in for one.
             return Self.refusal("image_not_found")
         case "capture" where options.has("--image"):
             return Self.reply(captureWithImage(stdin ?? Data()))
+        case "ingest":
+            return Self.reply(ingest(arguments: arguments, stdin: stdin ?? Data()))
         case "source":
             return Self.reply(source(options))
         case "forget":
@@ -190,16 +202,18 @@ public actor SyntheticBackend: FatfishBackend {
         return object
     }
 
-    private func list(feeders: [String], terms: [String] = []) -> [Hit] {
+    private func list(feeders: [String], terms: [String] = [], hasImage: Bool = false) -> [Hit] {
         hits.filter { hit in
-            (feeders.isEmpty || feeders.contains(hit.feeder)) && terms.allSatisfy { hit.snippet.localizedCaseInsensitiveContains($0) }
+            (feeders.isEmpty || feeders.contains(hit.feeder))
+                && (!hasImage || hit.resolvedHasImage)
+                && terms.allSatisfy { hit.snippet.localizedCaseInsensitiveContains($0) }
         }
     }
 
     /// `recent --moments` / `rpc moments` output: each moment names its items, oldest first.
-    private func moments(feeders: [String], limit: Int? = nil, includeItems: Bool = false) -> [String: Any] {
+    private func moments(feeders: [String], hasImage: Bool = false, limit: Int? = nil, includeItems: Bool = false) -> [String: Any] {
         let calendar = SyntheticFatfishData.calendar
-        let matchedHits = list(feeders: feeders)
+        let matchedHits = list(feeders: feeders, hasImage: hasImage)
         let grouped = Moment.grouped(matchedHits.compactMap { try? MomentItem(hit: $0) })
         let bounded = limit.map { Array(grouped.prefix(max(0, $0))) } ?? grouped
         let moments = bounded.map { moment -> [String: Any] in
@@ -234,10 +248,18 @@ public actor SyntheticBackend: FatfishBackend {
         return reply
     }
 
+    private func fullText(for hit: Hit) -> String {
+        if hit.id == "i3" {
+            return "\(hit.snippet)\n\n## Visible screen text\nApple Pay · Express Checkout\nCard number · Expiry · CVC"
+        }
+        return hit.snippet
+    }
+
     private func show(_ id: String?) -> Result<[String: Any], Refusal> {
         guard let hit = hits.first(where: { $0.id == id }) else { return .failure(Refusal(code: "not_found")) }
         var object = hit.object
-        object["text"] = object.removeValue(forKey: "snippet")
+        object.removeValue(forKey: "snippet")
+        object["text"] = fullText(for: hit)
         return .success(object)
     }
 
@@ -253,9 +275,132 @@ public actor SyntheticBackend: FatfishBackend {
         return ids.compactMap { id in
             guard let hit = byID[id] else { return nil }
             var object = hit.object
-            object["text"] = object.removeValue(forKey: "snippet")
+            object.removeValue(forKey: "snippet")
+            object["text"] = fullText(for: hit)
             return object
         }
+    }
+
+    private func similar(_ request: [String: Any]) -> Result<[[String: Any]], Refusal> {
+        guard let itemID = request["item_id"] as? String, !itemID.isEmpty else {
+            return .failure(Refusal(code: "usage"))
+        }
+        guard let target = hits.first(where: { $0.id == itemID }) else {
+            return .failure(Refusal(code: "not_found"))
+        }
+        guard target.resolvedHasImage else {
+            return .success([])
+        }
+        let limit: Int
+        if let rawLimit = request["limit"] {
+            guard let parsed = Self.exactInt(rawLimit), parsed >= 0 else {
+                return .failure(Refusal(code: "usage"))
+            }
+            limit = parsed
+        } else {
+            limit = 6
+        }
+        let maxDistance: Double?
+        if let rawMax = request["max_distance"] {
+            guard let parsed = Self.exactDouble(rawMax) else {
+                return .failure(Refusal(code: "usage"))
+            }
+            maxDistance = parsed
+        } else {
+            maxDistance = nil
+        }
+        let neighbors: [(id: String, distance: Double, changedTiles: Int)] = switch itemID {
+        case "i3": [("i11", 0.11, 2), ("i4", 0.19, 4)]
+        case "i11": [("i3", 0.11, 2)]
+        case "i4": [("i3", 0.19, 4)]
+        default: []
+        }
+        let byID = Dictionary(hits.map { ($0.id, $0) }) { first, _ in first }
+        var out: [[String: Any]] = []
+        for neighbor in neighbors {
+            if let maxDistance, neighbor.distance > maxDistance { continue }
+            guard let hit = byID[neighbor.id], hit.resolvedHasImage else { continue }
+            var object = hit.object
+            object["distance"] = neighbor.distance
+            object["changed_tiles"] = neighbor.changedTiles
+            out.append(object)
+            if out.count >= limit { break }
+        }
+        return .success(out)
+    }
+
+    private func ingest(arguments: [String], stdin: Data) -> Result<[String: Any], Refusal> {
+        func value(_ flag: String) -> String? {
+            guard let idx = arguments.firstIndex(of: flag), idx + 1 < arguments.count else { return nil }
+            return arguments[idx + 1]
+        }
+        guard value("--feeder") == "note", value("--image") == "-" else {
+            return .failure(Refusal(code: "usage"))
+        }
+        let noteSource = sources.first { $0.feeder == .note }
+        switch noteSource?.state {
+        case nil, .off:
+            return .success(["v": 1, "line": 1, "status": "rejected", "code": "source_disabled"])
+        case .paused:
+            return .success(["v": 1, "line": 1, "status": "rejected", "code": "source_paused"])
+        default:
+            break
+        }
+        guard let payload = (try? JSONSerialization.jsonObject(with: stdin)) as? [String: Any] else {
+            return .success(["v": 1, "line": 1, "status": "rejected", "code": "invalid_json"])
+        }
+        guard Self.exactInt(payload["v"]) == 1 else {
+            return .success(["v": 1, "line": 1, "status": "rejected", "code": "unsupported_version"])
+        }
+        let userText = (payload["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let ref = payload["ref"] as? String
+        let locator = payload["locator"] as? String
+        let ocr = payload["ocr"] as? [String: Any]
+        let ocrLineTexts: [String] = (ocr?["lines"] as? [[String: Any]] ?? []).compactMap { line in
+            let text = (line["t"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return text.isEmpty ? nil : text
+        }
+        if userText.contains("API_TOKEN=")
+            || (ref?.contains("API_TOKEN=") ?? false)
+            || (locator?.contains("API_TOKEN=") ?? false)
+            || ocrLineTexts.contains(where: { $0.contains("API_TOKEN=") })
+        {
+            return .success(["v": 1, "line": 1, "status": "rejected", "code": "secret_detected"])
+        }
+        guard let ocr, Self.exactInt(ocr["v"]) == 1, let ocrStatus = ocr["status"] as? String else {
+            return .success(["v": 1, "line": 1, "status": "rejected", "code": "ocr_required"])
+        }
+        if ocrStatus == "timeout" {
+            return .success(["v": 1, "line": 1, "status": "rejected", "code": "ocr_timeout"])
+        }
+        guard ocrStatus == "ok" else {
+            return .success(["v": 1, "line": 1, "status": "rejected", "code": "ocr_required"])
+        }
+        guard let image = payload["image"] as? [String: Any],
+            (image["mime_type"] as? String) == "image/png",
+            let b64 = image["data_base64"] as? String,
+            !b64.isEmpty,
+            Data(base64Encoded: b64) != nil
+        else {
+            return .success(["v": 1, "line": 1, "status": "rejected", "code": "invalid_image"])
+        }
+        let combined: String
+        if !userText.isEmpty && !ocrLineTexts.isEmpty {
+            combined = "\(userText)\n\n## Visible screen text\n\(ocrLineTexts.joined(separator: "\n"))"
+        } else if !userText.isEmpty {
+            combined = userText
+        } else if !ocrLineTexts.isEmpty {
+            combined = "## Visible screen text\n\(ocrLineTexts.joined(separator: "\n"))"
+        } else {
+            return .success(["v": 1, "line": 1, "status": "rejected", "code": "empty_text"])
+        }
+        stored += 1
+        let hit = Hit(
+            id: "s\(stored)", feeder: "note", ref: ref, locator: locator,
+            at: SyntheticFatfishData.now.addingTimeInterval(TimeInterval(stored)).formatted(.iso8601),
+            snippet: combined, image: true)
+        hits.insert(hit, at: 0)
+        return .success(["v": 1, "line": 1, "status": "ok", "id": hit.id, "image": true])
     }
 
     /// Stores like `ingest`: a source that is off or paused stores nothing, and neither does a secret.
@@ -404,6 +549,18 @@ public actor SyntheticBackend: FatfishBackend {
         return .success(["v": 1, "ok": true, "forgotten": going.count, "forgotten_gaps": 0])
     }
 
+    private static func exactInt(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let intValue = number.intValue
+        return number.doubleValue == Double(intValue) ? intValue : nil
+    }
+
+    private static func exactDouble(_ value: Any?) -> Double? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let doubleValue = number.doubleValue
+        return doubleValue.isFinite ? doubleValue : nil
+    }
+
     private static func reply(_ result: Result<[String: Any], Refusal>) -> Data {
         switch result {
         case .success(let object): line(object)
@@ -431,6 +588,7 @@ extension Hit {
             "v": 1, "id": id, "feeder": feeder, "ref": ref ?? NSNull(), "locator": locator ?? NSNull(), "at": at, "snippet": snippet,
         ]
         if image == true { object["image"] = true }
+        if let nearDuplicateOf { object["near_duplicate_of"] = nearDuplicateOf }
         return object
     }
 }

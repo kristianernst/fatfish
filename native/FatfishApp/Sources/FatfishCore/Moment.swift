@@ -23,10 +23,12 @@ public struct MomentItem: Identifiable, Hashable, Sendable {
     public let body: String
     public let capturedAt: Date
     public let hasImage: Bool
+    /// The item ID this item is a visual near-duplicate of, if the journal reported one.
+    public let nearDuplicateOf: String?
 
     public init(
         id: String, kind: ItemKind, app: AppIdentity, place: String? = nil, title: String, body: String = "",
-        capturedAt: Date, hasImage: Bool = false
+        capturedAt: Date, hasImage: Bool = false, nearDuplicateOf: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -36,6 +38,7 @@ public struct MomentItem: Identifiable, Hashable, Sendable {
         self.body = body
         self.capturedAt = capturedAt
         self.hasImage = hasImage
+        self.nearDuplicateOf = nearDuplicateOf
     }
 }
 
