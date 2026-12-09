@@ -351,14 +351,22 @@ private func makeTinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
                 id=${line#*\"id\":}; id=${id%%[,\}]*}
                 if printf '%s' "$line" | grep -q '"cmd":"slow_show_image"'; then
                   : > "$0.started"
-                  sleep 0.15
+                  waited=0
+                  while [ ! -f "$0.release" ] && [ "$waited" -lt 400 ]; do
+                    sleep 0.01
+                    waited=$((waited + 1))
+                  done
                   cp "$0.fixture.png" "$0.views/late.png"
                   chmod 0600 "$0.views/late.png"
                   : > "$0.materialized"
                   printf '{"id":%s,"ok":true,"result":{"id":"late-1","image_path":"%s","mime_type":"image/png","width":16,"height":12}}\n' "$id" "$0.views/late.png"
                 elif printf '%s' "$line" | grep -q '"cmd":"slow_outside_image"'; then
                   : > "$0.outside_started"
-                  sleep 0.15
+                  waited=0
+                  while [ ! -f "$0.outside_release" ] && [ "$waited" -lt 400 ]; do
+                    sleep 0.01
+                    waited=$((waited + 1))
+                  done
                   cp "$0.fixture.png" "$0.outside/secret.png"
                   chmod 0600 "$0.outside/secret.png"
                   : > "$0.outside_materialized"
@@ -392,6 +400,8 @@ private func makeTinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
         let started = await waitForFile(at: URL(fileURLWithPath: fake.executable.path + ".started"))
         #expect(started)
         cancelledViewTask.cancel()
+        try? await Task.sleep(for: .milliseconds(30))
+        try Data().write(to: URL(fileURLWithPath: fake.executable.path + ".release"))
         await #expect(throws: FatfishError.busy) { _ = try await cancelledViewTask.value }
 
         // Child materialized the view file and transport immediately unlinked it upon discarding the late reply.
@@ -408,6 +418,8 @@ private func makeTinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
         let outsideStarted = await waitForFile(at: URL(fileURLWithPath: fake.executable.path + ".outside_started"))
         #expect(outsideStarted)
         cancelledOutsideTask.cancel()
+        try? await Task.sleep(for: .milliseconds(30))
+        try Data().write(to: URL(fileURLWithPath: fake.executable.path + ".outside_release"))
         await #expect(throws: FatfishError.busy) { _ = try await cancelledOutsideTask.value }
         #expect(fm.fileExists(atPath: fake.executable.path + ".outside_materialized"))
         #expect(fm.fileExists(atPath: outsideDir.appending(path: "secret.png").path))

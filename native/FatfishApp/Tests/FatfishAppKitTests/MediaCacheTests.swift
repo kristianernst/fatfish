@@ -175,7 +175,11 @@ import Testing
                   count=$((count + 1))
                   if [ "$count" -eq 1 ]; then
                     : > "$0.first_started"
-                    sleep 0.15
+                    waited=0
+                    while [ ! -f "$0.release" ] && [ "$waited" -lt 400 ]; do
+                      sleep 0.01
+                      waited=$((waited + 1))
+                    done
                     cp "$0.fixture" "$0.views/first.png"
                     chmod 0600 "$0.views/first.png"
                     : > "$0.first_materialized"
@@ -215,6 +219,9 @@ import Testing
         }
         #expect(fm.fileExists(atPath: startedURL.path))
         firstTask.cancel()
+        // Wait briefly so Swift cancellation propagates into `FatfishTransport` before releasing the child reply.
+        try? await Task.sleep(for: .milliseconds(30))
+        try Data().write(to: URL(fileURLWithPath: executable.path + ".release"))
         await firstTask.value
 
         #expect(!cache.missingPictures.contains(item.id))
