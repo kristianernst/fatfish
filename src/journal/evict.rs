@@ -13,11 +13,21 @@ pub(super) const FORGET_CHUNK_LIMIT: usize = 250;
 /// Reads always filter `expires_at_utc > now` immediately with zero visibility lag.
 const EXPIRY_CADENCE_SECS: i64 = 3600;
 pub(super) const LAST_EXPIRY_KEY: &str = "last_expiry_at";
+pub(super) const FEED_EPOCH_KEY: &str = "feed_epoch";
+pub(super) const TOMBSTONE_PREFIX: &str = "tombstone:";
 
-/// Live image payload total driven from the refs covering index, reading `length(data)` from
-/// the record header instead of walking overflow pages for `encoded_bytes`.
+/// Unpinned live image payload total driven from the refs covering index, excluding any
+/// payload with a live pinned reference (matching `select_evictions` so pinned images
+/// never cause repeated no-op ring scans), reading `length(data)` from the record header.
 pub(super) const RING_SIZE_SQL: &str = "SELECT COALESCE(SUM(length(p.data)),0) \
-     FROM (SELECT DISTINCT r.payload_id AS pid FROM observation_payloads r WHERE r.modality='image' AND r.expires_at_utc>?1) d \
+     FROM (\
+       SELECT r.payload_id AS pid \
+       FROM observation_payloads r \
+       LEFT JOIN appshot_meta m ON m.observation_id=r.observation_id \
+       WHERE r.modality='image' AND r.expires_at_utc>?1 \
+       GROUP BY r.payload_id \
+       HAVING MAX(COALESCE(m.pinned, 0))=0\
+     ) d \
      CROSS JOIN payloads p ON p.payload_id=d.pid";
 
 /// Keyset-paged live image refs ordered by `(wall_start_utc, device_sequence, observation_id)`.
@@ -43,6 +53,14 @@ pub(super) const EXPIRED_REFS_BATCH_SQL: &str = "SELECT rowid, observation_id, m
 /// Index-backed existence probe for 7-day cold `session_frames` expiry (`session_frames_by_created`).
 pub(super) const EXPIRED_SESSION_FRAMES_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM session_frames WHERE created_at<=?1)";
+
+/// Primary-key range probe for expired 30-day forget tombstones in `schema_meta`.
+/// `';'` is ASCII `':' + 1`, so `key >= 'tombstone:' AND key < 'tombstone;'` seeks the PK index.
+pub(super) const EXPIRED_TOMBSTONES_SQL: &str = "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key>='tombstone:' AND key<'tombstone;' AND value<=?1)";
+
+/// Bounded deletion of expired 30-day forget tombstones via `schema_meta` PK range seek.
+pub(super) const DELETE_EXPIRED_TOMBSTONES_SQL: &str = "DELETE FROM schema_meta WHERE key IN (\
+     SELECT key FROM schema_meta WHERE key>='tombstone:' AND key<'tombstone;' AND value<=?1 LIMIT ?2)";
 
 /// Index-only sweep for orphaned payloads (`SCAN p USING COVERING INDEX` + `SEARCH r USING COVERING INDEX`).
 pub(super) const ORPHAN_PAYLOADS_SQL: &str = "SELECT p.payload_id, p.workspace_id, p.modality \
@@ -131,6 +149,21 @@ impl Journal {
             }
             if count < QUERY_PAGE {
                 break;
+            }
+        }
+        // Match RING_SIZE_SQL (`HAVING MAX(COALESCE(m.pinned, 0)) = 0`): any unpinned
+        // observation sharing a deduplicated payload with a live pinned observation cannot
+        // reclaim disk bytes if evicted, so keep its image link protected while pinned.
+        if entries.iter().any(|e| e.pinned) {
+            let pinned_payloads: std::collections::HashSet<String> = entries
+                .iter()
+                .filter(|e| e.pinned)
+                .map(|e| e.payload_id.clone())
+                .collect();
+            for entry in &mut entries {
+                if pinned_payloads.contains(&entry.payload_id) {
+                    entry.pinned = true;
+                }
             }
         }
         let now_secs = OffsetDateTime::parse(&now, &Rfc3339)
@@ -271,7 +304,45 @@ pub(super) fn expiry_sweep_due(db: &Connection, now: &str) -> Result<bool, Strin
     Ok(now_at < last_at || now_at - last_at >= Duration::seconds(EXPIRY_CADENCE_SECS))
 }
 
-/// What expiry deletes at `now` (canonical): (records, coverage gaps).
+/// Reads `schema_meta.feed_epoch`, defaulting to `0` on older Format 6 journals where the
+/// key has not been written yet.
+pub(super) fn read_feed_epoch(db: &Connection) -> Result<u64, String> {
+    match db.scalar(
+        "SELECT value FROM schema_meta WHERE key=?1",
+        &[Param::Text(FEED_EPOCH_KEY)],
+    )? {
+        Cell::Text(value) => value
+            .parse::<u64>()
+            .map_err(|_| "journal_column_type".into()),
+        Cell::Null => Ok(0),
+        _ => Err("journal_column_type".into()),
+    }
+}
+
+/// Atomically increments `schema_meta.feed_epoch` inside the caller's write transaction.
+pub(super) fn bump_feed_epoch(db: &Connection) -> Result<u64, String> {
+    let next = read_feed_epoch(db)?.saturating_add(1);
+    let encoded = next.to_string();
+    db.execute(
+        "INSERT INTO schema_meta(key, value) VALUES(?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        &[Param::Text(FEED_EPOCH_KEY), Param::Text(&encoded)],
+    )?;
+    Ok(next)
+}
+
+/// Key in `schema_meta` for a 30-day keyed forget tombstone: `tombstone:<source_id>:<submission_id>`.
+pub(super) fn tombstone_key(source_id: &str, submission_id: &str) -> String {
+    let mut key =
+        String::with_capacity(TOMBSTONE_PREFIX.len() + source_id.len() + 1 + submission_id.len());
+    key.push_str(TOMBSTONE_PREFIX);
+    key.push_str(source_id);
+    key.push(':');
+    key.push_str(submission_id);
+    key
+}
+
+/// What expiry deletes at `now` (canonical): (records/tombstones, coverage gaps).
 pub(super) fn expired(db: &Connection, now: &str) -> Result<(bool, bool), String> {
     let mut records = db.scalar(
         "SELECT EXISTS(SELECT 1 FROM observation_payloads WHERE expires_at_utc<=?1) OR EXISTS(SELECT 1 FROM observations WHERE expires_at_utc<=?1)",
@@ -281,6 +352,9 @@ pub(super) fn expired(db: &Connection, now: &str) -> Result<(bool, bool), String
     if !records {
         records = db.scalar(EXPIRED_SESSION_FRAMES_SQL, &[Param::Text(&seven_days_ago)])?
             != Cell::Integer(0);
+    }
+    if !records {
+        records = db.scalar(EXPIRED_TOMBSTONES_SQL, &[Param::Text(now)])? != Cell::Integer(0);
     }
     let gaps = db.scalar(
         "SELECT EXISTS(SELECT 1 FROM coverage_gaps WHERE wall_end_utc<=?1)",
@@ -369,6 +443,11 @@ pub(super) fn expire_due_chunk(
             "DELETE FROM session_frames WHERE rowid IN (\
              SELECT rowid FROM session_frames WHERE created_at<=?1 LIMIT ?2)",
             &[Param::Text(&gaps_before), Param::Integer(limit_i64)],
+        )?;
+        // Sweep expired 30-day keyed forget tombstones stored in schema_meta.
+        db.execute(
+            DELETE_EXPIRED_TOMBSTONES_SQL,
+            &[Param::Text(now), Param::Integer(limit_i64)],
         )?;
         collect_orphans(db)?;
         let more = expired(db, now)? != (false, false);

@@ -62,7 +62,7 @@ mod ipc {
     use std::fs::{self, DirBuilder, File, OpenOptions};
     use std::io::{ErrorKind, Read, Write};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
@@ -209,16 +209,19 @@ mod ipc {
     /// Read-only verification that `dir` is a real directory (not a symlink),
     /// owned by our euid, with mode `0700` (no group/other bits).
     fn check_private_dir(dir: &Path) -> Result<(), String> {
-        let meta = fs::symlink_metadata(dir).map_err(|_| "embed_ipc_dir_invalid")?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err("embed_ipc_dir_invalid".into());
-        }
-        // SAFETY: geteuid has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        if meta.uid() != uid || (meta.mode() & 0o077) != 0 {
-            return Err("embed_ipc_dir_permissions".into());
-        }
-        Ok(())
+        crate::storage::host::verify_private_dir(dir)
+            .map(|_| ())
+            .map_err(|err| {
+                match err {
+                    crate::storage::host::PrivatePathError::Missing
+                    | crate::storage::host::PrivatePathError::WrongType => "embed_ipc_dir_invalid",
+                    crate::storage::host::PrivatePathError::WrongOwner
+                    | crate::storage::host::PrivatePathError::PermissionsTooOpen => {
+                        "embed_ipc_dir_permissions"
+                    }
+                }
+                .into()
+            })
     }
 
     /// Ensures `dir` exists as a real `0700` directory owned by our euid.
@@ -238,12 +241,8 @@ mod ipc {
         if meta.file_type().is_symlink() {
             return Err("embed_ipc_socket_symlink".into());
         }
-        // SAFETY: geteuid has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        if meta.uid() != uid || (meta.mode() & 0o077) != 0 {
-            return Err("embed_ipc_socket_permissions".into());
-        }
-        Ok(())
+        crate::storage::host::check_private_owner_and_mode(&meta)
+            .map_err(|_| "embed_ipc_socket_permissions".into())
     }
 
     /// Verifies the connected peer belongs to our own effective UID using

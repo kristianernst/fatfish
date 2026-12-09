@@ -1,8 +1,9 @@
 use super::super::hybrid::LOAD_SQL;
 use super::read::{
     ACTIVITY_LAST_SQL, ACTIVITY_LOCATORS_SQL, ACTIVITY_SQL, CONTEXT_SQL, GAPS_SQL, ITEMS_SQL,
-    LATEST_SOURCE_EVENT_SQL, LATEST_WORKSPACE_EVENT_SQL, OLDEST_EVIDENCE_SQL, READ_RECORD_SQL,
-    READ_RECORDS_SQL, RECENT_SQL, SEARCH_SQL,
+    LATEST_SOURCE_EVENT_SQL, LATEST_WORKSPACE_EVENT_SQL, OLDEST_EVIDENCE_SQL,
+    PREVIEW_FORGET_ITEM_SQL, READ_RECORD_SQL, READ_RECORDS_SQL, RECENT_SQL, SEARCH_SQL,
+    SNAPSHOT_PREVIEW_FORGET_ITEM_SQL,
 };
 use super::*;
 
@@ -565,4 +566,57 @@ fn fast_activity_skip_scan_and_batched_reads_use_indexes() {
     let aliases: Vec<_> = batch_items.iter().map(|(a, _)| a.as_str()).collect();
     assert_eq!(aliases, ["j", "o"], "{batch_items:?}");
     inner_loops_are_keyed(&batch_items);
+}
+
+#[test]
+fn forget_item_preview_uses_indexed_union_without_scanning_observations() {
+    let fixture = Fixture::new();
+    let journal = fixture.create();
+
+    for (name, sql, params) in [
+        (
+            "PREVIEW_FORGET_ITEM_SQL",
+            PREVIEW_FORGET_ITEM_SQL,
+            &[Param::Text("personal"), Param::Text("obs-id")][..],
+        ),
+        (
+            "SNAPSHOT_PREVIEW_FORGET_ITEM_SQL",
+            SNAPSHOT_PREVIEW_FORGET_ITEM_SQL,
+            &[
+                Param::Text("personal"),
+                Param::Text("obs-id"),
+                Param::Text(DATE),
+            ][..],
+        ),
+    ] {
+        let eqp = details(&journal, sql, params);
+        assert!(
+            eqp.iter()
+                .all(|d| !d.contains("SCAN o") && !d.contains("SCAN observations")),
+            "{name} must never scan observations: {eqp:?}"
+        );
+        assert!(
+            eqp.iter()
+                .all(|d| !d.contains("SCAN s") && !d.contains("SCAN l")),
+            "{name} must never scan sessions or session_links: {eqp:?}"
+        );
+        let obs_seeks = eqp
+            .iter()
+            .filter(|d| d.contains("SEARCH o USING") && d.contains("observation_id=?"))
+            .count();
+        assert_eq!(
+            obs_seeks, 2,
+            "{name} must do keyed observation_id seeks in both UNION arms: {eqp:?}"
+        );
+        assert!(
+            eqp.iter()
+                .any(|d| d.contains("SEARCH s USING INDEX sessions_by_brief")),
+            "{name} must seek sessions via sessions_by_brief: {eqp:?}"
+        );
+        assert!(
+            eqp.iter()
+                .any(|d| d.contains("SEARCH l USING INDEX session_links_by_session")),
+            "{name} must seek session_links via session_links_by_session: {eqp:?}"
+        );
+    }
 }

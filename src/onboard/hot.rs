@@ -448,9 +448,17 @@ impl HotStore {
         }
         let _ = fs::File::open(&root).and_then(|d| d.sync_all());
 
-        let cipher = VerifiedCipher::linked()?;
         let db_path = session_dir.join("hot.db");
-        let db = cipher.open_hot(&db_path, dek.as_ref(), false)?;
+        let db = match VerifiedCipher::linked()
+            .and_then(|cipher| cipher.open_hot(&db_path, dek.as_ref(), false))
+        {
+            Ok(db) => db,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&session_dir);
+                let _ = fs::File::open(&root).and_then(|d| d.sync_all());
+                return Err(err);
+            }
+        };
         drop(dek);
 
         Ok(Self {
@@ -606,12 +614,6 @@ impl HotStore {
             "UPDATE meta SET status='stopped', stopped_at_ms=?1 WHERE singleton=1",
             &[Param::Integer(stopped_at_ms)],
         )
-    }
-
-    pub fn set_hold_until(&self, hold_until_ms: Option<i64>) -> Result<(), String> {
-        let p = hold_until_ms.map_or(Param::Null, Param::Integer);
-        self.db
-            .execute("UPDATE meta SET hold_until_ms=?1 WHERE singleton=1", &[p])
     }
 
     /// Atomically sets `status='committed'` and `hold_until_ms=?1` in a single write transaction
@@ -980,21 +982,6 @@ impl HotStore {
         )
     }
 
-    pub fn update_frame_scene_and_deictic(
-        &self,
-        seq: i64,
-        scene_id: Option<i64>,
-        deictic_score: f64,
-    ) -> Result<(), String> {
-        let sc = scene_id.map_or(Param::Null, Param::Integer);
-        let bp = (deictic_score.clamp(0.0, 1.0) * 10_000.0).round() as i64;
-        self.db.execute(
-            "UPDATE hot_frames SET scene_id=?1, deictic_score=?2 \
-             WHERE seq=?3 AND (scene_id IS NOT ?1 OR deictic_score<>?2)",
-            &[sc, Param::Integer(bp), Param::Integer(seq)],
-        )
-    }
-
     fn write_scenes_inner(&self, scenes: &[HotSceneRow]) -> Result<(), String> {
         self.db.execute("DELETE FROM hot_scenes", &[])?;
         for s in scenes {
@@ -1014,10 +1001,6 @@ impl HotStore {
             )?;
         }
         Ok(())
-    }
-
-    pub fn replace_scenes(&self, scenes: &[HotSceneRow]) -> Result<(), String> {
-        self.with_write_txn(|| self.write_scenes_inner(scenes))
     }
 
     /// Atomically replaces scenes and updates only frames whose `scene_id` or `deictic_score`

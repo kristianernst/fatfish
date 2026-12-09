@@ -208,9 +208,10 @@ fn eqp_details(journal: &Journal, sql: &str, params: &[Param<'_>]) -> Vec<String
 #[test]
 fn evict_statements_use_covering_indexes_and_keyed_deletes() {
     use super::super::evict::{
-        DELETE_ORPHAN_EMBEDDINGS_SQL, DELETE_ORPHAN_FTS_SQL, DELETE_ORPHAN_PAYLOADS_SQL,
-        EXPIRED_OBS_BATCH_SQL, EXPIRED_REFS_BATCH_SQL, EXPIRED_SESSION_FRAMES_SQL,
-        ORPHAN_PAYLOADS_SQL, RING_ROWS_SQL, RING_SIZE_SQL,
+        DELETE_EXPIRED_TOMBSTONES_SQL, DELETE_ORPHAN_EMBEDDINGS_SQL, DELETE_ORPHAN_FTS_SQL,
+        DELETE_ORPHAN_PAYLOADS_SQL, EXPIRED_OBS_BATCH_SQL, EXPIRED_REFS_BATCH_SQL,
+        EXPIRED_SESSION_FRAMES_SQL, EXPIRED_TOMBSTONES_SQL, ORPHAN_PAYLOADS_SQL, RING_ROWS_SQL,
+        RING_SIZE_SQL,
     };
 
     let f = Fixture::new();
@@ -303,6 +304,25 @@ fn evict_statements_use_covering_indexes_and_keyed_deletes() {
             .iter()
             .any(|d| d.contains("USING COVERING INDEX session_frames_by_created")),
         "EXPIRED_SESSION_FRAMES_SQL must use session_frames_by_created without scanning png_bytes: {expired_frames:?}"
+    );
+
+    let expired_tombstones = eqp_details(&j, EXPIRED_TOMBSTONES_SQL, &[Param::Text(DATE)]);
+    assert!(
+        expired_tombstones
+            .iter()
+            .any(|d| d.contains("SEARCH schema_meta USING INDEX") && d.contains("key>")),
+        "EXPIRED_TOMBSTONES_SQL must range-seek schema_meta PK: {expired_tombstones:?}"
+    );
+    let del_tombstones = eqp_details(
+        &j,
+        DELETE_EXPIRED_TOMBSTONES_SQL,
+        &[Param::Text(DATE), Param::Integer(100)],
+    );
+    assert!(
+        del_tombstones
+            .iter()
+            .any(|d| d.contains("SEARCH schema_meta USING INDEX") && d.contains("key>")),
+        "DELETE_EXPIRED_TOMBSTONES_SQL must range-seek schema_meta PK: {del_tombstones:?}"
     );
 
     let orphans = eqp_details(&j, ORPHAN_PAYLOADS_SQL, &[]);

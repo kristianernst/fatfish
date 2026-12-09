@@ -350,11 +350,32 @@ fn quote_fts_token(term: &str, prefix: bool) -> String {
     out
 }
 
+/// Pre-registers `temp._ff_vocab` (`fts5vocab(main, text_search, row)`) in SQLite's
+/// in-memory `temp` schema BEFORE `PRAGMA query_only=ON` is set on read-only connections.
+/// Never writes to `journal.db`; silently ignores any error (e.g. absent `text_search`) so
+/// the bounded fallback path remains intact.
+pub(in crate::journal) fn init_fts5vocab_if_present(db: &Connection) {
+    if db
+        .scalar(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='text_search' LIMIT 1",
+            &[],
+        )
+        .ok()
+        .is_some_and(|cell| cell != Cell::Null)
+    {
+        let _ = db.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS temp._ff_vocab USING fts5vocab(main, text_search, row)",
+            &[],
+        );
+    }
+}
+
 /// Primary path: prepares `fts5vocab(main, text_search, row)` in `temp`.
-/// Checks `sqlite_temp_master` first (and `PRAGMA query_only` on cold connections)
-/// so repeated 0-hit/typo queries do not execute `CREATE` and flush the prepared-statement
-/// LRU cache. Returns `None` on read-only connections (`PRAGMA query_only=ON`) where
-/// creating temp virtual tables is disallowed, triggering the bounded fallback.
+/// Checks `sqlite_temp_master` first so read-only connections that pre-registered
+/// `temp._ff_vocab` before `PRAGMA query_only=ON` (and repeated 0-hit/typo queries on
+/// read-write connections) reuse it immediately without executing `CREATE` or flushing
+/// the prepared-statement LRU cache. Returns `None` only when `PRAGMA query_only=ON`
+/// and `_ff_vocab` was not pre-registered, triggering the bounded fallback.
 fn try_init_fts5vocab(db: &Connection) -> Option<bool> {
     if db
         .scalar(
@@ -609,11 +630,12 @@ mod tests {
     }
 
     #[test]
-    fn typo_expansion_works_on_both_rw_fts5vocab_and_readonly_snapshot_fallback() {
+    fn typo_expansion_uses_fts5vocab_on_rw_readonly_snapshot_and_persistent_and_matches_fallback() {
         use crate::clock::{ManualClock, WallClock};
-        use crate::engine::{Ask, Engine, Paths, Reader, Reads};
+        use crate::engine::{Ask, Engine, Paths, Reader, Reads, Selector};
         use crate::ids::{Feeder, WorkspaceId};
-        use crate::journal::Filter;
+        use crate::journal::{Filter, Journal, Snapshot};
+        use crate::storage::VerifiedCipher;
         use std::rc::Rc;
         use std::time::Duration;
 
@@ -665,14 +687,64 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let rw_exp_stripe = expand_fts_query(
+            engine.journal().db(),
+            ws.as_str(),
+            "sqlcypher amalgamation",
+            " AND ",
+        )
+        .unwrap();
+        let rw_exp_oauth = expand_fts_query(
+            engine.journal().db(),
+            ws.as_str(),
+            "oath token refesh",
+            " AND ",
+        )
+        .unwrap();
         drop(engine);
 
-        // Read-only snapshot connection (`PRAGMA query_only=ON`) cannot create temp virtual tables
-        // and transparently uses the bounded workspace-scoped `text_search` fallback.
-        let reader = Reader::open(&paths, clock, Duration::ZERO).unwrap();
+        // 1. Read-only Reader (`open_read_with_views` -> `Snapshot`) pre-registers temp._ff_vocab
+        // before PRAGMA query_only=ON so it takes the fast fts5vocab path while staying read-only.
+        let reader = Reader::open(&paths, clock.clone(), Duration::ZERO).unwrap();
+        assert_eq!(
+            reader
+                .journal()
+                .db()
+                .scalar("PRAGMA query_only", &[])
+                .unwrap(),
+            Cell::Integer(1)
+        );
         assert!(
-            try_init_fts5vocab(reader.journal().db()).is_none(),
-            "read-only snapshot connection must exercise fallback path"
+            reader
+                .journal()
+                .db()
+                .execute("DELETE FROM observations", &[])
+                .is_err(),
+            "read-only reader must still refuse writes"
+        );
+        assert!(
+            try_init_fts5vocab(reader.journal().db()).is_some(),
+            "read-only Reader must use pre-registered temp._ff_vocab"
+        );
+        assert_eq!(
+            expand_fts_query(
+                reader.journal().db(),
+                ws.as_str(),
+                "sqlcypher amalgamation",
+                " AND "
+            )
+            .unwrap(),
+            rw_exp_stripe
+        );
+        assert_eq!(
+            expand_fts_query(
+                reader.journal().db(),
+                ws.as_str(),
+                "oath token refesh",
+                " AND "
+            )
+            .unwrap(),
+            rw_exp_oauth
         );
         let ro_hits = reader
             .journal()
@@ -700,6 +772,100 @@ mod tests {
                 .is_empty()
         );
         drop(reader);
+
+        // 2. Direct `Snapshot::open` also pre-registers temp._ff_vocab before PRAGMA query_only=ON.
+        let key = crate::engine::read_key_bytes(&paths).unwrap();
+        let snap = Snapshot::open(&paths.journal, key.as_ref(), Box::new(clock.clone())).unwrap();
+        assert_eq!(
+            snap.db().scalar("PRAGMA query_only", &[]).unwrap(),
+            Cell::Integer(1)
+        );
+        assert!(
+            try_init_fts5vocab(snap.db()).is_some(),
+            "Snapshot::open must pre-register temp._ff_vocab"
+        );
+        assert_eq!(
+            expand_fts_query(snap.db(), ws.as_str(), "sqlcypher amalgamation", " AND ").unwrap(),
+            rw_exp_stripe
+        );
+        drop(snap);
+
+        // 3. Persistent read-only Journal (`open_persistent_read_with_views`, used by `fatfish rpc`)
+        // uses temp._ff_vocab AND survives an external `forget --all` (which drops/recreates text_search).
+        let (persistent, guard, mut dv, mut sv) = Journal::open_persistent_read_with_views(
+            &paths.journal,
+            key.as_ref(),
+            Box::new(clock.clone()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            persistent.db().scalar("PRAGMA query_only", &[]).unwrap(),
+            Cell::Integer(1)
+        );
+        assert!(
+            try_init_fts5vocab(persistent.db()).is_some(),
+            "persistent read-only Journal must use pre-registered temp._ff_vocab"
+        );
+        assert_eq!(
+            expand_fts_query(
+                persistent.db(),
+                ws.as_str(),
+                "sqlcypher amalgamation",
+                " AND "
+            )
+            .unwrap(),
+            rw_exp_stripe
+        );
+        let p_hits = persistent
+            .search_filtered(&ws, "stirpe webhoook signature", &Filter::default(), 10)
+            .unwrap();
+        assert_eq!(p_hits.len(), 1);
+        assert_eq!(p_hits[0].envelope["item"]["ref"], "r-stripe");
+        // Drop shared lock so an external writer can run `forget --all` + re-ingest.
+        drop(guard);
+
+        // 4. Raw read-only Connection without pre-registered temp._ff_vocab still exercises
+        // `load_vocab_fallback` and produces identical typo expansions.
+        let cipher = VerifiedCipher::linked().unwrap();
+        let raw_ro = cipher
+            .open(&paths.journal.join("journal.db"), key.as_ref(), true)
+            .unwrap();
+        assert!(
+            try_init_fts5vocab(&raw_ro).is_none(),
+            "raw query_only connection without pre-init must exercise fallback path"
+        );
+        assert_eq!(
+            expand_fts_query(&raw_ro, ws.as_str(), "sqlcypher amalgamation", " AND ").unwrap(),
+            rw_exp_stripe,
+            "fallback expansion must match fts5vocab expansion"
+        );
+        assert_eq!(
+            expand_fts_query(&raw_ro, ws.as_str(), "oath token refesh", " AND ").unwrap(),
+            rw_exp_oauth,
+            "fallback expansion must match fts5vocab expansion"
+        );
+        drop(raw_ro);
+
+        // Verify persistent reader survives external `forget --all` (rebuilding text_search) + new ingest.
+        let mut writer = Engine::open(&paths, clock.clone(), Duration::ZERO).unwrap();
+        writer.forget(&Selector::All).unwrap();
+        writer
+            .ingest(
+                br#"{"v":1,"feeder":"note","text":"Rebuilt postgresql replication slot check","ref":"r-pg"}"#,
+            )
+            .unwrap();
+        drop(writer);
+        let _guard2 = persistent.lock_shared().unwrap();
+        assert!(persistent.sync_external_changes(&mut dv, &mut sv).unwrap());
+        let after_rebuild = persistent
+            .search_filtered(&ws, "postgrsql replication", &Filter::default(), 10)
+            .unwrap();
+        assert_eq!(after_rebuild.len(), 1);
+        assert_eq!(after_rebuild[0].envelope["item"]["ref"], "r-pg");
+        drop(_guard2);
+        drop(persistent);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -130,7 +130,7 @@ impl Journal {
                 survivors.push(rep);
             } else {
                 metadata["modality_status"][kind] = json!("failed");
-                model::erase_json(&mut rep);
+                schema::zeroize_json(&mut rep);
             }
         }
         if survivors.len() == 1 {

@@ -74,6 +74,10 @@ fn rebuilt(db: &Connection, table: &str) -> Vec<(i64, Value)> {
             let env = compact::parse_envelope(&row[1..]).unwrap();
             let id = compact::row_observation_id(&row[1..]).unwrap();
             assert_eq!(env.0["observation_id"].as_str(), Some(id.as_str()));
+            let mut owned_row = row[1..].to_vec();
+            let (owned_id, _, _, owned_env) = compact::parse_row_owned(&mut owned_row).unwrap();
+            assert_eq!(owned_id, id);
+            assert_eq!(owned_env.0, env.0);
             (integer(row[0].clone()).unwrap(), env.0.clone())
         })
         .collect()

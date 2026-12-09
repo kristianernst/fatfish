@@ -67,35 +67,16 @@ pub(super) fn write_key(path: &Path, key: &[u8; 32]) -> Result<KeyPublish, Error
 /// never reaped. Unlinking a hard-linked temp only drops that name: a published
 /// `agents.key` keeps its bytes and goes back to one link.
 pub(super) fn reap_stale_key_temps(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    let mut removed = false;
-    for entry in entries.flatten() {
-        if !entry.file_name().to_str().is_some_and(is_stale_key_temp) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() || meta.uid() != euid || meta.mode() & 0o077 != 0 || meta.len() > 32 {
-            continue;
-        }
-        if fs::remove_file(&path).is_ok() {
-            removed = true;
-        }
-    }
-    if removed && let Ok(dir_file) = fs::File::open(dir) {
-        let _ = dir_file.sync_all();
-    }
+    reap_stale(dir, ".agents.key.", 10, false);
 }
 
 /// Removes `.agents.init.<pid>.<nonce>` staging directories left behind by a killed `init`
 /// whose creating pid is no longer alive. Never touches live pids, symlinks, or foreign dirs.
 pub(super) fn reap_stale_init_dirs(dir: &Path) {
+    reap_stale(dir, ".agents.init.", 16, true);
+}
+
+fn reap_stale(dir: &Path, prefix: &str, radix: u32, is_dir: bool) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -103,21 +84,26 @@ pub(super) fn reap_stale_init_dirs(dir: &Path) {
     let euid = unsafe { libc::geteuid() };
     let mut removed = false;
     for entry in entries.flatten() {
-        if !entry.file_name().to_str().is_some_and(is_stale_init_dir) {
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| is_stale_temp(name, prefix, radix))
+        {
             continue;
         }
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink()
-            || !meta.is_dir()
-            || meta.uid() != euid
-            || meta.mode() & 0o077 != 0
-        {
+        if meta.file_type().is_symlink() || meta.uid() != euid || meta.mode() & 0o077 != 0 {
             continue;
         }
-        if fs::remove_dir_all(&path).is_ok() {
+        let ok = if is_dir {
+            meta.is_dir() && fs::remove_dir_all(&path).is_ok()
+        } else {
+            meta.is_file() && meta.len() <= 32 && fs::remove_file(&path).is_ok()
+        };
+        if ok {
             removed = true;
         }
     }
@@ -126,31 +112,15 @@ pub(super) fn reap_stale_init_dirs(dir: &Path) {
     }
 }
 
-fn is_stale_init_dir(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(".agents.init.") else {
+/// Whether a `<prefix><pid>.<nonce>` entry's creating pid is gone.
+fn is_stale_temp(name: &str, prefix: &str, radix: u32) -> bool {
+    let Some(rest) = name.strip_prefix(prefix) else {
         return false;
     };
     let Some((pid, nonce)) = rest.split_once('.') else {
         return false;
     };
-    if nonce.contains('.') || u64::from_str_radix(nonce, 16).is_err() {
-        return false;
-    }
-    let Ok(pid) = pid.parse::<libc::pid_t>() else {
-        return false;
-    };
-    pid > 0 && pid != libc::pid_t::try_from(std::process::id()).unwrap_or(-1) && !pid_alive(pid)
-}
-
-/// Whether a `.agents.key.<pid>.<nonce>` temp name's pid is gone.
-fn is_stale_key_temp(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(".agents.key.") else {
-        return false;
-    };
-    let Some((pid, nonce)) = rest.split_once('.') else {
-        return false;
-    };
-    if nonce.contains('.') || nonce.parse::<u64>().is_err() {
+    if nonce.contains('.') || u64::from_str_radix(nonce, radix).is_err() {
         return false;
     }
     let Ok(pid) = pid.parse::<libc::pid_t>() else {

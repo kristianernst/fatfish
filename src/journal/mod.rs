@@ -20,9 +20,7 @@ pub use embed_ipc::{
     worker_command as embed_worker_command,
 };
 pub(crate) use hybrid::backfill_installed_with;
-pub use hybrid::{
-    Encoder, MODEL_ID, QuantizedVec, backfill_installed_at, extreme_value_z_top, relative_z_cut,
-};
+pub use hybrid::{Encoder, MODEL_ID, QuantizedVec, extreme_value_z_top, relative_z_cut};
 pub use install::{
     RUNTIME_TELEMETRY_OFF, attach_installed_model, embedding_runtime, install_model,
     install_runtime, load_installed_encoder, model_dir, model_installed, runtime_dir, runtime_file,
@@ -153,29 +151,7 @@ impl Journal {
         clock: Option<Box<dyn WallClock>>,
         views_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
-        if key.len() != 32 || !directory.is_absolute() {
-            return Err("journal_key_or_path_invalid".into());
-        }
-        if create {
-            DirBuilder::new()
-                .mode(0o700)
-                .create(directory)
-                .map_err(|_| "journal_directory_must_be_new")?;
-        } else if !fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir()) {
-            return Err("journal_missing_no_reset".into());
-        }
-        let directory = fs::canonicalize(directory).map_err(|_| "journal_directory_unavailable")?;
-        let path = directory.join("journal.db");
-        if create {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-                .map_err(|_| "journal_file_reservation_failed")?;
-        } else {
-            refuse_missing_or_empty_journal(&path)?;
-        }
+        let (directory, path) = resolve_store_dir(directory, key, create)?;
         let lock = WriterLock::take(&directory, create)?;
         #[cfg(test)]
         tests::inherit_writer_lock(&lock.0);
@@ -197,13 +173,7 @@ impl Journal {
             })?;
             owner
         } else {
-            let version = db.scalar(
-                "SELECT value FROM schema_meta WHERE key='schema_version'",
-                &[],
-            )?;
-            if !supported_format(&version) {
-                return Err("journal_schema_version_blocked".into());
-            }
+            require_supported_format(&db)?;
             db.query(
                 "SELECT cleanup_pending FROM journal_maintenance WHERE singleton=1",
                 &[],
@@ -252,47 +222,24 @@ impl Journal {
     ) -> Result<Self, String> {
         let cipher = VerifiedCipher::linked()?;
         let Snapshot {
-            mut db,
+            db,
             directory,
             clock,
             _lock,
         } = Snapshot::open_with(&cipher, directory, key, clock)?;
         let now = canonical(&wall_utc(clock.wall_ns()))?;
-        let due = if evict::expiry_sweep_due(&db, &now)? {
-            evict::expired(&db, &now)?
-        } else {
-            (false, false)
-        };
-        if due != (false, false) {
-            // Drop the snapshot before touching locks: LOCK_SH <-> LOCK_EX conversions are not
-            // atomic on Linux/BSD and may transiently release the lock.
-            drop(db);
-            let path = directory.join("journal.db");
-            if _lock.try_exclusive() {
-                // Re-verify store invariants under LOCK_EX before opening a writer connection.
-                drop(open_verified_snapshot(&cipher, &path, key)?);
-                let _ = cipher.open(&path, key, false).and_then(|writer| {
-                    evict::expire_due_chunk(
-                        &writer,
-                        views_dir.as_deref(),
-                        &now,
-                        evict::EXPIRE_CHUNK_LIMIT,
-                    )?;
-                    if fs::metadata(directory.join("journal.db-wal"))
-                        .map(|m| m.len())
-                        .unwrap_or(0)
-                        >= wal_ceiling() / 2
-                    {
-                        let _ = writer.query("PRAGMA wal_checkpoint(TRUNCATE)", &[]);
-                    }
-                    Ok(())
-                });
-            }
-            // Always hold LOCK_SH (never LOCK_EX) for the Reader's lifetime: downgrades after
-            // an exclusive expiry, and re-acquires LOCK_SH if a failed upgrade dropped it.
-            _lock.relock_shared()?;
-            db = open_verified_snapshot(&cipher, &path, key)?;
-        }
+        let path = directory.join("journal.db");
+        let db = expire_under_upgrade(
+            &cipher,
+            &directory,
+            &path,
+            key,
+            &_lock,
+            views_dir.as_deref(),
+            &now,
+            db,
+            || open_verified_snapshot(&cipher, &path, key, true),
+        )?;
         let owner = text(&db.scalar(
             "SELECT value FROM schema_meta WHERE key='owner_principal_id'",
             &[],
@@ -319,65 +266,33 @@ impl Journal {
         clock: Box<dyn WallClock>,
         views_dir: Option<PathBuf>,
     ) -> Result<(Self, SharedLockGuard, i64, i64), String> {
-        if key.len() != 32 || !directory.is_absolute() {
-            return Err("journal_key_or_path_invalid".into());
-        }
-        if !fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir()) {
-            return Err("journal_missing_no_reset".into());
-        }
-        let directory = fs::canonicalize(directory).map_err(|_| "journal_directory_unavailable")?;
-        let path = directory.join("journal.db");
-        refuse_missing_or_empty_journal(&path)?;
+        let (directory, path) = resolve_store_dir(directory, key, false)?;
         let lock = WriterLock::take_shared(&directory)?;
         refuse_plaintext_journal(&path)?;
-        check_wal_for_persistent_read(&directory)?;
         let cipher = VerifiedCipher::linked()?;
-        let mut db = cipher.open(&path, key, true)?;
-        if !supported_format(&db.scalar(
-            "SELECT value FROM schema_meta WHERE key='schema_version'",
-            &[],
-        )?) {
-            return Err("journal_schema_version_blocked".into());
-        }
-        let now = canonical(&wall_utc(clock.wall_ns()))?;
-        let due = if evict::expiry_sweep_due(&db, &now)? {
-            evict::expired(&db, &now)?
-        } else {
-            (false, false)
-        };
-        if due != (false, false) {
-            // Drop the connection before touching locks: LOCK_SH <-> LOCK_EX conversions are not
-            // atomic on Linux/BSD and may transiently release the lock.
-            drop(db);
-            if lock.try_exclusive() {
-                drop(open_verified_snapshot(&cipher, &path, key)?);
-                let _ = cipher.open(&path, key, false).and_then(|writer| {
-                    evict::expire_due_chunk(
-                        &writer,
-                        views_dir.as_deref(),
-                        &now,
-                        evict::EXPIRE_CHUNK_LIMIT,
-                    )?;
-                    if fs::metadata(directory.join("journal.db-wal"))
-                        .map(|m| m.len())
-                        .unwrap_or(0)
-                        >= wal_ceiling() / 2
-                    {
-                        let _ = writer.query("PRAGMA wal_checkpoint(TRUNCATE)", &[]);
-                    }
-                    Ok(())
-                });
-            }
-            lock.relock_shared()?;
+        let open_ro = || -> Result<Connection, String> {
             check_wal_for_persistent_read(&directory)?;
-            db = cipher.open(&path, key, true)?;
-            if !supported_format(&db.scalar(
-                "SELECT value FROM schema_meta WHERE key='schema_version'",
-                &[],
-            )?) {
-                return Err("journal_schema_version_blocked".into());
-            }
-        }
+            let db = cipher.open_readonly_with_init(
+                &path,
+                key,
+                &read::typo::init_fts5vocab_if_present,
+            )?;
+            require_supported_format(&db)?;
+            Ok(db)
+        };
+        let db = open_ro()?;
+        let now = canonical(&wall_utc(clock.wall_ns()))?;
+        let db = expire_under_upgrade(
+            &cipher,
+            &directory,
+            &path,
+            key,
+            &lock,
+            views_dir.as_deref(),
+            &now,
+            db,
+            open_ro,
+        )?;
         let owner = text(&db.scalar(
             "SELECT value FROM schema_meta WHERE key='owner_principal_id'",
             &[],
@@ -412,12 +327,7 @@ impl Journal {
             *last_schema_version = sv;
             self.db.clear_statement_cache();
         }
-        if !supported_format(&self.db.scalar(
-            "SELECT value FROM schema_meta WHERE key='schema_version'",
-            &[],
-        )?) {
-            return Err("journal_schema_version_blocked".into());
-        }
+        require_supported_format(&self.db)?;
         self.invalidate_vectors();
         Ok(true)
     }
@@ -446,25 +356,13 @@ impl Journal {
         if self._lock.is_some() {
             return Ok(());
         }
-        let start = Instant::now();
-        let mut delay = std::time::Duration::from_millis(5);
-        loop {
-            match WriterLock::take(&self.directory, false) {
-                Ok(lock) => {
-                    self._lock = Some(lock);
-                    return Ok(());
-                }
-                Err(code)
-                    if code == "journal_writer_already_open" && start.elapsed() + delay <= wait =>
-                {
-                    let mut jitter = [0u8];
-                    let _ = crate::storage::host::fill_random(&mut jitter);
-                    std::thread::sleep(delay + delay * u32::from(jitter[0]) / 512);
-                    delay = (delay * 2).min(std::time::Duration::from_millis(50));
-                }
-                Err(code) => return Err(code),
-            }
-        }
+        let lock = crate::storage::host::retry_busy(
+            wait,
+            |code: &String| code == "journal_writer_already_open",
+            || WriterLock::take(&self.directory, false),
+        )?;
+        self._lock = Some(lock);
+        Ok(())
     }
 
     /// Captures `(dev, ino, data_version, schema_version)` of `journal.db` so a single-open
@@ -517,12 +415,7 @@ impl Journal {
                 *last_schema_version = sv;
                 self.db.clear_statement_cache();
             }
-            if !supported_format(&self.db.scalar(
-                "SELECT value FROM schema_meta WHERE key='schema_version'",
-                &[],
-            )?) {
-                return Err("journal_schema_version_blocked".into());
-            }
+            require_supported_format(&self.db)?;
             verify_control_state(&self.db)?;
             self.invalidate_vectors();
         }
@@ -780,8 +673,26 @@ impl Journal {
                 "INSERT INTO schema_meta VALUES('source_consent', ?1) \
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 &[Param::Text(json)],
-            )
+            )?;
+            evict::bump_feed_epoch(&self.db)?;
+            Ok(())
         })
+    }
+
+    /// Returns `(owner_principal_id, next_device_sequence, feed_epoch)` for feeder
+    /// stat-cache invalidation (`feed-stat.v1`). Reads `next_device_sequence` and
+    /// `feed_epoch` from SQLite on demand so persistent readers see external updates.
+    pub fn sync_token(&self) -> Result<(String, i64, u64), String> {
+        let next_device_sequence = integer(self.db.scalar(
+            "SELECT next_device_sequence FROM control_state WHERE singleton=1",
+            &[],
+        )?)?;
+        let feed_epoch = evict::read_feed_epoch(&self.db)?;
+        Ok((
+            self.owner_principal_id.clone(),
+            next_device_sequence,
+            feed_epoch,
+        ))
     }
 
     /// Registered sources for `workspace`: `source_id -> (kind, approved_identity_json)`.
@@ -875,7 +786,7 @@ impl Journal {
                     .as_array_mut()
                     .expect("validated representations");
                 for rep in reps.iter_mut().filter(|rep| rep["kind"] == "image") {
-                    model::erase_json(rep);
+                    schema::zeroize_json(rep);
                 }
                 reps.retain(|rep| rep["kind"] == "text");
                 submission.metadata["modality_status"]["image"] = json!("suppressed");
@@ -1161,6 +1072,97 @@ fn format_read_only(cipher: &VerifiedCipher, path: &Path, key: &[u8]) -> Result<
     )
 }
 
+/// Validates key/path, creates or checks `directory`, canonicalizes it, and reserves or checks
+/// `journal.db`. Shared by writer open, persistent read, snapshot open, and recovery.
+fn resolve_store_dir(
+    directory: &Path,
+    key: &[u8],
+    create: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    if key.len() != 32 || !directory.is_absolute() {
+        return Err("journal_key_or_path_invalid".into());
+    }
+    if create {
+        DirBuilder::new()
+            .mode(0o700)
+            .create(directory)
+            .map_err(|_| "journal_directory_must_be_new")?;
+    } else if !fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir()) {
+        return Err("journal_missing_no_reset".into());
+    }
+    let directory = fs::canonicalize(directory).map_err(|_| "journal_directory_unavailable")?;
+    let path = directory.join("journal.db");
+    if create {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| "journal_file_reservation_failed")?;
+    } else {
+        refuse_missing_or_empty_journal(&path)?;
+    }
+    Ok((directory, path))
+}
+
+fn require_supported_format(db: &Connection) -> Result<(), String> {
+    let version = db.scalar(
+        "SELECT value FROM schema_meta WHERE key='schema_version'",
+        &[],
+    )?;
+    if !supported_format(&version) {
+        return Err("journal_schema_version_blocked".into());
+    }
+    Ok(())
+}
+
+/// If an automatic hourly expiry sweep is due on a read-only open, briefly upgrades `lock`
+/// to `LOCK_EX` to purge one bounded chunk and checkpoint if WAL is >= half ceiling, then
+/// always downgrades back to `LOCK_SH` and reopens via `reopen`.
+#[allow(clippy::too_many_arguments)]
+fn expire_under_upgrade(
+    cipher: &VerifiedCipher,
+    directory: &Path,
+    path: &Path,
+    key: &[u8],
+    lock: &WriterLock,
+    views_dir: Option<&Path>,
+    now: &str,
+    db: Connection,
+    reopen: impl FnOnce() -> Result<Connection, String>,
+) -> Result<Connection, String> {
+    let due = if evict::expiry_sweep_due(&db, now)? {
+        evict::expired(&db, now)?
+    } else {
+        (false, false)
+    };
+    if due == (false, false) {
+        return Ok(db);
+    }
+    // Drop the connection before touching locks: LOCK_SH <-> LOCK_EX conversions are not
+    // atomic on Linux/BSD and may transiently release the lock.
+    drop(db);
+    if lock.try_exclusive() {
+        // Re-verify store invariants under LOCK_EX before opening a writer connection.
+        drop(open_verified_snapshot(cipher, path, key, false)?);
+        let _ = cipher.open(path, key, false).and_then(|writer| {
+            evict::expire_due_chunk(&writer, views_dir, now, evict::EXPIRE_CHUNK_LIMIT)?;
+            if fs::metadata(directory.join("journal.db-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0)
+                >= wal_ceiling() / 2
+            {
+                let _ = writer.query("PRAGMA wal_checkpoint(TRUNCATE)", &[]);
+            }
+            Ok(())
+        });
+    }
+    // Always hold LOCK_SH (never LOCK_EX) for the Reader's lifetime: downgrades after
+    // an exclusive expiry, and re-acquires LOCK_SH if a failed upgrade dropped it.
+    lock.relock_shared()?;
+    reopen()
+}
+
 /// A read-only view for `forget --dry-run`. It takes a shared lock on `writer.lock`
 /// and opens the store query_only, so it never expires, checkpoints, or repairs anything.
 pub struct Snapshot {
@@ -1181,23 +1183,20 @@ impl Snapshot {
         key: &[u8],
         clock: Box<dyn WallClock>,
     ) -> Result<Self, String> {
-        if key.len() != 32 || !directory.is_absolute() {
-            return Err("journal_key_or_path_invalid".into());
-        }
-        if !fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir()) {
-            return Err("journal_missing_no_reset".into());
-        }
-        let directory = fs::canonicalize(directory).map_err(|_| "journal_directory_unavailable")?;
-        let path = directory.join("journal.db");
-        refuse_missing_or_empty_journal(&path)?;
+        let (directory, path) = resolve_store_dir(directory, key, false)?;
         let lock = WriterLock::take_shared(&directory)?;
-        let db = open_verified_snapshot(cipher, &path, key)?;
+        let db = open_verified_snapshot(cipher, &path, key, true)?;
         Ok(Self {
             db,
             directory,
             clock,
             _lock: lock,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn db(&self) -> &Connection {
+        &self.db
     }
 }
 
@@ -1207,16 +1206,16 @@ fn open_verified_snapshot(
     cipher: &VerifiedCipher,
     path: &Path,
     key: &[u8],
+    with_vocab: bool,
 ) -> Result<Connection, String> {
     refuse_missing_or_empty_journal(path)?;
     refuse_plaintext_journal(path)?;
-    let db = cipher.open_snapshot(path, key)?;
-    if !supported_format(&db.scalar(
-        "SELECT value FROM schema_meta WHERE key='schema_version'",
-        &[],
-    )?) {
-        return Err("journal_schema_version_blocked".into());
-    }
+    let db = if with_vocab {
+        cipher.open_snapshot_with_init(path, key, &read::typo::init_fts5vocab_if_present)?
+    } else {
+        cipher.open_snapshot(path, key)?
+    };
+    require_supported_format(&db)?;
     Ok(db)
 }
 
@@ -1230,15 +1229,7 @@ fn open_verified_snapshot(
 /// recover.
 pub fn recover(directory: &Path, key: &[u8]) -> Result<bool, String> {
     let cipher = VerifiedCipher::linked()?;
-    if key.len() != 32 || !directory.is_absolute() {
-        return Err("journal_key_or_path_invalid".into());
-    }
-    if !fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir()) {
-        return Err("journal_missing_no_reset".into());
-    }
-    let directory = fs::canonicalize(directory).map_err(|_| "journal_directory_unavailable")?;
-    let path = directory.join("journal.db");
-    refuse_missing_or_empty_journal(&path)?;
+    let (directory, path) = resolve_store_dir(directory, key, false)?;
     let _lock = WriterLock::take(&directory, false)?;
     refuse_plaintext_journal(&path)?;
     // The format first, read-only, so a newer store is refused before any recovery or
@@ -1249,12 +1240,7 @@ pub fn recover(directory: &Path, key: &[u8]) -> Result<bool, String> {
     let frames = fs::metadata(directory.join("journal.db-wal")).is_ok_and(|wal| wal.len() > 0);
     if frames {
         let db = cipher.open(&path, key, false)?;
-        if !supported_format(&db.scalar(
-            "SELECT value FROM schema_meta WHERE key='schema_version'",
-            &[],
-        )?) {
-            return Err("journal_schema_version_blocked".into());
-        }
+        require_supported_format(&db)?;
     }
     Ok(frames)
 }

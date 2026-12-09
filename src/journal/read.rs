@@ -1,6 +1,8 @@
 #[path = "typo.rs"]
 pub(super) mod typo;
 
+use std::collections::HashMap;
+
 use super::compact::{self, stored};
 use super::evict::{collect_orphans, unlink_views};
 use super::*;
@@ -52,7 +54,7 @@ impl Journal {
     ) -> Result<Vec<Record>, String> {
         let (since, feeders) = filter_params(filter)?;
         let now = canonical(&self.now())?;
-        let rows = Zeroizing::new(self.db.query(
+        let mut rows = Zeroizing::new(self.db.query(
             RECENT_SQL,
             &[
                 Param::Text(workspace.as_str()),
@@ -62,7 +64,7 @@ impl Journal {
                 Param::Text(&feeders),
             ],
         )?);
-        self.read_records(workspace, &rows, &now)
+        self.read_records(workspace, &mut rows, &now)
     }
 
     pub fn search_filtered(
@@ -92,7 +94,7 @@ impl Journal {
             return self.records_for(workspace, &ids);
         }
         let (since, feeders) = filter_params(filter)?;
-        let rows = self.ranked(
+        let mut rows = self.ranked(
             SEARCH_SQL,
             &[
                 Param::Text(&fts),
@@ -105,12 +107,12 @@ impl Journal {
             limit,
         )?;
         if !rows.is_empty() {
-            return self.read_records(workspace, &rows, &now);
+            return self.read_records(workspace, &mut rows, &now);
         }
         if let Some(expanded) =
             typo::expand_fts_query(&self.db, workspace.as_str(), query, " AND ")?
         {
-            let rows = self.ranked(
+            let mut rows = self.ranked(
                 SEARCH_SQL,
                 &[
                     Param::Text(&expanded),
@@ -122,7 +124,7 @@ impl Journal {
                 ],
                 limit,
             )?;
-            return self.read_records(workspace, &rows, &now);
+            return self.read_records(workspace, &mut rows, &now);
         }
         Ok(Vec::new())
     }
@@ -164,7 +166,7 @@ impl Journal {
     /// One item by its observation id (the primary key), unless it is due to expire.
     pub fn item(&self, workspace: &WorkspaceId, id: &str) -> Result<Option<Record>, String> {
         let now = canonical(&self.now())?;
-        let rows = Zeroizing::new(self.db.query(
+        let mut rows = Zeroizing::new(self.db.query(
             ITEM_SQL,
             &[
                 Param::Text(id),
@@ -172,7 +174,7 @@ impl Journal {
                 Param::Text(&now),
             ],
         )?);
-        rows.first()
+        rows.first_mut()
             .map(|row| self.read_record(workspace, row, &now))
             .transpose()
     }
@@ -245,10 +247,10 @@ impl Journal {
             return Ok(self.item(workspace, unique[0])?.into_iter().collect());
         }
         let now = canonical(&self.now())?;
-        let mut by_id: BTreeMap<String, Vec<Cell>> = BTreeMap::new();
+        let mut by_id: HashMap<String, Vec<Cell>> = HashMap::with_capacity(unique.len());
         for chunk in unique.chunks(READ_BATCH_CHUNK) {
-            let encoded = serde_json::to_string(chunk).map_err(|_| "journal_read_failed")?;
-            let rows = Zeroizing::new(self.db.query(
+            let encoded = encode_id_array(chunk)?;
+            let mut rows = Zeroizing::new(self.db.query(
                 ITEMS_SQL,
                 &[
                     Param::Text(workspace.as_str()),
@@ -256,16 +258,17 @@ impl Journal {
                     Param::Text(&encoded),
                 ],
             )?);
-            for row in rows.iter() {
+            for row in std::mem::take(&mut *rows) {
                 if row.len() < 2 {
                     return Err("journal_read_failed".into());
                 }
-                by_id.insert(text(&row[1])?.to_owned(), row.clone());
+                let id = text(&row[1])?.to_owned();
+                by_id.insert(id, row);
             }
         }
-        let ordered: Zeroizing<Vec<Vec<Cell>>> =
+        let mut ordered: Zeroizing<Vec<Vec<Cell>>> =
             Zeroizing::new(unique.iter().filter_map(|id| by_id.remove(*id)).collect());
-        self.read_records(workspace, &ordered, &now)
+        self.read_records(workspace, &mut ordered, &now)
     }
 
     /// `fatfish context` candidates: up to 100 records matching any term, best bm25 first,
@@ -278,7 +281,7 @@ impl Journal {
     ) -> Result<(Vec<Record>, bool), String> {
         let (since, feeders) = filter_params(filter)?;
         let now = canonical(&self.now())?;
-        let rows = Zeroizing::new(match terms {
+        let mut rows = Zeroizing::new(match terms {
             Some(terms) => {
                 let Some(fts) = keyword_query(terms, " OR ")? else {
                     return Ok((Vec::new(), false));
@@ -339,8 +342,11 @@ impl Journal {
             )?,
         });
         let more = rows.len() as i64 > CONTEXT_ROWS;
-        let kept = &rows[..rows.len().min(CONTEXT_ROWS as usize)];
-        Ok((self.read_records(workspace, kept, &now)?, more))
+        let kept_len = rows.len().min(CONTEXT_ROWS as usize);
+        Ok((
+            self.read_records(workspace, &mut rows[..kept_len], &now)?,
+            more,
+        ))
     }
 
     /// Oldest retained observation with at least one retained payload (wall start, canonical).
@@ -482,10 +488,10 @@ impl Journal {
     fn read_record(
         &self,
         workspace: &WorkspaceId,
-        row: &[Cell],
+        row: &mut [Cell],
         now: &str,
     ) -> Result<Record, String> {
-        let (id, mut record) = parse_row(row)?;
+        let (id, mut record) = parse_row_owned(row)?;
         let mut rows = Zeroizing::new(self.db.query(
             READ_RECORD_SQL,
             &[
@@ -506,27 +512,33 @@ impl Journal {
     fn read_records(
         &self,
         workspace: &WorkspaceId,
-        stored_rows: &[Vec<Cell>],
+        stored_rows: &mut [Vec<Cell>],
         now: &str,
     ) -> Result<Vec<Record>, String> {
         if stored_rows.is_empty() {
             return Ok(Vec::new());
         }
         if stored_rows.len() == 1 {
-            return Ok(vec![self.read_record(workspace, &stored_rows[0], now)?]);
+            return Ok(vec![self.read_record(
+                workspace,
+                &mut stored_rows[0],
+                now,
+            )?]);
         }
         let mut records = Vec::with_capacity(stored_rows.len());
         let mut ids = Vec::with_capacity(stored_rows.len());
-        let mut by_id = BTreeMap::new();
-        for row in stored_rows {
-            let (id, record) = parse_row(row)?;
-            let idx = records.len();
-            by_id.insert(id.clone(), idx);
+        for row in stored_rows.iter_mut() {
+            let (id, record) = parse_row_owned(row)?;
             ids.push(id);
             records.push(record);
         }
+        let by_id: HashMap<&str, usize> = ids
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| (id.as_str(), idx))
+            .collect();
         for chunk in ids.chunks(READ_BATCH_CHUNK) {
-            let ids_json = serde_json::to_string(chunk).map_err(|_| "journal_read_failed")?;
+            let ids_json = encode_id_array(chunk)?;
             let mut rows = Zeroizing::new(self.db.query(
                 READ_RECORDS_SQL,
                 &[
@@ -548,15 +560,19 @@ impl Journal {
     }
 
     pub fn preview_forget(&self, scope: &Forget) -> Result<u64, String> {
+        if let Forget::Item {
+            workspace,
+            observation_id,
+        } = scope
+        {
+            return Ok(integer(self.db.scalar(
+                PREVIEW_FORGET_ITEM_SQL,
+                &[Param::Text(workspace.as_str()), Param::Text(observation_id)],
+            )?)? as u64);
+        }
         let (predicate, values) = forget_predicate(scope)?;
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
-        let sql = if matches!(scope, Forget::Item { .. }) {
-            format!(
-                "SELECT count(*) FROM observations WHERE ({predicate}) OR (workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL))"
-            )
-        } else {
-            format!("SELECT count(*) FROM observations WHERE {predicate}")
-        };
+        let sql = format!("SELECT count(*) FROM observations WHERE {predicate}");
         Ok(integer(self.db.scalar(&sql, &params)?)? as u64)
     }
 
@@ -577,6 +593,7 @@ impl Journal {
     pub fn forget_counted(&mut self, scope: &Forget) -> Result<(u64, u64), String> {
         if matches!(scope, Forget::All) {
             let now = canonical(&self.now())?;
+            let tombstone_expires = expiry(&now, TEXT_RETENTION_DAYS)?;
             let (count, gaps) = if self.maintenance_failed {
                 (
                     self.preview_forget(scope)?,
@@ -592,6 +609,16 @@ impl Journal {
             };
             self.check_fault("delete")?;
             transaction(&self.db, || {
+                // Record 30-day keyed tombstones for live feeder items before wiping observations.
+                self.db.execute(
+                    "INSERT INTO schema_meta(key, value) \
+                     SELECT 'tombstone:' || source_id || ':' || adapter_submission_id, ?1 \
+                     FROM observations \
+                     WHERE feeder IN ('shell','transcript','codex','cursor','git') \
+                       AND expires_at_utc>?2 \
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    &[Param::Text(&tombstone_expires), Param::Text(&now)],
+                )?;
                 self.db.execute("DELETE FROM observations", &[])?;
                 self.db.execute("DELETE FROM coverage_gaps", &[])?;
                 self.db.execute("DELETE FROM sessions", &[])?;
@@ -605,6 +632,7 @@ impl Journal {
                         &[Param::Text(evict::LAST_EXPIRY_KEY), Param::Text(&now)],
                     )?;
                 }
+                evict::bump_feed_epoch(&self.db)?;
                 self.db.execute(
                     "UPDATE journal_maintenance SET cleanup_pending=1 WHERE singleton=1",
                     &[],
@@ -623,6 +651,8 @@ impl Journal {
         if !self.maintenance_failed {
             self.expire(&self.now())?;
         }
+        let now = canonical(&self.now())?;
+        let tombstone_expires = expiry(&now, TEXT_RETENTION_DAYS)?;
         let count = self.preview_forget(scope)?;
         let gaps = self.preview_forget_gaps(scope)?;
         let (predicate, values) = forget_predicate(scope)?;
@@ -640,10 +670,10 @@ impl Journal {
                         SELECT observation_id AS id FROM observations WHERE workspace_id=?1 AND observation_id=?2 \
                         UNION \
                         SELECT l.item_id AS id FROM session_links l JOIN sessions s USING(session_id) \
-                         WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL \
+                         WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND l.item_id IS NOT NULL \
                         UNION \
                         SELECT f.item_id AS id FROM session_frames f JOIN sessions s USING(session_id) \
-                         WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND f.item_id IS NOT NULL\
+                         WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND f.item_id IS NOT NULL\
                     ) WHERE id>?3 ORDER BY id LIMIT 1000";
                     let mut last = String::new();
                     loop {
@@ -661,15 +691,35 @@ impl Journal {
                         }
                     }
                 }
+                // Record 30-day keyed tombstones for any forgotten feeder observation before DELETE.
+                self.db.execute(
+                    "INSERT INTO schema_meta(key, value) \
+                     SELECT 'tombstone:' || o.source_id || ':' || o.adapter_submission_id, ?3 \
+                     FROM (\
+                       SELECT o.source_id, o.adapter_submission_id, o.feeder \
+                       FROM observations o \
+                       WHERE o.workspace_id=?1 AND o.observation_id=?2 \
+                       UNION \
+                       SELECT o.source_id, o.adapter_submission_id, o.feeder \
+                       FROM sessions s \
+                       CROSS JOIN session_links l ON l.session_id=s.session_id \
+                       CROSS JOIN observations o ON o.observation_id=l.item_id AND o.workspace_id=?1 \
+                       WHERE s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND s.workspace_id=?1 AND l.item_id IS NOT NULL\
+                     ) o \
+                     WHERE o.feeder IN ('shell','transcript','codex','cursor','git') \
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    &[params[0], params[1], Param::Text(&tombstone_expires)],
+                )?;
                 // Deleting an onboard Task Brief must also forget all linked child scene/frame observations.
                 self.db.execute(
-                    "DELETE FROM observations WHERE workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL)",
+                    "DELETE FROM observations WHERE workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND l.item_id IS NOT NULL)",
                     &params,
                 )?;
                 self.db.execute(
                     &format!("DELETE FROM observations WHERE {predicate}"),
                     &params,
                 )?;
+                evict::bump_feed_epoch(&self.db)?;
                 collect_orphans(&self.db)
             })?;
             if let Some(views_dir) = &self.views_dir {
@@ -682,6 +732,7 @@ impl Journal {
                 "SELECT observation_id FROM observations WHERE ({predicate}) LIMIT {}",
                 evict::FORGET_CHUNK_LIMIT
             );
+            let mut bumped = false;
             loop {
                 let rows = self.db.query(&select_sql, &params)?;
                 if rows.is_empty() {
@@ -692,15 +743,25 @@ impl Journal {
                     chunk_ids.push(text(&row[0])?.to_owned());
                 }
                 let chunk_len = chunk_ids.len();
-                let ids_json =
-                    serde_json::to_string(&chunk_ids).map_err(|_| "journal_delete_failed")?;
+                let ids_json = encode_id_array(&chunk_ids)?;
                 transaction(&self.db, || {
+                    self.db.execute(
+                        "INSERT INTO schema_meta(key, value) \
+                         SELECT 'tombstone:' || source_id || ':' || adapter_submission_id, ?2 \
+                         FROM observations \
+                         WHERE observation_id IN (SELECT value FROM json_each(?1)) \
+                           AND feeder IN ('shell','transcript','codex','cursor','git') \
+                         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        &[Param::Text(&ids_json), Param::Text(&tombstone_expires)],
+                    )?;
                     self.db.execute(
                         "DELETE FROM observations WHERE observation_id IN (SELECT value FROM json_each(?1))",
                         &[Param::Text(&ids_json)],
                     )?;
+                    evict::bump_feed_epoch(&self.db)?;
                     collect_orphans(&self.db)
                 })?;
+                bumped = true;
                 if let Some(views_dir) = &self.views_dir {
                     unlink_views(views_dir, &chunk_ids, false);
                 }
@@ -711,6 +772,12 @@ impl Journal {
                 if chunk_len < evict::FORGET_CHUNK_LIMIT {
                     break;
                 }
+            }
+            if !bumped {
+                transaction(&self.db, || {
+                    evict::bump_feed_epoch(&self.db)?;
+                    Ok(())
+                })?;
             }
         }
 
@@ -737,21 +804,29 @@ impl Snapshot {
         scope: &Forget,
     ) -> Result<(u64, u64, Option<String>, Option<String>), String> {
         let now = self.now()?;
-        let (predicate, values) = forget_predicate(scope)?;
-        let mut params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
-        params.push(Param::Text(&now));
-        let where_clause = if matches!(scope, Forget::Item { .. }) {
-            format!(
-                "(({predicate}) OR (workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL)))"
-            )
+        let rows = if let Forget::Item {
+            workspace,
+            observation_id,
+        } = scope
+        {
+            self.db.query(
+                SNAPSHOT_PREVIEW_FORGET_ITEM_SQL,
+                &[
+                    Param::Text(workspace.as_str()),
+                    Param::Text(observation_id),
+                    Param::Text(&now),
+                ],
+            )?
         } else {
-            format!("({predicate})")
+            let (predicate, values) = forget_predicate(scope)?;
+            let mut params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
+            params.push(Param::Text(&now));
+            let sql = format!(
+                "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE ({predicate}) AND expires_at_utc>?{}",
+                params.len()
+            );
+            self.db.query(&sql, &params)?
         };
-        let sql = format!(
-            "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {where_clause} AND expires_at_utc>?{}",
-            params.len()
-        );
-        let rows = self.db.query(&sql, &params)?;
         let at = |cell: &Cell| match cell {
             Cell::Text(at) => Some(at.clone()),
             _ => None,
@@ -908,30 +983,60 @@ pub(super) const ITEMS_SQL: &str = concat!(
     stored!(),
     " FROM json_each(?3) j CROSS JOIN observations o ON o.observation_id=j.value AND o.workspace_id=?1 WHERE o.expires_at_utc>?2"
 );
+// Indexed `forget --id` preview (PK lookup + `sessions_by_brief` cascade, deduplicated via UNION).
+// Plan pinned by journal::tests::plans. ?1 workspace, ?2 observation_id.
+pub(super) const PREVIEW_FORGET_ITEM_SQL: &str = "SELECT count(*) FROM (\
+    SELECT o.observation_id FROM observations o WHERE o.workspace_id=?1 AND o.observation_id=?2 \
+    UNION \
+    SELECT o.observation_id FROM sessions s \
+    CROSS JOIN session_links l ON l.session_id=s.session_id \
+    CROSS JOIN observations o ON o.observation_id=l.item_id AND o.workspace_id=?1 \
+    WHERE s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND s.workspace_id=?1 AND l.item_id IS NOT NULL\
+)";
+// Indexed `forget --id --dry-run` preview excluding due rows. Plan pinned by journal::tests::plans.
+// ?1 workspace, ?2 observation_id, ?3 now.
+pub(super) const SNAPSHOT_PREVIEW_FORGET_ITEM_SQL: &str = "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM (\
+    SELECT o.observation_id,o.wall_start_utc FROM observations o WHERE o.workspace_id=?1 AND o.observation_id=?2 AND o.expires_at_utc>?3 \
+    UNION \
+    SELECT o.observation_id,o.wall_start_utc FROM sessions s \
+    CROSS JOIN session_links l ON l.session_id=s.session_id \
+    CROSS JOIN observations o ON o.observation_id=l.item_id AND o.workspace_id=?1 AND o.expires_at_utc>?3 \
+    WHERE s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND s.workspace_id=?1 AND l.item_id IS NOT NULL\
+)";
 
-fn parse_row(row: &[Cell]) -> Result<(String, Record), String> {
-    let mut envelope = compact::parse_envelope(row)?;
-    let id = envelope.0["observation_id"]
-        .as_str()
-        .ok_or("journal_envelope_invalid")?
-        .to_owned();
-    let historical = |kind: &str| {
-        if envelope.0["representations"]
-            .as_array()
-            .is_some_and(|rs| rs.iter().any(|r| r["kind"] == kind))
-        {
-            "expired"
-        } else {
-            "unavailable"
-        }
-    };
+fn parse_row_owned(row: &mut [Cell]) -> Result<(String, Record), String> {
+    let (id, has_text, has_image, mut envelope) = compact::parse_row_owned(row)?;
     let record = Record {
-        text_availability: historical("text"),
-        image_availability: historical("image"),
+        text_availability: if has_text { "expired" } else { "unavailable" },
+        image_availability: if has_image { "expired" } else { "unavailable" },
         envelope: envelope.0.take(),
         text: None,
     };
     Ok((id, record))
+}
+
+fn encode_id_array<S: AsRef<str> + serde::Serialize>(ids: &[S]) -> Result<String, String> {
+    let fast = ids.iter().all(|id| {
+        id.as_ref()
+            .bytes()
+            .all(|b| b >= 0x20 && b != b'"' && b != b'\\')
+    });
+    if !fast {
+        return serde_json::to_string(ids).map_err(|_| "journal_read_failed".into());
+    }
+    let cap: usize = 2 + ids.iter().map(|id| id.as_ref().len() + 3).sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    out.push('[');
+    for (idx, id) in ids.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(id.as_ref());
+        out.push('"');
+    }
+    out.push(']');
+    Ok(out)
 }
 
 fn apply_payload(record: &mut Record, modality: &Cell, data: &mut Cell) -> Result<(), String> {

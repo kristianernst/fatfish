@@ -249,3 +249,123 @@ fn text_only_batch_skips_ring_eviction_and_image_batch_trims_it() {
     j.commit_batch().unwrap();
     assert_eq!(live_images(&j), 0);
 }
+
+#[test]
+fn soft_checkpoint_bounds_wal_with_open_persistent_reader_and_ignores_busy() {
+    use super::super::write::WAL_SOFT_CHECKPOINT_BYTES;
+    use crate::clock::ManualClock;
+    use std::rc::Rc;
+
+    assert_eq!(WAL_SOFT_CHECKPOINT_BYTES, 4 * 1024 * 1024);
+    let f = Fixture::new();
+    let clock = Rc::new(ManualClock::new(
+        schema::wall_ns("2026-09-15T08:00:00Z").unwrap() as u64,
+    ));
+    let mut j = Journal::open_at_with_views(
+        &f.directory,
+        f.key.as_ref(),
+        true,
+        Box::new(clock.clone()),
+        None,
+    )
+    .unwrap();
+    let first = submitted(&j, "walsoftseed", "personal", DATE, false);
+    register(&mut j, &first);
+    commit(&mut j, first);
+    drop(j);
+
+    // Keep an idle persistent RPC reader open across all writes (dropping its shared flock
+    // between reads, matching `fatfish rpc`).
+    let (reader, guard, mut dv, mut sv) = Journal::open_persistent_read_with_views(
+        &f.directory,
+        f.key.as_ref(),
+        Box::new(clock.clone()),
+        None,
+    )
+    .unwrap();
+    drop(guard);
+
+    let mut writer = Journal::open_at_with_views(
+        &f.directory,
+        f.key.as_ref(),
+        false,
+        Box::new(clock.clone()),
+        None,
+    )
+    .unwrap();
+
+    // Commit 12 batches of ~600 KiB text (~7.2 MiB+ WAL frames total). Soft checkpoint at
+    // 4 MiB must truncate the WAL while the idle persistent reader is open so WAL stays <= 8 MiB.
+    let mut saw_checkpoint = false;
+    let mut prev_wal = 0u64;
+    let mut peak_wal = 0u64;
+    for batch in 0..12usize {
+        writer.begin_batch(2 * 1024 * 1024).unwrap();
+        for item in 0..25usize {
+            let body = format!("softwal-{batch}-{item} {}", "checkpointword ".repeat(1500));
+            let s = submitted(&writer, &body, "personal", DATE, false);
+            commit(&mut writer, s);
+        }
+        writer.commit_batch().unwrap();
+        let wal = writer.wal_len();
+        peak_wal = peak_wal.max(wal);
+        if wal < prev_wal {
+            saw_checkpoint = true;
+        }
+        prev_wal = wal;
+    }
+    assert!(
+        saw_checkpoint,
+        "expected soft checkpoint to truncate WAL across 7+ MiB of batch commits (peak={peak_wal})"
+    );
+    assert!(
+        peak_wal <= 8 * 1024 * 1024,
+        "peak WAL exceeded 8 MiB bound: {peak_wal}"
+    );
+    drop(writer);
+
+    // Persistent reader immediately observes all 301 committed items.
+    let _guard = reader.lock_shared().unwrap();
+    assert!(reader.sync_external_changes(&mut dv, &mut sv).unwrap());
+    assert_eq!(count(&reader, "observations"), 301);
+    drop(_guard);
+
+    // Single-commit path also soft-checkpoints once WAL >= 4 MiB, AND ignores a busy active
+    // read transaction without failing or blocking the writer.
+    let mut writer = Journal::open_at_with_views(
+        &f.directory,
+        f.key.as_ref(),
+        false,
+        Box::new(clock.clone()),
+        None,
+    )
+    .unwrap();
+    // Hold an active SQLite read transaction on `reader` to simulate a mid-query RPC reader.
+    reader.db().execute("BEGIN", &[]).unwrap();
+    let _ = reader
+        .db()
+        .scalar("SELECT count(*) FROM observations", &[])
+        .unwrap();
+    for i in 0..80usize {
+        let body = format!("singlebusy-{i} {}", "busywalword ".repeat(3500));
+        let s = submitted(&writer, &body, "personal", DATE, false);
+        commit(&mut writer, s);
+        if writer.wal_len() >= WAL_SOFT_CHECKPOINT_BYTES {
+            break;
+        }
+    }
+    // Writer succeeded despite busy reader pinning the WAL >= 4 MiB.
+    assert!(writer.wal_len() >= WAL_SOFT_CHECKPOINT_BYTES);
+    // Release the active read transaction; the very next single commit soft-checkpoints cleanly.
+    reader.db().execute("ROLLBACK", &[]).unwrap();
+    let after_body = format!("afterbusy {}", "freewalword ".repeat(50));
+    let after_sub = submitted(&writer, &after_body, "personal", DATE, false);
+    commit(&mut writer, after_sub);
+    assert_eq!(
+        writer.wal_len(),
+        0,
+        "single commit after busy reader releases must truncate WAL to 0"
+    );
+    drop(writer);
+    drop(reader);
+}

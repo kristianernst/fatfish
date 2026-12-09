@@ -19,13 +19,14 @@ pub mod views;
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
 
 use crate::engine::looks_secret;
+use crate::storage::host::{self, PrivatePathError};
 
 pub const MAX_IMAGE_PIXELS: u64 = 8_000_000;
 pub const MAX_PNG_BYTES: usize = 4 * 1024 * 1024;
@@ -151,37 +152,29 @@ pub fn ensure_private_dir(path: &Path) -> Result<PathBuf, String> {
 /// Verifies `path` is a real (non-symlink) directory owned by `geteuid()` with mode `0700`
 /// (no group/other bits set).
 pub fn verify_private_dir(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path).map_err(|_| "private_dir_missing")?;
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err("private_dir_not_directory".into());
-    }
-    if meta.uid() != euid {
-        return Err("private_dir_wrong_owner".into());
-    }
-    if meta.mode() & 0o077 != 0 {
-        return Err("private_dir_permissions_too_open".into());
-    }
-    Ok(())
+    host::verify_private_dir(path).map(|_| ()).map_err(|err| {
+        match err {
+            PrivatePathError::Missing => "private_dir_missing",
+            PrivatePathError::WrongType => "private_dir_not_directory",
+            PrivatePathError::WrongOwner => "private_dir_wrong_owner",
+            PrivatePathError::PermissionsTooOpen => "private_dir_permissions_too_open",
+        }
+        .into()
+    })
 }
 
 /// Verifies `path` is a real (non-symlink) regular file owned by `geteuid()` with mode `0600`
 /// (no group/other bits set).
 pub fn verify_private_file(path: &Path) -> Result<fs::Metadata, String> {
-    let meta = fs::symlink_metadata(path).map_err(|_| "private_file_missing")?;
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err("private_file_not_regular".into());
-    }
-    if meta.uid() != euid {
-        return Err("private_file_wrong_owner".into());
-    }
-    if meta.mode() & 0o077 != 0 {
-        return Err("private_file_permissions_too_open".into());
-    }
-    Ok(meta)
+    host::verify_private_file(path).map_err(|err| {
+        match err {
+            PrivatePathError::Missing => "private_file_missing",
+            PrivatePathError::WrongType => "private_file_not_regular",
+            PrivatePathError::WrongOwner => "private_file_wrong_owner",
+            PrivatePathError::PermissionsTooOpen => "private_file_permissions_too_open",
+        }
+        .into()
+    })
 }
 
 /// Opens and reads a private regular file with `O_NOFOLLOW | O_CLOEXEC`, verifying `fstat`
@@ -193,17 +186,18 @@ pub fn read_private_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u
         .open(path)
         .map_err(|_| "private_file_unreadable")?;
     let meta = file.metadata().map_err(|_| "private_file_unreadable")?;
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
     if !meta.is_file() {
         return Err("private_file_not_regular".into());
     }
-    if meta.uid() != euid {
-        return Err("private_file_wrong_owner".into());
-    }
-    if meta.mode() & 0o077 != 0 {
-        return Err("private_file_permissions_too_open".into());
-    }
+    host::check_private_owner_and_mode(&meta).map_err(|err| {
+        match err {
+            PrivatePathError::WrongOwner => "private_file_wrong_owner",
+            PrivatePathError::PermissionsTooOpen => "private_file_permissions_too_open",
+            PrivatePathError::Missing => "private_file_missing",
+            PrivatePathError::WrongType => "private_file_not_regular",
+        }
+        .to_owned()
+    })?;
     if meta.len() > max_bytes as u64 {
         return Err("private_file_too_large".into());
     }

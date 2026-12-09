@@ -46,7 +46,7 @@ pub struct JournalSubmission {
 
 impl Drop for JournalSubmission {
     fn drop(&mut self) {
-        erase_json(&mut self.metadata);
+        super::schema::zeroize_json(&mut self.metadata);
     }
 }
 
@@ -113,17 +113,13 @@ pub struct Record {
 }
 impl Drop for Record {
     fn drop(&mut self) {
-        erase_json(&mut self.envelope);
+        super::schema::zeroize_json(&mut self.envelope);
     }
 }
 
 pub(crate) struct SensitiveJson(pub Value);
 impl Drop for SensitiveJson {
     fn drop(&mut self) {
-        erase_json(&mut self.0);
+        super::schema::zeroize_json(&mut self.0);
     }
-}
-
-pub(crate) fn erase_json(value: &mut Value) {
-    super::schema::zeroize_json(value);
 }

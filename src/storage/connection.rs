@@ -536,7 +536,7 @@ impl Connection {
                     if !(0..=32).contains(&count) {
                         return Err("column_limit".into());
                     }
-                    let mut row = Zeroizing::new(Vec::new());
+                    let mut row = Zeroizing::new(Vec::with_capacity(count as usize));
                     for column in 0..count {
                         // SAFETY: valid column index; each SQLite-owned value is
                         // copied before the next step/finalize invalidates it.
@@ -620,7 +620,16 @@ impl Connection {
     }
 
     /// An `immutable` file is read like a temp file, outside any journal mode.
-    fn configure(&self, readonly: bool, immutable: bool) -> Result<(), String> {
+    /// `before_query_only`, when provided on a read-only connection, runs after
+    /// `PRAGMA temp_store=MEMORY` is verified and strictly before `PRAGMA query_only=ON`
+    /// so in-memory `temp` virtual tables (such as `fts5vocab`) can be attached without
+    /// ever writing to `main`.
+    fn configure(
+        &self,
+        readonly: bool,
+        immutable: bool,
+        before_query_only: Option<&dyn Fn(&Self)>,
+    ) -> Result<(), String> {
         for sql in [
             "PRAGMA temp_store=MEMORY",
             "PRAGMA secure_delete=ON",
@@ -634,6 +643,12 @@ impl Connection {
             self.execute(sql, &[])?;
         }
         if readonly {
+            if let Some(init) = before_query_only {
+                if self.scalar_text("PRAGMA temp_store")? != "2" {
+                    return Err("unsafe_runtime_settings".into());
+                }
+                init(self);
+            }
             self.execute("PRAGMA query_only=ON", &[])?;
         } else {
             self.execute("PRAGMA max_page_count=2097152", &[])?;
@@ -650,6 +665,7 @@ impl Connection {
             || self.scalar_text("PRAGMA synchronous")? != "2"
             || (!immutable && self.scalar_text("PRAGMA journal_mode")? != "wal")
             || (!readonly && self.scalar_text("PRAGMA auto_vacuum")? != "2")
+            || (readonly && self.scalar_text("PRAGMA query_only")? != "1")
         {
             return Err("unsafe_runtime_settings".into());
         }
@@ -761,7 +777,18 @@ impl VerifiedCipher {
         key: &[u8],
         readonly: bool,
     ) -> Result<Connection, String> {
-        self.keyed(path, key, readonly, None)
+        self.keyed(path, key, readonly, None, None)
+    }
+
+    /// Opens a read-only connection, invoking `before_query_only` after verifying
+    /// `PRAGMA temp_store=MEMORY` and strictly before enabling `PRAGMA query_only=ON`.
+    pub(crate) fn open_readonly_with_init(
+        &self,
+        path: &Path,
+        key: &[u8],
+        before_query_only: &dyn Fn(&Connection),
+    ) -> Result<Connection, String> {
+        self.keyed(path, key, true, None, Some(before_query_only))
     }
 
     /// Reads a store without writing anything beside it (`forget --dry-run` and readers). With no
@@ -769,6 +796,26 @@ impl VerifiedCipher {
     /// the WAL into heap memory. Either way SQLite creates and changes no `-wal` or `-shm`, and
     /// the caller holds a shared or exclusive lock on `writer.lock`, so neither file changes meanwhile.
     pub(crate) fn open_snapshot(&self, path: &Path, key: &[u8]) -> Result<Connection, String> {
+        self.open_snapshot_inner(path, key, None)
+    }
+
+    /// Like [`Self::open_snapshot`], running `before_query_only` in `temp` (in-memory) before
+    /// `PRAGMA query_only=ON`.
+    pub(crate) fn open_snapshot_with_init(
+        &self,
+        path: &Path,
+        key: &[u8],
+        before_query_only: &dyn Fn(&Connection),
+    ) -> Result<Connection, String> {
+        self.open_snapshot_inner(path, key, Some(before_query_only))
+    }
+
+    fn open_snapshot_inner(
+        &self,
+        path: &Path,
+        key: &[u8],
+        before_query_only: Option<&dyn Fn(&Connection)>,
+    ) -> Result<Connection, String> {
         let canonical = canonical_store_path(path);
         if !canonical.is_absolute() {
             return Err("reserved_database_required".into());
@@ -784,7 +831,7 @@ impl VerifiedCipher {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => "immutable=1",
             Err(_) => return Err("journal_snapshot_unavailable".into()),
         };
-        let opened = self.keyed(&canonical, key, true, Some(query));
+        let opened = self.keyed(&canonical, key, true, Some(query), before_query_only);
         // A WAL with frames but no -shm: readonly_shm refuses (SQLITE_CANTOPEN) rather than
         // build the index, and so writes nothing. Only a writer's open can recover it.
         opened.map_err(|reason| match (query, reason.as_str()) {
@@ -796,7 +843,7 @@ impl VerifiedCipher {
     /// The main file alone, `immutable=1`: WAL frames are not read and nothing beside it is
     /// written. For a format check when frames have no `-shm` (`open_snapshot` refuses).
     pub(crate) fn open_main_file(&self, path: &Path, key: &[u8]) -> Result<Connection, String> {
-        self.keyed(path, key, true, Some("immutable=1"))
+        self.keyed(path, key, true, Some("immutable=1"), None)
     }
 
     /// Opens an ephemeral `/onboard` hot SQLCipher store keyed with a per-session
@@ -853,6 +900,7 @@ impl VerifiedCipher {
         key: &[u8],
         readonly: bool,
         snapshot: Option<&str>,
+        before_query_only: Option<&dyn Fn(&Connection)>,
     ) -> Result<Connection, String> {
         if key.len() != 32 {
             return Err("key_must_be_32_bytes".into());
@@ -874,7 +922,7 @@ impl VerifiedCipher {
         connection.key(key)?;
         // Authenticate an existing store before any journal-setting writes.
         connection.scalar("SELECT count(*) FROM sqlite_schema", &[])?;
-        connection.configure(readonly, snapshot == Some("immutable=1"))?;
+        connection.configure(readonly, snapshot == Some("immutable=1"), before_query_only)?;
         Ok(connection)
     }
 

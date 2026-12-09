@@ -974,19 +974,170 @@ pub(crate) fn text_utf8_bytes(bytes: &[u8]) -> Result<usize, &'static str> {
     text_value(bytes).map(|(_, count)| count)
 }
 
-#[derive(Deserialize)]
-struct TrustedTextPayload {
-    blocks: Vec<TrustedTextBlock>,
+/// Streaming `Deserialize` extractor for authenticated, write-validated text payloads.
+/// Accumulates block text directly into a single `Zeroizing<String>` without allocating
+/// an intermediate `Vec<TrustedTextBlock>`.
+struct TrustedTextStream {
+    body: Zeroizing<String>,
+    blocks: usize,
+    utf8_bytes: usize,
 }
 
-#[derive(Deserialize)]
-struct TrustedTextBlock {
-    text: String,
-}
+impl<'de> Deserialize<'de> for TrustedTextStream {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RootVisitor;
+        impl<'de> Visitor<'de> for RootVisitor {
+            type Value = TrustedTextStream;
 
-impl Drop for TrustedTextBlock {
-    fn drop(&mut self) {
-        self.text.zeroize();
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("approved text payload object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut found: Option<TrustedTextStream> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "blocks" {
+                        if found.is_some() {
+                            return Err(de::Error::duplicate_field("blocks"));
+                        }
+                        found = Some(map.next_value_seed(BlocksSeed)?);
+                    } else {
+                        let _ = map.next_value::<de::IgnoredAny>()?;
+                    }
+                }
+                found.ok_or_else(|| de::Error::missing_field("blocks"))
+            }
+        }
+
+        struct BlocksSeed;
+        impl<'de> de::DeserializeSeed<'de> for BlocksSeed {
+            type Value = TrustedTextStream;
+
+            fn deserialize<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                deserializer.deserialize_seq(BlocksVisitor)
+            }
+        }
+
+        struct BlocksVisitor;
+        impl<'de> Visitor<'de> for BlocksVisitor {
+            type Value = TrustedTextStream;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("blocks array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut acc = TrustedTextStream {
+                    body: Zeroizing::new(String::new()),
+                    blocks: 0,
+                    utf8_bytes: 0,
+                };
+                while seq.next_element_seed(BlockIntoSeed(&mut acc))?.is_some() {}
+                Ok(acc)
+            }
+        }
+
+        struct BlockIntoSeed<'a>(&'a mut TrustedTextStream);
+        impl<'de> de::DeserializeSeed<'de> for BlockIntoSeed<'_> {
+            type Value = ();
+
+            fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+                deserializer.deserialize_map(BlockVisitor(self.0))
+            }
+        }
+
+        struct BlockVisitor<'a>(&'a mut TrustedTextStream);
+        impl<'de> Visitor<'de> for BlockVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("text block object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let mut saw_text = false;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "text" {
+                        if saw_text {
+                            return Err(de::Error::duplicate_field("text"));
+                        }
+                        map.next_value_seed(AppendTextSeed(self.0))?;
+                        saw_text = true;
+                    } else {
+                        let _ = map.next_value::<de::IgnoredAny>()?;
+                    }
+                }
+                if !saw_text {
+                    return Err(de::Error::missing_field("text"));
+                }
+                Ok(())
+            }
+        }
+
+        struct AppendTextSeed<'a>(&'a mut TrustedTextStream);
+        impl<'de> de::DeserializeSeed<'de> for AppendTextSeed<'_> {
+            type Value = ();
+
+            fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+                deserializer.deserialize_str(AppendTextVisitor(self.0))
+            }
+        }
+
+        struct AppendTextVisitor<'a>(&'a mut TrustedTextStream);
+        impl<'de> Visitor<'de> for AppendTextVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("block text string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+                let next_bytes = self
+                    .0
+                    .utf8_bytes
+                    .checked_add(v.len())
+                    .ok_or_else(|| de::Error::custom("text_utf8_limit"))?;
+                if next_bytes > TEXT_LIMIT {
+                    return Err(de::Error::custom("text_utf8_limit"));
+                }
+                if self.0.blocks > 0 {
+                    self.0.body.push('\n');
+                }
+                self.0.body.push_str(v);
+                self.0.utf8_bytes = next_bytes;
+                self.0.blocks += 1;
+                Ok(())
+            }
+
+            fn visit_string<E: de::Error>(self, mut v: String) -> Result<(), E> {
+                let res = (|| {
+                    let next_bytes = self
+                        .0
+                        .utf8_bytes
+                        .checked_add(v.len())
+                        .ok_or_else(|| de::Error::custom("text_utf8_limit"))?;
+                    if next_bytes > TEXT_LIMIT {
+                        return Err(de::Error::custom("text_utf8_limit"));
+                    }
+                    if self.0.blocks == 0 {
+                        *self.0.body = std::mem::take(&mut v);
+                    } else {
+                        self.0.body.push('\n');
+                        self.0.body.push_str(&v);
+                    }
+                    self.0.utf8_bytes = next_bytes;
+                    self.0.blocks += 1;
+                    Ok(())
+                })();
+                v.zeroize();
+                res
+            }
+        }
+
+        deserializer.deserialize_map(RootVisitor)
     }
 }
 
@@ -995,31 +1146,17 @@ pub(crate) fn text_body_trusted(bytes: &[u8]) -> Result<Zeroizing<String>, &'sta
     if bytes.len() > TEXT_ENCODED_LIMIT {
         return Err("text_encoded_limit");
     }
-    let mut payload: TrustedTextPayload =
-        serde_json::from_slice(bytes).map_err(|_| "invalid_text_payload")?;
-    if payload.blocks.is_empty() {
+    let parsed: TrustedTextStream = serde_json::from_slice(bytes).map_err(|e| {
+        if e.to_string().contains("text_utf8_limit") {
+            "text_utf8_limit"
+        } else {
+            "invalid_text_payload"
+        }
+    })?;
+    if parsed.blocks == 0 {
         return Err("invalid_text_payload");
     }
-    let mut utf8_bytes = 0usize;
-    for block in &payload.blocks {
-        utf8_bytes = utf8_bytes
-            .checked_add(block.text.len())
-            .ok_or("text_utf8_limit")?;
-        if utf8_bytes > TEXT_LIMIT {
-            return Err("text_utf8_limit");
-        }
-    }
-    if payload.blocks.len() == 1 {
-        return Ok(Zeroizing::new(std::mem::take(&mut payload.blocks[0].text)));
-    }
-    let mut body = Zeroizing::new(String::with_capacity(utf8_bytes + payload.blocks.len() - 1));
-    for (index, block) in payload.blocks.iter().enumerate() {
-        if index != 0 {
-            body.push('\n');
-        }
-        body.push_str(&block.text);
-    }
-    Ok(body)
+    Ok(parsed.body)
 }
 
 pub(crate) fn text_body(bytes: &[u8]) -> Result<Zeroizing<String>, &'static str> {
