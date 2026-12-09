@@ -3,16 +3,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use zeroize::Zeroizing;
 
 use crate::ids::Feeder;
 use crate::journal::{Filter, Journal, Record};
 use crate::storage::host::{
-    PrivatePathError, fill_random, verify_private_dir, verify_private_file,
+    PrivatePathError, check_private_owner_and_mode, fill_random, verify_private_dir,
+    verify_private_file,
 };
 
 use super::{Error, MaterializedImage, Reads, Selector, agents};
+
+/// Plaintext decrypted view files in `<cache>/views/` expire after 15 minutes of inactivity.
+pub const VIEW_TTL_SECS: u64 = 15 * 60;
 
 /// Time Machine's sticky exclusion, what `tmutil addexclusion` sets: the value is the
 /// binary plist of the string `com.apple.backupd`.
@@ -48,6 +55,55 @@ pub fn exclude_from_backup(path: &Path) {
 #[cfg(not(target_os = "macos"))]
 pub fn exclude_from_backup(_path: &Path) {}
 
+/// Best-effort TTL sweep for `<cache>/views/`: removes `.png`, `.webp`, and abandoned
+/// `.fatfish-view.*` regular files owned by `euid` whose `mtime` is at least 15 minutes
+/// (`VIEW_TTL_SECS`) older than `now`. Refuses symlinks on `views_dir` and on every entry.
+pub fn sweep_expired_views(views_dir: &Path, now: SystemTime) -> usize {
+    sweep_expired_views_with_ttl(views_dir, now, Duration::from_secs(VIEW_TTL_SECS))
+}
+
+/// Like [`sweep_expired_views`], with an explicit `ttl` for deterministic tests.
+pub fn sweep_expired_views_with_ttl(views_dir: &Path, now: SystemTime, ttl: Duration) -> usize {
+    if verify_private_dir(views_dir).is_err() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(views_dir) else {
+        return 0;
+    };
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_img = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| matches!(ext, "png" | "webp"));
+        let is_temp = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with(".fatfish-view."));
+        if !is_img && !is_temp {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != euid {
+            continue;
+        }
+        let expired = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= ttl);
+        if expired && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Materializes a retained image to `out_path` or default owner-only `0700`
 /// `<views_dir>/<id>.<ext>` atomically (`0600`, `O_NOFOLLOW | O_EXCL`, Time-Machine excluded).
 pub(super) fn materialize_image<R: Reads + ?Sized>(
@@ -76,8 +132,9 @@ pub(super) fn materialize_image<R: Reads + ?Sized>(
             (abs, true)
         }
         None => {
-            ensure_private_views_dir(views_dir)?;
-            (views_dir.join(format!("{id}.{ext}")), false)
+            let abs_views = std::path::absolute(views_dir).map_err(|_| Error::of("usage"))?;
+            ensure_private_views_dir(&abs_views)?;
+            (abs_views.join(format!("{id}.{ext}")), false)
         }
     };
     write_view_atomically(&dest, &image.bytes, explicit_out)?;
@@ -122,19 +179,25 @@ fn ensure_private_views_dir(views_dir: &Path) -> Result<(), Error> {
 }
 
 /// Verifies an already-materialized default-cache view file is a regular owner-only file
-/// (never a symlink) with byte-identical contents before reusing it.
+/// (never a symlink) with byte-identical contents before reusing it, refreshing its `mtime`
+/// on the `O_NOFOLLOW`-opened descriptor so actively used views stay alive past the 15-minute TTL.
 fn verify_reusable_cache_view(dest: &Path, bytes: &[u8]) -> Result<(), Error> {
     verify_private_file(dest).map_err(|_| Error::of("view_unsafe"))?;
-    let mut existing = Vec::new();
+    let mut existing = Zeroizing::new(Vec::new());
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(dest)
         .map_err(|_| Error::of("view_unsafe"))?;
+    let meta = file.metadata().map_err(|_| Error::of("view_unsafe"))?;
+    if !meta.is_file() || check_private_owner_and_mode(&meta).is_err() {
+        return Err(Error::of("view_unsafe"));
+    }
     file.read_to_end(&mut existing)
         .map_err(|_| Error::of("view_unsafe"))?;
-    if existing == bytes {
+    if existing.as_slice() == bytes {
         exclude_from_backup(dest);
+        let _ = file.set_modified(SystemTime::now());
         return Ok(());
     }
     Err(Error::of("view_exists"))
@@ -271,7 +334,8 @@ pub(super) fn surface_one_hop_onboard_briefs(
                     .is_some_and(|w| w >= since),
                 None => true,
             };
-            if within_since {
+            let has_live_image = !filter.images_only || record.image_availability == "retained";
+            if within_since && has_live_image {
                 records.push(record);
             }
         }
@@ -522,5 +586,130 @@ mod tests {
             fs::symlink_metadata(&exported.path).unwrap().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn sweep_expired_views_removes_stale_keeps_fresh_refreshes_reused_and_never_follows_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir(
+            std::env::temp_dir().join(format!("fatfish-view-ttl-{}", random_uuid().unwrap())),
+        );
+        let views_dir = root.0.join("cache").join("views");
+        ensure_private_views_dir(&views_dir).unwrap();
+
+        let now = SystemTime::now();
+        let old_time = now - Duration::from_secs(20 * 60);
+        let fresh_time = now - Duration::from_secs(5 * 60);
+
+        let payload = b"RIFF....WEBPVP8 synthetic-ttl-bytes";
+        let old_webp = views_dir.join("old-item.webp");
+        let old_png = views_dir.join("old-item.png");
+        let fresh_png = views_dir.join("fresh-item.png");
+        let stale_tmp = views_dir.join(".fatfish-view.99999.deadbeef01234567");
+        let fresh_tmp = views_dir.join(".fatfish-view.99999.01234567deadbeef");
+        let unrelated = views_dir.join("notes.txt");
+
+        write_view_atomically(&old_webp, payload, false).unwrap();
+        write_view_atomically(&old_png, payload, false).unwrap();
+        write_view_atomically(&fresh_png, payload, false).unwrap();
+        fs::write(&stale_tmp, b"partial").unwrap();
+        fs::write(&fresh_tmp, b"inflight").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        for p in [&old_webp, &old_png, &stale_tmp, &unrelated] {
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+        for p in [&fresh_png, &fresh_tmp] {
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(fresh_time)
+                .unwrap();
+        }
+
+        // Plant a symlink pointing at an outside victim file with a backdated mtime.
+        let victim = root.0.join("victim.png");
+        fs::write(&victim, b"do-not-delete").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&victim)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let sym = views_dir.join("evil-link.png");
+        symlink(&victim, &sym).unwrap();
+
+        // Sweep with default 15-minute TTL removes only the 3 expired view/temp files.
+        let removed = sweep_expired_views(&views_dir, now);
+        assert_eq!(removed, 3);
+        assert!(!old_webp.exists());
+        assert!(!old_png.exists());
+        assert!(!stale_tmp.exists());
+        assert!(fresh_png.exists());
+        assert!(fresh_tmp.exists());
+        assert!(unrelated.exists());
+        assert!(victim.exists());
+        assert_eq!(fs::read(&victim).unwrap(), b"do-not-delete");
+        assert!(fs::symlink_metadata(&sym).unwrap().file_type().is_symlink());
+
+        // Reusing `fresh_png` via `write_view_atomically(..., false)` refreshes its mtime to now!
+        let before_reuse = fs::symlink_metadata(&fresh_png)
+            .unwrap()
+            .modified()
+            .unwrap();
+        write_view_atomically(&fresh_png, payload, false).unwrap();
+        let after_reuse = fs::symlink_metadata(&fresh_png)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(
+            after_reuse > before_reuse,
+            "reused cache view must refresh mtime: before={before_reuse:?} after={after_reuse:?}"
+        );
+
+        // Sweep with a short 60s TTL sweeps the 5-min-old `fresh_tmp` while keeping the
+        // just-refreshed `fresh_png` alive until its own 60s TTL elapses.
+        assert_eq!(
+            sweep_expired_views_with_ttl(
+                &views_dir,
+                after_reuse + Duration::from_secs(1),
+                Duration::from_secs(60)
+            ),
+            1
+        );
+        assert!(fresh_png.exists());
+        assert!(!fresh_tmp.exists());
+        assert_eq!(
+            sweep_expired_views_with_ttl(
+                &views_dir,
+                after_reuse + Duration::from_secs(61),
+                Duration::from_secs(60)
+            ),
+            1
+        );
+        assert!(!fresh_png.exists());
+
+        // A symlinked views_dir itself is refused without touching its target directory.
+        let real_dir = root.0.join("real-target");
+        ensure_private_dir(&real_dir, false).unwrap();
+        let target_png = real_dir.join("keep.png");
+        write_view_atomically(&target_png, payload, false).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&target_png)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let dir_link = root.0.join("views-symlink");
+        symlink(&real_dir, &dir_link).unwrap();
+        assert_eq!(sweep_expired_views(&dir_link, now), 0);
+        assert!(target_png.exists());
     }
 }

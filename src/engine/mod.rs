@@ -24,11 +24,15 @@ use keyfile::{
     KeyPublish, key_dir_private, read_key, reap_stale_init_dirs, reap_stale_key_temps, write_key,
 };
 pub use lens::Window;
+pub use media::{DEFAULT_CONTEXT_MAX_IMAGES, MAX_CONTEXT_IMAGES, MAX_SHOW_IMAGES, ShowImageItem};
 pub use moments::{Moment, group_moments_with_images};
 pub use secret::looks_secret;
 pub use status::{Continuity, Gap, Health, Source, State};
 pub(crate) use views::exclude_from_backup as exclude_from_backup_path;
-pub use views::{BACKUP_EXCLUDE_VALUE, BACKUP_EXCLUDE_XATTR, exclude_from_backup};
+pub use views::{
+    BACKUP_EXCLUDE_VALUE, BACKUP_EXCLUDE_XATTR, VIEW_TTL_SECS, exclude_from_backup,
+    sweep_expired_views, sweep_expired_views_with_ttl,
+};
 use views::{cleanup_forgotten_onboard_views, surface_one_hop_onboard_briefs};
 
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -353,6 +357,7 @@ pub enum NoteRevision {
 pub struct Engine {
     journal: Journal,
     monotonic: MonotonicClock,
+    views_dir: PathBuf,
 }
 
 fn storage_write_error(journal: &mut Journal) -> Error {
@@ -489,6 +494,7 @@ impl Engine {
         Ok(Self {
             journal,
             monotonic: MonotonicClock::default(),
+            views_dir: paths.views.clone(),
         })
     }
 
@@ -1253,6 +1259,7 @@ impl Engine {
 /// The read commands, over the writer's journal (`Engine`) or a read-only one (`Reader`).
 pub trait Reads {
     fn journal(&self) -> &Journal;
+    fn views_dir(&self) -> &Path;
 
     /// Items matching every term, best bm25 first (ties newest, then by id).
     fn search(&self, terms: &str, query: &Query) -> Result<Vec<Hit>, Error> {
@@ -1359,6 +1366,16 @@ pub trait Reads {
         views::materialize_image(self, id, views_dir, out_path)
     }
 
+    /// Materializes 1 to [`MAX_SHOW_IMAGES`] requested items' images in caller order.
+    fn materialize_show_images(
+        &self,
+        ids: &[&str],
+        views_dir: &Path,
+        out_path: Option<&Path>,
+    ) -> Result<Vec<ShowImageItem>, Error> {
+        media::materialize_show_images(self, ids, views_dir, out_path)
+    }
+
     /// Retained items matching `ids`, in caller order, each with its whole text.
     fn show_many(&self, ids: &[&str]) -> Result<Vec<Hit>, Error> {
         self.journal()
@@ -1374,6 +1391,9 @@ pub trait Reads {
     fn context(&self, terms: &str, brief: &Brief) -> Result<String, Error> {
         if !(100..=4000).contains(&brief.budget) {
             return Err(Error::of("budget_invalid"));
+        }
+        if brief.max_images > MAX_CONTEXT_IMAGES {
+            return Err(Error::of("usage"));
         }
         let words: Vec<&str> = terms.split_whitespace().collect();
         if words.is_empty() && brief.since.is_none() {
@@ -1400,14 +1420,34 @@ pub trait Reads {
         let items = context::rank_with_onboard_prior(items, &hop_refs);
         let empty =
             items.is_empty() && journal.recent(&agents(), &Filter::default(), 1)?.is_empty();
-        Ok(context::pack(
+        if brief.max_images == 0 {
+            return Ok(context::pack(
+                &words,
+                brief.since.as_deref(),
+                &items,
+                more,
+                empty,
+                brief.budget,
+            ));
+        }
+        let image_costs = media::context_image_line_costs(self.views_dir(), &records);
+        let outcome = context::pack_with_image_budget(
             &words,
             brief.since.as_deref(),
             &items,
+            &image_costs,
+            brief.max_images,
             more,
             empty,
             brief.budget,
-        ))
+        );
+        media::render_context_with_images(
+            self,
+            self.views_dir(),
+            outcome,
+            brief.max_images,
+            brief.budget,
+        )
     }
 
     fn status(&self) -> Result<Health, Error> {
@@ -1545,15 +1585,26 @@ impl Reads for Engine {
     fn journal(&self) -> &Journal {
         &self.journal
     }
+
+    fn views_dir(&self) -> &Path {
+        &self.views_dir
+    }
 }
 
 /// What `search`, `recent`, `show`, `context` and `status` read through: `Journal::open_read`,
 /// so the journal stays byte for byte as it was unless rows were due to expire.
-pub struct Reader(Journal);
+pub struct Reader {
+    journal: Journal,
+    views_dir: PathBuf,
+}
 
 impl Reads for Reader {
     fn journal(&self) -> &Journal {
-        &self.0
+        &self.journal
+    }
+
+    fn views_dir(&self) -> &Path {
+        &self.views_dir
     }
 }
 
@@ -1577,7 +1628,10 @@ impl Reader {
             return Err(Error::of("workspace_mismatch"));
         }
         journal::attach_installed_model(&journal, &paths.key);
-        Ok(Self(journal))
+        Ok(Self {
+            journal,
+            views_dir: paths.views.clone(),
+        })
     }
 }
 
@@ -1738,7 +1792,10 @@ impl ReaderCache {
                 }
                 let db_path = journal.directory().join("journal.db");
                 let db_id = regular_file_identity(&db_path);
-                let reader = Reader(journal);
+                let reader = Reader {
+                    journal,
+                    views_dir: paths.views.clone(),
+                };
                 let res = f(&reader);
                 drop(_guard);
                 if res.as_ref().is_err_and(should_invalidate_on_error) {
