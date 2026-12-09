@@ -57,38 +57,10 @@ public actor FatfishClient {
         try await run(["init"], as: InitReply.self).result
     }
 
-    /// The newest moments, newest first. Hydrates any older item IDs clustered by `recent --moments`
-    /// beyond the first 50 `recent` hits via batch `rpc show` so older moments are not silently dropped.
+    /// The newest moments, newest first, with every referenced item hydrated in a single warm RPC call.
     public func moments(in scope: SearchScope = .all) async throws(FatfishError) -> [Moment] {
-        var allItems = try await items(.recent(RPCQuery(feeders: scope.feeders)))
-        guard !allItems.isEmpty else { return [] }
-        let args = ["recent", "--limit", "\(min(allItems.count, 50))", "--snippet-bytes", "120"]
-            + scope.feeders.flatMap { ["--feeder", $0.rawValue] }
-            + ["--moments"]
-        let reply = try await run(args, as: MomentsReply.self)
-        let knownIDs = Set(allItems.map(\.id))
-        var missingIDs: [String] = []
-        var queuedMissing: Set<String> = []
-        for entry in reply.moments {
-            for itemID in entry.itemIds where !knownIDs.contains(itemID) && queuedMissing.insert(itemID).inserted {
-                missingIDs.append(itemID)
-                if missingIDs.count >= 200 { break }
-            }
-            if missingIDs.count >= 200 { break }
-        }
-        if !missingIDs.isEmpty {
-            for start in stride(from: 0, to: missingIDs.count, by: 100) {
-                let batch = Array(missingIDs[start..<min(start + 100, missingIDs.count)])
-                if let fetched = try? await send(.showMany(ids: batch), as: [ShownHit].self) {
-                    for shown in fetched {
-                        if let item = try? MomentItem(hit: shown.hit) {
-                            allItems.append(item)
-                        }
-                    }
-                }
-            }
-        }
-        return try reply.moments(of: allItems)
+        try await send(.moments(RPCQuery(feeders: scope.feeders), includeItems: true), as: MomentsReply.self)
+            .hydratedMoments()
     }
 
     /// The moments that hold what matches every word of `terms`.
@@ -102,11 +74,11 @@ public actor FatfishClient {
         return try await send(.show(id: id), as: ShownItem.self).text
     }
 
-    /// Has fatfish write the item's picture to an owner-only file, and says where it is. Nil when
-    /// the item has no picture, the path is unsafe, or this fatfish keeps none.
+    /// Has fatfish write the item's picture to an owner-only file over warm RPC, and says where it is.
+    /// Nil when the item has no picture, the path is unsafe, or this fatfish keeps none.
     public func image(of id: String) async -> URL? {
         guard Self.isValidID(id) else { return nil }
-        guard let rawPath = (try? await run(["show", "--id", id, "--image"], as: ShownItem.self))?.imagePath,
+        guard let rawPath = (try? await send(.showImage(id: id), as: ShownImage.self))?.imagePath,
             Self.isSafeAbsolutePath(rawPath)
         else { return nil }
         return URL(fileURLWithPath: rawPath)

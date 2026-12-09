@@ -46,10 +46,12 @@ private func tree(app: String, _ text: String...) -> Data {
         let recorder = Recorder(SyntheticBackend())
         let client = FatfishClient(backend: recorder)
         _ = try await client.status()
+        _ = try await client.moments()
         _ = try await client.search("lens")
+        #expect(await client.image(of: "i3") == nil)
         #expect(await client.note("A note").isStored)
         try await client.setSource(.codex, .enable)
-        #expect(await recorder.rpcLines == 3)
+        #expect(await recorder.rpcLines == 5)
         #expect(await recorder.runs == [["source", "enable", "codex", "--json"]])
     }
 
