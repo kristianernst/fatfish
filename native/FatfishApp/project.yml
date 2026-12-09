@@ -46,9 +46,9 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationCategoryType: public.app-category.productivity
-        # /onboard asks for the microphone only when the person turns it on.
-        NSMicrophoneUsageDescription: fatfish turns what you say while you explain a task into words, on this Mac. The audio is not kept and nothing is sent anywhere.
-        NSSpeechRecognitionUsageDescription: fatfish recognises what you say while you explain a task on this Mac only. Nothing is sent to Apple or anyone else.
+        # /onboard and New Note dictation ask for the microphone only when the person turns it on.
+        NSMicrophoneUsageDescription: fatfish turns what you say while explaining a task or dictating a note into words, on this Mac. The audio is not kept and nothing is sent anywhere.
+        NSSpeechRecognitionUsageDescription: fatfish recognises what you say while explaining a task or dictating a note on this Mac only. Nothing is sent to Apple or anyone else.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.fatfish.app
