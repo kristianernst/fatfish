@@ -6,13 +6,15 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use fatfish::engine::Line;
+#[cfg(test)]
 use fatfish::engine::looks_secret;
 use fatfish::ids::Feeder;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
-use super::{DAYS, FeedGate, MAX_TEXT, clean, home, ingest_line, rfc3339};
+use super::{DAYS, FeedGate, MAX_TEXT, clean, home, rfc3339, utc_second};
 use crate::{Cli, Fail};
 
 /// Maximum shell history file size read into memory (16 MiB).
@@ -109,15 +111,56 @@ fn trivial(command: &str) -> bool {
     word.is_empty() || TRIVIAL.contains(&word)
 }
 
-/// Leading wrapper commands that precede the real executable in shell history.
-fn unwrap_command_words(command: &str) -> Vec<&str> {
+/// ASCII case-insensitive substring search (for lowercase ASCII needles) with zero allocation.
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= end {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Shell-specific secret indicators like a telling word or CLI password flags.
+/// The engine's `looks_secret` gate runs once inside `Line::with_captured`.
+fn shell_sensitive(command: &str) -> bool {
+    if command.is_ascii() {
+        let bytes = command.as_bytes();
+        if SENSITIVE
+            .iter()
+            .any(|word| contains_ascii_ci(bytes, word.as_bytes()))
+        {
+            return true;
+        }
+    } else {
+        let lower = command.to_lowercase();
+        if SENSITIVE.iter().any(|word| lower.contains(word)) {
+            return true;
+        }
+    }
     let mut words = command.split_whitespace().peekable();
     while let Some(&word) = words.peek() {
-        let lower = word.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "sudo" | "env" | "doas" | "command" | "nohup" | "time"
-        ) {
+        if word.eq_ignore_ascii_case("sudo")
+            || word.eq_ignore_ascii_case("env")
+            || word.eq_ignore_ascii_case("doas")
+            || word.eq_ignore_ascii_case("command")
+            || word.eq_ignore_ascii_case("nohup")
+            || word.eq_ignore_ascii_case("time")
+        {
             words.next();
             // Skip short flags on wrapper commands (e.g. `sudo -u root`, `env -i`).
             while let Some(&flag) = words.peek() {
@@ -138,44 +181,30 @@ fn unwrap_command_words(command: &str) -> Vec<&str> {
         }
         break;
     }
-    words.collect()
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let bin = first.rsplit('/').next().unwrap_or(first);
+    if bin.eq_ignore_ascii_case("mysql") || bin.eq_ignore_ascii_case("mariadb") {
+        words.any(|word| word.len() > 2 && word.starts_with("-p"))
+    } else if bin.eq_ignore_ascii_case("sshpass") {
+        words.any(|word| word == "-p" || (word.len() > 2 && word.starts_with("-p")))
+    } else if bin.eq_ignore_ascii_case("redis-cli") {
+        words.any(|word| word == "-a" || (word.len() > 2 && word.starts_with("-a")))
+    } else if bin.eq_ignore_ascii_case("zip") {
+        words.any(|word| word == "-P" || (word.len() > 2 && word.starts_with("-P")))
+    } else if bin.eq_ignore_ascii_case("openssl") {
+        words.any(|word| matches!(word, "-k" | "-pass") || word.starts_with("-pass"))
+    } else {
+        false
+    }
 }
 
 /// The engine's secret gate (which also catches `scheme://user:pass@host` URLs),
 /// plus shell-specific indicators like a telling word or CLI password flags.
+#[cfg(test)]
 fn sensitive_command(command: &str) -> bool {
-    let lower = command.to_lowercase();
-    if looks_secret(command) || SENSITIVE.iter().any(|word| lower.contains(word)) {
-        return true;
-    }
-    let words = unwrap_command_words(command);
-    let Some(first) = words.first() else {
-        return false;
-    };
-    let bin = first
-        .rsplit('/')
-        .next()
-        .unwrap_or(first)
-        .to_ascii_lowercase();
-    let args = &words[1..];
-    match bin.as_str() {
-        "mysql" | "mariadb" => args
-            .iter()
-            .any(|word| word.len() > 2 && word.starts_with("-p")),
-        "sshpass" => args
-            .iter()
-            .any(|word| *word == "-p" || (word.len() > 2 && word.starts_with("-p"))),
-        "redis-cli" => args
-            .iter()
-            .any(|word| *word == "-a" || (word.len() > 2 && word.starts_with("-a"))),
-        "zip" => args
-            .iter()
-            .any(|word| *word == "-P" || (word.len() > 2 && word.starts_with("-P"))),
-        "openssl" => args
-            .iter()
-            .any(|word| matches!(*word, "-k" | "-pass") || word.starts_with("-pass")),
-        _ => false,
-    }
+    looks_secret(command) || shell_sensitive(command)
 }
 
 fn short_hash(parts: &[&str]) -> String {
@@ -192,7 +221,7 @@ fn short_hash(parts: &[&str]) -> String {
 
 /// Ingest lines for one history file, oldest first, and how many were skipped
 /// as likely secrets.
-fn shell_lines(bytes: &[u8], locator: &str, now: OffsetDateTime) -> (Vec<String>, usize) {
+fn shell_lines(bytes: &[u8], locator: &str, now: OffsetDateTime) -> (Vec<Line>, usize) {
     let since = now
         .checked_sub(time::Duration::days(DAYS))
         .map_or(i64::MIN, OffsetDateTime::unix_timestamp);
@@ -200,6 +229,7 @@ fn shell_lines(bytes: &[u8], locator: &str, now: OffsetDateTime) -> (Vec<String>
     let untimed = commands.iter().filter(|c| c.at.is_none()).count();
     let mut skip_untimed = untimed.saturating_sub(UNTIMED);
     let (mut lines, mut secret) = (Vec::new(), 0);
+    let locator = (!locator.is_empty()).then_some(locator);
     for command in commands {
         if command.at.is_none() && skip_untimed > 0 {
             skip_untimed -= 1;
@@ -215,19 +245,23 @@ fn shell_lines(bytes: &[u8], locator: &str, now: OffsetDateTime) -> (Vec<String>
         {
             continue;
         }
-        if sensitive_command(&text) {
+        if shell_sensitive(&text) {
             secret += 1;
             continue;
         }
         let stamp = at.map(rfc3339);
         let reference = short_hash(&[stamp.as_deref().unwrap_or(""), &text]);
-        lines.push(ingest_line(
-            "shell",
-            &text,
-            &reference,
+        match Line::with_captured(
+            Feeder::Shell,
+            Zeroizing::new(text),
+            Some(&reference),
             locator,
-            stamp.as_deref(),
-        ));
+            at.map(utc_second),
+        ) {
+            Ok(line) => lines.push(line),
+            Err(reject) if reject.code == "secret_detected" => secret += 1,
+            Err(_) => {}
+        }
     }
     (lines, secret)
 }
@@ -307,14 +341,12 @@ impl Cli {
             lines.extend(more);
             secret += skipped;
         }
-        self.feed(&lines, secret, "command", wait)
+        self.feed(lines, secret, "command", wait)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::Value;
-
     use super::*;
     use crate::feed::test_support::{now, texts};
 
@@ -371,9 +403,11 @@ mod tests {
         let (lines, secret) = shell_lines(history, "zsh_history", now());
         assert_eq!(texts(&lines), ["cargo build --release", "gh pr view 12"]);
         assert_eq!(secret, 4);
-        let first: Value = serde_json::from_str(&lines[0]).unwrap();
-        assert_eq!(first["captured"], "2026-10-14T10:00:00Z");
-        assert_eq!(first["locator"], "zsh_history");
+        assert_eq!(
+            rfc3339(lines[0].captured().unwrap()),
+            "2026-10-14T10:00:00Z"
+        );
+        assert_eq!(lines[0].locator(), Some("zsh_history"));
         let (again, _) = shell_lines(history, "zsh_history", now());
         assert_eq!(lines, again, "same refs on a re-run");
     }
@@ -384,7 +418,7 @@ mod tests {
         let (lines, _) = shell_lines(history.as_bytes(), "bash_history", now());
         assert_eq!(lines.len(), 500);
         assert_eq!(texts(&lines)[0], "make step100");
-        assert!(!lines[0].contains("captured"));
+        assert!(lines[0].captured().is_none());
     }
 
     #[test]
