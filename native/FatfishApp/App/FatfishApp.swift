@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import FatfishAppKit
 import FatfishCore
 import FatfishOnboard
@@ -7,9 +8,21 @@ import SwiftUI
 // fatfish.app: the timeline window, the fish in the menu bar, customizable global shortcuts
 // (default Left ⌥ + Right ⌥ to capture the front window, ⌃⌥⌘O to explain a task). All of its
 // data comes from the installed fatfish CLI (FatfishTransport). Unattended modes:
+//   --ocr-stdin                           read a PNG from stdin, emit one JSON OCR line, then exit
 //   --synthetic, or FATFISH_SYNTHETIC=1   made-up data; no fatfish, journal, key or window is read
 //   --snapshot-dir <dir>                  write every surface as a PNG over synthetic data, then quit
 @main
+enum FatfishEntrypoint {
+    static func main() {
+        // Security Invariant #9: intercept `--ocr-stdin` BEFORE SwiftUI, NSApplication,
+        // AppDelegate, AppModel, or FatfishTransport ever initialize.
+        if CommandLine.arguments.contains("--ocr-stdin") {
+            Darwin.exit(OCRCommand.runFromStdin())
+        }
+        FatfishApp.main()
+    }
+}
+
 struct FatfishApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
 
