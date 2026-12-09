@@ -489,8 +489,8 @@ fn ring_size_sql_excludes_pinned_and_shared_pinned_payloads() {
     let shared_png = tiny_2x2_png([4, 5, 6]);
     let unpinned_png = tiny_2x2_png([7, 8, 9]);
 
-    let make_img = |j: &Journal, label: &str, bytes: &[u8], pinned: bool| -> JournalSubmission {
-        let mut s = submitted(j, label, "personal", DATE, true);
+    let make_img = |j: &Journal, label: &str, when: &str, bytes: &[u8], pinned: bool| -> JournalSubmission {
+        let mut s = submitted(j, label, "personal", when, true);
         s.payloads[1].bytes = Zeroizing::new(bytes.to_vec());
         s.payloads[1].keyed_digest = j.digest(&s.workspace, &s.payloads[1]);
         let rep = &mut s.metadata["representations"][1];
@@ -508,7 +508,7 @@ fn ring_size_sql_excludes_pinned_and_shared_pinned_payloads() {
         s
     };
 
-    let s1 = make_img(&j, "pinned-only", &pinned_only_png, true);
+    let s1 = make_img(&j, "pinned-only", DATE, &pinned_only_png, true);
     register(&mut j, &s1);
     commit(&mut j, s1);
 
@@ -521,11 +521,18 @@ fn ring_size_sql_excludes_pinned_and_shared_pinned_payloads() {
     );
 
     // A deduplicated payload referenced by both a pinned and an unpinned observation is still
-    // protected by the pinned reference, so RING_SIZE_SQL must exclude it too.
-    let s2 = make_img(&j, "shared-pinned", &shared_png, true);
+    // protected by the pinned reference, so RING_SIZE_SQL must exclude it too. Put the unpinned
+    // shared ref strictly earlier than the purely unpinned ref so eviction order is deterministic.
+    let s2 = make_img(&j, "shared-pinned", DATE, &shared_png, true);
     commit(&mut j, s2);
-    let s3 = make_img(&j, "shared-unpinned", &shared_png, false);
-    commit(&mut j, s3);
+    let s3 = make_img(
+        &j,
+        "shared-unpinned",
+        "2026-09-15T07:59:00.000000000Z",
+        &shared_png,
+        false,
+    );
+    let (shared_unpinned_id, _) = commit(&mut j, s3);
     let total = integer(j.db.scalar(RING_SIZE_SQL, &[Param::Text(&now)]).unwrap()).unwrap() as u64;
     assert_eq!(
         total, 0,
@@ -533,14 +540,22 @@ fn ring_size_sql_excludes_pinned_and_shared_pinned_payloads() {
     );
 
     // Purely unpinned payload counts exactly its own byte length.
-    let s4 = make_img(&j, "unpinned-only", &unpinned_png, false);
+    let s4 = make_img(&j, "unpinned-only", DATE, &unpinned_png, false);
     let (unpinned_id, _) = commit(&mut j, s4);
     let total = integer(j.db.scalar(RING_SIZE_SQL, &[Param::Text(&now)]).unwrap()).unwrap() as u64;
     assert_eq!(total, unpinned_png.len() as u64);
 
-    // Evicting down to 0 removes ONLY the purely unpinned observation's image.
+    // Evicting down to 0 removes ONLY the purely unpinned observation's image; the shared-pinned
+    // observation keeps its image link since dropping it would reclaim zero disk bytes.
     let evicted = j.evict_image_ring(0).unwrap();
     assert_eq!(evicted, vec![unpinned_id]);
+    assert_eq!(
+        j.item(&workspace(), &shared_unpinned_id)
+            .unwrap()
+            .unwrap()
+            .image_availability,
+        "retained"
+    );
     let after = integer(j.db.scalar(RING_SIZE_SQL, &[Param::Text(&now)]).unwrap()).unwrap() as u64;
     assert_eq!(after, 0);
 }

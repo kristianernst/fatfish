@@ -151,6 +151,21 @@ impl Journal {
                 break;
             }
         }
+        // Match RING_SIZE_SQL (`HAVING MAX(COALESCE(m.pinned, 0)) = 0`): any unpinned
+        // observation sharing a deduplicated payload with a live pinned observation cannot
+        // reclaim disk bytes if evicted, so keep its image link protected while pinned.
+        if entries.iter().any(|e| e.pinned) {
+            let pinned_payloads: std::collections::HashSet<String> = entries
+                .iter()
+                .filter(|e| e.pinned)
+                .map(|e| e.payload_id.clone())
+                .collect();
+            for entry in &mut entries {
+                if pinned_payloads.contains(&entry.payload_id) {
+                    entry.pinned = true;
+                }
+            }
+        }
         let now_secs = OffsetDateTime::parse(&now, &Rfc3339)
             .map(|t| t.unix_timestamp_nanos() as f64 / 1e9)
             .unwrap_or(0.0);
