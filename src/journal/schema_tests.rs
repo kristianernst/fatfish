@@ -509,7 +509,10 @@ fn agent_feeder_projects_an_honest_agent_source_without_native_fields() {
     let mut image = paired();
     assert_eq!(validate_envelope(&image), Ok(()));
     image["source"] = value["source"].clone();
-    assert_eq!(validate_envelope(&image), Err("agent_text_only"));
+    assert_eq!(validate_envelope(&image), Err("invalid_envelope"));
+    let mut git_image = paired();
+    git_image["source"] = persisted()["source"].clone();
+    assert_eq!(validate_envelope(&git_image), Err("agent_text_only"));
 }
 
 #[test]
@@ -574,4 +577,135 @@ fn text_body_trusted_matches_validated_payloads_and_enforces_bounds() {
     assert_eq!(text_body_trusted(b"{").unwrap_err(), "invalid_text_payload");
     let over = approved_text(&"a".repeat(TEXT_LIMIT + 1));
     assert_eq!(text_body_trusted(&over).unwrap_err(), "text_utf8_limit");
+}
+
+fn paired_note_image() -> Value {
+    let mut value = paired();
+    value["adapter"]["name"] = json!("note-image");
+    value["source"]["agent"]["feeder"] = json!("note");
+    value["authorization"]["grant_ids"] = json!(["agents-note-text"]);
+    value["trigger"] = json!("manual");
+    let img = &mut value["representations"][1];
+    img["projection_version"] = json!("appshot-png/1");
+    img["quality"] = json!({
+        "status": "complete_for_extent",
+        "reasons": [],
+        "redacted_regions": 0,
+        "limits_reached": []
+    });
+    img["extent"] = json!("user_image");
+    img["capture_mode"] = json!("user_provided");
+    img["crop_in_source_pixels"] = json!({
+        "x": 0,
+        "y": 0,
+        "width": 1280,
+        "height": 800
+    });
+    img["opaque_masks_in_stored_pixels"] = json!([]);
+    img["source_scale"] = json!({
+        "reference_space": "image_pixels",
+        "pixels_per_unit_x": 1.0,
+        "pixels_per_unit_y": 1.0
+    });
+    value
+}
+
+#[test]
+fn note_user_image_envelope_and_cross_pairing_rules() {
+    let valid = paired_note_image();
+    assert_eq!(validate_envelope(&valid), Ok(()));
+    assert_eq!(validate_submitted(&submitted(valid.clone())), Ok(()));
+
+    // Image-only note without a paired text representation is rejected.
+    let mut image_only_note = valid.clone();
+    image_only_note["representations"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    image_only_note["modality_status"]["text"] = json!("not_enabled");
+    image_only_note["temporal_relation"] = json!("single_modality");
+    image_only_note["capture_group_id"] = Value::Null;
+    assert_eq!(validate_envelope(&image_only_note), Err("invalid_envelope"));
+    assert_eq!(
+        validate_submitted(&submitted(image_only_note)),
+        Err("invalid_submitted_metadata")
+    );
+
+    // Cross-pairing: window feeder must reject any note-only image variant.
+    let mut win_with_all_note = paired();
+    win_with_all_note["representations"][1]["capture_mode"] = json!("user_provided");
+    win_with_all_note["representations"][1]["extent"] = json!("user_image");
+    win_with_all_note["representations"][1]["source_scale"]["reference_space"] =
+        json!("image_pixels");
+    assert_eq!(
+        validate_envelope(&win_with_all_note),
+        Err("invalid_envelope")
+    );
+    assert_eq!(
+        validate_submitted(&submitted(win_with_all_note)),
+        Err("invalid_submitted_metadata")
+    );
+    for (pointer, bad) in [
+        ("/representations/1/capture_mode", json!("user_provided")),
+        ("/representations/1/extent", json!("user_image")),
+        (
+            "/representations/1/source_scale/reference_space",
+            json!("image_pixels"),
+        ),
+    ] {
+        let mut crossed = paired();
+        *crossed.pointer_mut(pointer).unwrap() = bad;
+        assert_eq!(
+            validate_envelope(&crossed),
+            Err("invalid_envelope"),
+            "window {pointer}"
+        );
+        assert_eq!(
+            validate_submitted(&submitted(crossed)),
+            Err("invalid_submitted_metadata"),
+            "window submitted {pointer}"
+        );
+    }
+
+    // Cross-pairing: note feeder must reject any window-capture variant or bogus mode.
+    for (pointer, bad) in [
+        ("/representations/1/capture_mode", json!("automatic_native")),
+        ("/representations/1/capture_mode", json!("window_capture")),
+        ("/representations/1/extent", json!("window_surface")),
+        (
+            "/representations/1/source_scale/reference_space",
+            json!("window_points"),
+        ),
+    ] {
+        let mut crossed = valid.clone();
+        *crossed.pointer_mut(pointer).unwrap() = bad;
+        assert_eq!(
+            validate_envelope(&crossed),
+            Err("invalid_envelope"),
+            "note {pointer}"
+        );
+        assert_eq!(
+            validate_submitted(&submitted(crossed)),
+            Err("invalid_submitted_metadata"),
+            "note submitted {pointer}"
+        );
+    }
+
+    // Text-only feeders cannot attach images regardless of envelope variant.
+    for feeder in ["git", "shell", "transcript", "codex", "cursor"] {
+        for base in [paired(), valid.clone()] {
+            let mut wrong = base;
+            wrong["source"]["agent"]["feeder"] = json!(feeder);
+            assert_eq!(
+                validate_envelope(&wrong),
+                Err("agent_text_only"),
+                "{feeder}"
+            );
+            assert_eq!(
+                validate_submitted(&submitted(wrong)),
+                Err("agent_text_only"),
+                "{feeder} submitted"
+            );
+        }
+    }
 }

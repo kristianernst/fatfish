@@ -207,6 +207,11 @@ impl Journal {
             &serialized,
             &obs_expires,
         )?;
+        let is_pinned_note_image = submission
+            .appshot_meta
+            .as_ref()
+            .is_some_and(|meta| meta.pinned)
+            && envelope.0["source"]["agent"]["feeder"].as_str() == Some(Feeder::Note.id());
         let representations = envelope.0["representations"]
             .as_array()
             .ok_or(CommitError::Storage)?;
@@ -220,14 +225,12 @@ impl Journal {
             let monotonic_start = json_counter(&time["monotonic_start_ns"])?;
             let monotonic_end = json_counter(&time["monotonic_end_ns"])?;
             let captured_domain = json_text(&time["clock_domain_id"])?.to_owned();
-            let expires = expiry(
-                &wall_end,
-                if modality == "text" {
-                    TEXT_RETENTION_DAYS
-                } else {
-                    IMAGE_RETENTION_DAYS
-                },
-            )?;
+            let retention_days = if modality == "text" || is_pinned_note_image {
+                TEXT_RETENTION_DAYS
+            } else {
+                IMAGE_RETENTION_DAYS
+            };
+            let expires = expiry(&wall_end, retention_days)?;
             self.db.execute(
                 "INSERT INTO observation_payloads VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 &[
