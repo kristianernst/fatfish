@@ -65,6 +65,26 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
     }
 }
 
+private func waitForFile(at url: URL, timeout: Duration = .seconds(2)) async -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if FileManager.default.fileExists(atPath: url.path) { return true }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+    return FileManager.default.fileExists(atPath: url.path)
+}
+
+private func makeTinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+    ), let png = rep.representation(using: .png, properties: [:]) else {
+        throw FatfishError.unreadable
+    }
+    return png
+}
+
 @Suite struct FatfishTransportTests {
     @Test func oneChildAnswersEveryRequest() async throws {
         let fake = try FakeFatfish(withRPC)
@@ -319,6 +339,116 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
         }
         #expect(fake.spawns.isEmpty)
     }
+
+    /// Cancelling an in-flight RPC after the request line was written drains the late reply while
+    /// preserving the exact same warm child PID, unlinks late `show_image` views inside `viewsDir`,
+    /// and never unlinks files outside `viewsDir`.
+    @Test func cancellingInFlightRPCKeepsWarmChildAliveAndUnlinksLateViewFile() async throws {
+        let fm = FileManager.default
+        let script = #"""
+            if [ "$1" = rpc ]; then
+              while IFS= read -r line; do
+                id=${line#*\"id\":}; id=${id%%[,\}]*}
+                if printf '%s' "$line" | grep -q '"cmd":"slow_show_image"'; then
+                  : > "$0.started"
+                  sleep 0.15
+                  cp "$0.fixture.png" "$0.views/late.png"
+                  chmod 0600 "$0.views/late.png"
+                  : > "$0.materialized"
+                  printf '{"id":%s,"ok":true,"result":{"id":"late-1","image_path":"%s","mime_type":"image/png","width":16,"height":12}}\n' "$id" "$0.views/late.png"
+                elif printf '%s' "$line" | grep -q '"cmd":"slow_outside_image"'; then
+                  : > "$0.outside_started"
+                  sleep 0.15
+                  cp "$0.fixture.png" "$0.outside/secret.png"
+                  chmod 0600 "$0.outside/secret.png"
+                  : > "$0.outside_materialized"
+                  printf '{"id":%s,"ok":true,"result":{"id":"out-1","image_path":"%s","mime_type":"image/png","width":16,"height":12}}\n' "$id" "$0.outside/secret.png"
+                else
+                  printf '{"id":%s,"ok":true,"result":{"pid":%s,"bytes":%d}}\n' "$id" "$$" "${#line}"
+                fi
+              done
+              exit 0
+            fi
+            """#
+        let fake = try FakeFatfish(script)
+        defer { fake.cleanup() }
+
+        let viewsDir = URL(fileURLWithPath: fake.executable.path + ".views", isDirectory: true)
+        let outsideDir = URL(fileURLWithPath: fake.executable.path + ".outside", isDirectory: true)
+        try fm.createDirectory(at: viewsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fixturePNG = URL(fileURLWithPath: fake.executable.path + ".fixture.png")
+        try makeTinyPNG().write(to: fixturePNG)
+
+        let transport = FatfishTransport(executable: fake.executable, viewsDirectory: viewsDir)
+        defer { transport.shutdown() }
+
+        // 1. Warm up child and record its PID.
+        let first = try RPCCodec.result(Echo.self, rpcReply: try await transport.rpc(line(1, "status"), id: 1))
+        #expect(fake.spawns == ["rpc"])
+
+        // 2. Start an in-flight `show_image` RPC, wait until child has received the full request line, then cancel.
+        let cancelledViewTask = Task { try await transport.rpc(line(2, "slow_show_image"), id: 2) }
+        let started = await waitForFile(at: URL(fileURLWithPath: fake.executable.path + ".started"))
+        #expect(started)
+        cancelledViewTask.cancel()
+        await #expect(throws: FatfishError.busy) { _ = try await cancelledViewTask.value }
+
+        // Child materialized the view file and transport immediately unlinked it upon discarding the late reply.
+        #expect(fm.fileExists(atPath: fake.executable.path + ".materialized"))
+        #expect(!fm.fileExists(atPath: viewsDir.appending(path: "late.png").path))
+
+        // 3. Follow-up RPC reuses the exact same warm child PID and stays aligned.
+        let after = try RPCCodec.result(Echo.self, rpcReply: try await transport.rpc(line(3, "status"), id: 3))
+        #expect(after.pid == first.pid)
+        #expect(fake.spawns == ["rpc"])
+
+        // 4. A cancelled late reply pointing outside `viewsDir` NEVER unlinks that file, and keeps child alive.
+        let cancelledOutsideTask = Task { try await transport.rpc(line(4, "slow_outside_image"), id: 4) }
+        let outsideStarted = await waitForFile(at: URL(fileURLWithPath: fake.executable.path + ".outside_started"))
+        #expect(outsideStarted)
+        cancelledOutsideTask.cancel()
+        await #expect(throws: FatfishError.busy) { _ = try await cancelledOutsideTask.value }
+        #expect(fm.fileExists(atPath: fake.executable.path + ".outside_materialized"))
+        #expect(fm.fileExists(atPath: outsideDir.appending(path: "secret.png").path))
+
+        let finalReply = try RPCCodec.result(Echo.self, rpcReply: try await transport.rpc(line(5, "status"), id: 5))
+        #expect(finalReply.pid == first.pid)
+        #expect(fake.spawns == ["rpc"])
+    }
+
+    /// If a cancelled in-flight RPC hits the request deadline because the child is genuinely stalled,
+    /// the stalled child is terminated and subsequent requests recover on a fresh child.
+    @Test func cancellingStalledRPCKillsChildAtDeadlineAndRecovers() async throws {
+        let script = #"""
+            if [ "$1" = rpc ]; then
+              while IFS= read -r line; do
+                id=${line#*\"id\":}; id=${id%%[,\}]*}
+                if printf '%s' "$line" | grep -q '"cmd":"stall"'; then
+                  : > "$0.stalled"
+                  sleep 60
+                else
+                  printf '{"id":%s,"ok":true,"result":{"pid":%s,"bytes":%d}}\n' "$id" "$$" "${#line}"
+                fi
+              done
+              exit 0
+            fi
+            """#
+        let fake = try FakeFatfish(script)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable, requestTimeout: .milliseconds(250))
+        defer { transport.shutdown() }
+
+        let first = try RPCCodec.result(Echo.self, rpcReply: try await transport.rpc(line(1, "status"), id: 1))
+        let stalledTask = Task { try await transport.rpc(line(2, "stall"), id: 2) }
+        #expect(await waitForFile(at: URL(fileURLWithPath: fake.executable.path + ".stalled")))
+        stalledTask.cancel()
+        await #expect(throws: FatfishError.busy) { _ = try await stalledTask.value }
+
+        let recovered = try RPCCodec.result(Echo.self, rpcReply: try await transport.rpc(line(3, "status"), id: 3))
+        #expect(recovered.pid != first.pid)
+        #expect(fake.spawns == ["rpc", "rpc"])
+    }
 }
 
 @Suite struct SecureImageLoaderTests {
@@ -432,6 +562,34 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async {
         #expect(!SecureImageLoader.isSafeAppName("a/b"))
         #expect(SecureImageLoader.isSafeAppName("TextEdit"))
     }
+
+    @Test func unlinkViewIfSafeConfinesToViewsDirectoryAndChecksMagic() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "fatfish-unlink-safe-\(UUID().uuidString)")
+        let viewsDir = root.appending(path: "views")
+        let outsideDir = root.appending(path: "outside")
+        try fm.createDirectory(at: viewsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: root) }
+
+        let validView = viewsDir.appending(path: "valid.png")
+        try Self.tinyPNG().write(to: validView)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: validView.path)
+        #expect(SecureImageLoader.unlinkViewIfSafe(atPath: validView.path, viewsDirectory: viewsDir))
+        #expect(!fm.fileExists(atPath: validView.path))
+
+        let outsidePNG = outsideDir.appending(path: "outside.png")
+        try Self.tinyPNG().write(to: outsidePNG)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: outsidePNG.path)
+        #expect(!SecureImageLoader.unlinkViewIfSafe(atPath: outsidePNG.path, viewsDirectory: viewsDir))
+        #expect(fm.fileExists(atPath: outsidePNG.path))
+
+        let nonImage = viewsDir.appending(path: "plain.txt")
+        try Data("not an image".utf8).write(to: nonImage)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: nonImage.path)
+        #expect(!SecureImageLoader.unlinkViewIfSafe(atPath: nonImage.path, viewsDirectory: viewsDir))
+        #expect(fm.fileExists(atPath: nonImage.path))
+    }
 }
 
 /// The client and the transport against a real `fatfish`, in a journal made for the test and thrown
@@ -514,16 +672,16 @@ struct RealFatfishTests {
             Issue.record("the window with picture was not stored")
             return
         }
-        let materializedURL = try #require(await client.image(of: picturedShot))
+        let materializedURL = try await client.image(of: picturedShot)
         let loadedThumbnail = SecureImageLoader.loadAndUnlinkThumbnailSync(
             atPath: materializedURL.path,
             viewsDirectory: home.appending(path: "cache/views"),
             maxPixelSize: 960)
         #expect(loadedThumbnail != nil)
         #expect(!FileManager.default.fileExists(atPath: materializedURL.path))
-        // Non-image and missing items return nil cleanly over warm RPC.
-        #expect(await client.image(of: note) == nil)
-        #expect(await client.image(of: "nonexistent-id") == nil)
+        // Non-image and missing items report typed errors over warm RPC.
+        await #expect(throws: FatfishError.refused(code: "image_not_found")) { _ = try await client.image(of: note) }
+        await #expect(throws: FatfishError.notFound) { _ = try await client.image(of: "nonexistent-id") }
 
         let listed = try await client.moments()
         let allItems = listed.flatMap(\.items)

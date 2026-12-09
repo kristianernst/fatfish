@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import FatfishCore
 import Foundation
 import ImageIO
 
@@ -57,7 +58,76 @@ public enum SecureImageLoader {
         viewsDirectory: URL = defaultViewsDirectory(),
         maxPixelSize: Int = 960
     ) -> NSImage? {
-        guard isSafeAbsolutePath(path), maxPixelSize > 0 else { return nil }
+        guard maxPixelSize > 0 else { return nil }
+        return withVerifiedView(atPath: path, viewsDirectory: viewsDirectory) { dirFD, fileName, fd, st in
+            let expected = Int(st.st_size)
+            var data = Data()
+            data.reserveCapacity(min(expected, maxImageBytes))
+            defer { scrubData(&data) }
+
+            var buf = [UInt8](repeating: 0, count: 65_536)
+            defer { scrubBytes(&buf) }
+
+            while true {
+                let count = Darwin.read(fd, &buf, buf.count)
+                if count > 0 {
+                    if data.count + count > maxImageBytes { return nil }
+                    data.append(contentsOf: buf[..<count])
+                } else if count == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    return nil
+                }
+            }
+            guard !data.isEmpty, hasSupportedImageMagic(data) else { return nil }
+            unlinkVerifiedInode(dirFD: dirFD, fileName: fileName, expected: st)
+            return decodeThumbnail(from: data, maxPixelSize: maxPixelSize)
+        }
+    }
+
+    /// Unlinks an owner-only regular PNG/WebP view file strictly confined to `viewsDirectory`
+    /// without decoding it (used to clean up late replies from cancelled `show_image` RPCs).
+    /// Refuses (without unlinking) anything outside `viewsDirectory`, symlinks, open permissions,
+    /// or non-image files. Returns `true` only when a verified view file was unlinked.
+    @discardableResult
+    public static func unlinkViewIfSafe(
+        atPath path: String,
+        viewsDirectory: URL = defaultViewsDirectory()
+    ) -> Bool {
+        withVerifiedView(atPath: path, viewsDirectory: viewsDirectory) { dirFD, fileName, fd, st in
+            var header = [UInt8](repeating: 0, count: 12)
+            defer { scrubBytes(&header) }
+            var totalRead = 0
+            while totalRead < header.count {
+                let count = header.withUnsafeMutableBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return 0 }
+                    return Darwin.read(fd, base + totalRead, raw.count - totalRead)
+                }
+                if count > 0 {
+                    totalRead += count
+                } else if count == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            guard hasSupportedImageMagic(header[..<totalRead]) else { return false }
+            return unlinkVerifiedInode(dirFD: dirFD, fileName: fileName, expected: st)
+        } ?? false
+    }
+
+    /// Opens an owner-only (`0600`) regular file strictly confined to canonical `viewsDirectory`,
+    /// verifies directory and file metadata, and invokes `body`.
+    private static func withVerifiedView<R>(
+        atPath path: String,
+        viewsDirectory: URL,
+        _ body: (_ dirFD: Int32, _ fileName: String, _ fd: Int32, _ st: stat) -> R?
+    ) -> R? {
+        guard FatfishClient.isSafeAbsolutePath(path) else { return nil }
 
         let targetURL = URL(fileURLWithPath: path)
         let fileName = targetURL.lastPathComponent
@@ -97,39 +167,18 @@ public enum SecureImageLoader {
         guard (st.st_mode & 0o077) == 0 else { return nil }
         guard st.st_size > 0, st.st_size <= Int64(maxImageBytes) else { return nil }
 
-        let expected = Int(st.st_size)
-        var data = Data()
-        data.reserveCapacity(min(expected, maxImageBytes))
-        defer { scrub(&data) }
+        return body(dirFD, fileName, fd, st)
+    }
 
-        var buf = [UInt8](repeating: 0, count: 65_536)
-        defer { scrub(&buf) }
-
-        while true {
-            let count = Darwin.read(fd, &buf, buf.count)
-            if count > 0 {
-                if data.count + count > maxImageBytes { return nil }
-                data.append(contentsOf: buf[..<count])
-            } else if count == 0 {
-                break
-            } else if errno == EINTR {
-                continue
-            } else {
-                return nil
-            }
-        }
-        guard !data.isEmpty, hasSupportedImageMagic(data) else { return nil }
-
-        // Confirm the directory entry still names the exact same verified inode before unlinking.
+    /// Confirms the directory entry still names the exact same verified inode before unlinking.
+    @discardableResult
+    private static func unlinkVerifiedInode(dirFD: Int32, fileName: String, expected st: stat) -> Bool {
         var entrySt = stat()
-        if Darwin.fstatat(dirFD, fileName, &entrySt, AT_SYMLINK_NOFOLLOW) == 0,
+        guard Darwin.fstatat(dirFD, fileName, &entrySt, AT_SYMLINK_NOFOLLOW) == 0,
             entrySt.st_dev == st.st_dev,
             entrySt.st_ino == st.st_ino
-        {
-            _ = Darwin.unlinkat(dirFD, fileName, 0)
-        }
-
-        return decodeThumbnail(from: data, maxPixelSize: maxPixelSize)
+        else { return false }
+        return Darwin.unlinkat(dirFD, fileName, 0) == 0
     }
 
     private static func canonicalPath(of path: String) -> String? {
@@ -138,33 +187,23 @@ public enum SecureImageLoader {
         return String(cString: resolved)
     }
 
-    private static func hasSupportedImageMagic(_ data: Data) -> Bool {
+    private static func hasSupportedImageMagic<C: RandomAccessCollection>(_ bytes: C) -> Bool where C.Element == UInt8 {
+        let count = bytes.count
         // PNG signature: 89 50 4E 47 0D 0A 1A 0A
-        if data.count >= 8, data.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        if count >= 8, bytes.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
             return true
         }
         // WebP signature: "RIFF" + 4-byte length + "WEBP"
-        if data.count >= 12,
-            data[0] == 0x52, data[1] == 0x49, data[2] == 0x46, data[3] == 0x46,
-            data[8] == 0x57, data[9] == 0x45, data[10] == 0x42, data[11] == 0x50
-        {
-            return true
+        if count >= 12 {
+            let start = bytes.startIndex
+            func byte(_ offset: Int) -> UInt8 { bytes[bytes.index(start, offsetBy: offset)] }
+            if byte(0) == 0x52, byte(1) == 0x49, byte(2) == 0x46, byte(3) == 0x46,
+                byte(8) == 0x57, byte(9) == 0x45, byte(10) == 0x42, byte(11) == 0x50
+            {
+                return true
+            }
         }
         return false
-    }
-
-    private static func scrub(_ bytes: inout [UInt8]) {
-        bytes.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress, raw.count > 0 else { return }
-            _ = Darwin.memset_s(base, raw.count, 0, raw.count)
-        }
-    }
-
-    private static func scrub(_ data: inout Data) {
-        data.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress, raw.count > 0 else { return }
-            _ = Darwin.memset_s(base, raw.count, 0, raw.count)
-        }
     }
 
     /// Decodes a downsampled `NSImage` using `CGImageSourceCreateThumbnailAtIndex` so full-res
@@ -200,12 +239,6 @@ public enum SecureImageLoader {
                 continuation.resume(returning: rasterizeIcon(raw, pixels: 36))
             }
         }
-    }
-
-    /// Rejects relative paths, NUL bytes, and `..` segments.
-    public static func isSafeAbsolutePath(_ path: String) -> Bool {
-        guard path.hasPrefix("/"), !path.contains("\0") else { return false }
-        return !path.split(separator: "/").contains("..")
     }
 
     /// Rejects path separators, NUL bytes, `.` and `..` before probing `/Applications`.

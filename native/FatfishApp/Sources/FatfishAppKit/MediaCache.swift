@@ -1,38 +1,56 @@
 import AppKit
-import FatfishAppKit
 import FatfishCore
+import Foundation
 import Observation
 
-/// Bounded LRU caches for downsampled moment thumbnails and rasterized 36x36 app icons,
-/// loaded asynchronously off `@MainActor`.
+/// Bounded LRU caches for downsampled moment thumbnails, confirmed missing pictures, and
+/// rasterized 36x36 app icons, loaded asynchronously off `@MainActor`.
+@MainActor
 @Observable
-final class MediaCache {
-    private static let maxCachedPictures = 12
-    private static let maxCachedIcons = 64
+public final class MediaCache {
+    public static let defaultMaxCachedPictures = 12
+    public static let defaultMaxMissingPictures = 256
+    public static let defaultMaxCachedIcons = 64
 
     /// Downsampled thumbnails of recently visited moments' windows.
-    private(set) var pictures: [MomentItem.ID: NSImage] = [:]
-    /// Items whose image lookup returned none (prevents stuck placeholders in mixed moments).
-    private(set) var missingPictures: Set<MomentItem.ID> = []
+    public private(set) var pictures: [MomentItem.ID: NSImage] = [:]
+    /// Items whose image lookup confirmed no picture exists (prevents stuck placeholders in mixed moments).
+    /// Strictly bounded via `missingPictureCache` so memory stays capped across long sessions.
+    public private(set) var missingPictures: Set<MomentItem.ID> = []
     /// Rasterized 36x36 app icons.
-    private(set) var icons: [String: NSImage] = [:]
+    public private(set) var icons: [String: NSImage] = [:]
 
+    @ObservationIgnored private let viewsDirectory: URL
     @ObservationIgnored private var pictureGeneration = 0
     @ObservationIgnored private var iconGeneration = 0
-    @ObservationIgnored private var pictureCache = BoundedLRU<MomentItem.ID, NSImage>(capacity: maxCachedPictures)
+    @ObservationIgnored private var pictureCache: BoundedLRU<MomentItem.ID, NSImage>
+    @ObservationIgnored private var missingPictureCache: BoundedLRU<MomentItem.ID, Bool>
     @ObservationIgnored private var pictureLoading: Set<MomentItem.ID> = []
-    @ObservationIgnored private var iconCache = BoundedLRU<String, NSImage?>(capacity: maxCachedIcons)
+    @ObservationIgnored private var iconCache: BoundedLRU<String, NSImage?>
     @ObservationIgnored private var iconAttempted: Set<String> = []
 
-    func clearPictures() {
+    public init(
+        maxCachedPictures: Int = defaultMaxCachedPictures,
+        maxMissingPictures: Int = defaultMaxMissingPictures,
+        maxCachedIcons: Int = defaultMaxCachedIcons,
+        viewsDirectory: URL = SecureImageLoader.defaultViewsDirectory()
+    ) {
+        self.viewsDirectory = viewsDirectory
+        self.pictureCache = BoundedLRU(capacity: maxCachedPictures)
+        self.missingPictureCache = BoundedLRU(capacity: maxMissingPictures)
+        self.iconCache = BoundedLRU(capacity: maxCachedIcons)
+    }
+
+    public func clearPictures() {
         pictureGeneration += 1
         pictureCache.removeAll()
+        missingPictureCache.removeAll()
         pictures = [:]
         missingPictures = []
         pictureLoading = []
     }
 
-    func clearAll() {
+    public func clearAll() {
         clearPictures()
         iconGeneration += 1
         iconCache.removeAll()
@@ -41,9 +59,15 @@ final class MediaCache {
     }
 
     /// Lazily loads a single visible card's downsampled thumbnail off MainActor, unlinking the
-    /// materialized view file immediately after `fstat` and maintaining a bounded LRU cache.
-    func ensurePicture(for item: MomentItem, fetchURL: () async -> URL?) async {
-        if pictureCache.touch(item.id) != nil || missingPictures.contains(item.id) {
+    /// materialized view file immediately after `fstat` and maintaining bounded LRU caches.
+    /// Marks `item.id` in `missingPictures` ONLY on genuine `.notFound` or
+    /// `.refused(code: "image_not_found")`; task cancellation, `.busy`, and transient errors
+    /// return cleanly without poisoning `missingPictures`.
+    public func ensurePicture(
+        for item: MomentItem,
+        fetchURL: () async throws(FatfishError) -> URL
+    ) async {
+        if pictureCache.touch(item.id) != nil || missingPictureCache.touch(item.id) != nil {
             return
         }
         guard !pictureLoading.contains(item.id) else { return }
@@ -55,20 +79,30 @@ final class MediaCache {
             }
         }
 
-        guard let url = await fetchURL() else {
-            if generation == pictureGeneration {
-                missingPictures.insert(item.id)
+        let url: URL
+        do throws(FatfishError) {
+            url = try await fetchURL()
+        } catch .notFound, .refused(code: "image_not_found") {
+            if !Task.isCancelled, generation == pictureGeneration {
+                markPictureMissing(item.id)
             }
             return
+        } catch {
+            // Cancellation, `.busy`, or transient/unsafe errors never poison `missingPictures`.
+            return
         }
-        // Always unlink & decode off MainActor so no materialized view file is left behind.
-        let decoded = await SecureImageLoader.loadAndUnlinkThumbnail(atPath: url.path, maxPixelSize: 960)
+
+        // Always unlink & decode off MainActor so no materialized view file is left behind,
+        // even if the SwiftUI view task was cancelled after `show_image` already materialized it.
+        let decoded = await SecureImageLoader.loadAndUnlinkThumbnail(
+            atPath: url.path,
+            viewsDirectory: viewsDirectory,
+            maxPixelSize: 960
+        )
         guard generation == pictureGeneration else { return }
         if let decoded {
             pictureCache.insert(decoded, for: item.id)
             pictures = pictureCache.storage
-        } else {
-            missingPictures.insert(item.id)
         }
     }
 
@@ -76,7 +110,7 @@ final class MediaCache {
     /// Guarded by `iconGeneration` (not `Task.isCancelled`) so a scrolled-away row still delivers
     /// its decoded icons without poisoning `iconAttempted`. Tracks misses in LRU order so
     /// `iconAttempted` stays strictly bounded to `maxCachedIcons`.
-    func ensureIcons(for apps: [String]) async {
+    public func ensureIcons(for apps: [String]) async {
         var missing: [String] = []
         for app in apps {
             if iconAttempted.contains(app) {
@@ -136,7 +170,14 @@ final class MediaCache {
     }
 
     /// Single-app fallback for views whose app name wasn't prefetched from the timeline.
-    func ensureIcon(for app: String) async {
+    public func ensureIcon(for app: String) async {
         await ensureIcons(for: [app])
+    }
+
+    private func markPictureMissing(_ id: MomentItem.ID) {
+        for evicted in missingPictureCache.insert(true, for: id) {
+            missingPictures.remove(evicted)
+        }
+        missingPictures.insert(id)
     }
 }

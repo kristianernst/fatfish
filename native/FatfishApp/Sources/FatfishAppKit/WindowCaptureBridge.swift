@@ -175,8 +175,8 @@ public enum WindowCaptureBridge {
         let nodes: [CapturedNode]
     }
 
-    private struct CapturedBitmap: Sendable {
-        let pngData: Data
+    struct CapturedBitmap: Sendable {
+        let pngData: ScrubbedData
         let width: Int
         let height: Int
         let originalWidth: Int
@@ -256,6 +256,7 @@ public enum WindowCaptureBridge {
                 // Fail closed: privacy refusal during screenshot capture drops BOTH text and pixels.
                 return preview("", outcome(for: refusal, appName: app.name))
             case .captured(let bitmap):
+                defer { bitmap.pngData.scrub() }
                 // Post-capture secure-field re-check closes any narrow race while pixels were grabbed.
                 let secureNow = await withCheckedContinuation { continuation in
                     DispatchQueue.global(qos: .userInitiated).async {
@@ -263,16 +264,14 @@ public enum WindowCaptureBridge {
                     }
                 }
                 if secureNow {
-                    var stale = bitmap.pngData
-                    scrubData(&stale)
                     return preview("", outcome(for: .secureFieldFocused, appName: app.name))
                 }
-                if var imagePayloadData = encodePayloadWithBitmap(app: app, windowTitle: window.title, nodes: window.nodes, bitmap: bitmap),
-                    imagePayloadData.count <= maxImageInputBytes
-                {
+                if var imagePayloadData = encodePayloadWithBitmap(app: app, windowTitle: window.title, nodes: window.nodes, bitmap: bitmap) {
                     defer { scrubData(&imagePayloadData) }
-                    let stored = await client.captureWithImage(window: imagePayloadData, app: app.name)
-                    return preview(window.title, stored)
+                    if imagePayloadData.count <= maxImageInputBytes {
+                        let stored = await client.captureWithImage(window: imagePayloadData, app: app.name)
+                        return preview(window.title, stored)
+                    }
                 }
             case .unavailable:
                 // Transient ScreenCaptureKit unavailability falls back gracefully to text-only capture.
@@ -301,6 +300,9 @@ public enum WindowCaptureBridge {
 
     /// Selects the front window matching `targetFrame` and/or `targetTitle` among on-screen
     /// layer-0 windows for a single PID (ordered front-to-back).
+    /// Fails closed (`nil`, falling back to text-only capture) whenever a non-nil `targetFrame` or
+    /// non-empty `targetTitle` was supplied and no candidate matched, so a different window whose
+    /// AX tree was never checked for password fields is never screenshotted.
     package static func selectWindowIndex(
         candidates: [WindowCandidate],
         targetFrame: CGRect?,
@@ -335,6 +337,7 @@ public enum WindowCaptureBridge {
         if !cleanTarget.isEmpty, let byTitle = candidates.firstIndex(where: { titleMatches($0.title) }) {
             return byTitle
         }
+        guard targetFrame == nil && cleanTarget.isEmpty else { return nil }
         return 0
     }
 
@@ -373,6 +376,42 @@ public enum WindowCaptureBridge {
     ) -> CaptureImagePayload {
         var b64Data = pngData.base64EncodedData()
         defer { scrubData(&b64Data) }
+        return makeImagePayload(
+            base64: String(decoding: b64Data, as: UTF8.self),
+            width: width,
+            height: height,
+            originalWidth: originalWidth,
+            originalHeight: originalHeight,
+            pixelsPerUnit: pixelsPerUnit
+        )
+    }
+
+    static func makeImagePayload(
+        pngData: ScrubbedData,
+        width: Int,
+        height: Int,
+        originalWidth: Int,
+        originalHeight: Int,
+        pixelsPerUnit: Double
+    ) -> CaptureImagePayload {
+        makeImagePayload(
+            base64: pngData.base64EncodedString(),
+            width: width,
+            height: height,
+            originalWidth: originalWidth,
+            originalHeight: originalHeight,
+            pixelsPerUnit: pixelsPerUnit
+        )
+    }
+
+    private static func makeImagePayload(
+        base64: String,
+        width: Int,
+        height: Int,
+        originalWidth: Int,
+        originalHeight: Int,
+        pixelsPerUnit: Double
+    ) -> CaptureImagePayload {
         let safeScale = (pixelsPerUnit.isFinite && pixelsPerUnit > 0 && pixelsPerUnit <= 16) ? pixelsPerUnit : 1.0
         let safeWidth = UInt32(max(1, width))
         let safeHeight = UInt32(max(1, height))
@@ -380,7 +419,7 @@ public enum WindowCaptureBridge {
         let safeOrigHeight = UInt32(max(originalHeight, height, 1))
         return CaptureImagePayload(
             mimeType: "image/png",
-            dataBase64: String(decoding: b64Data, as: UTF8.self),
+            dataBase64: base64,
             width: safeWidth,
             height: safeHeight,
             originalWidth: safeOrigWidth,
@@ -391,16 +430,15 @@ public enum WindowCaptureBridge {
         )
     }
 
-    private static func encodePayloadWithBitmap(
+    static func encodePayloadWithBitmap(
         app: AppIdentity,
         windowTitle: String,
         nodes: [CapturedNode],
         bitmap: CapturedBitmap
     ) -> Data? {
-        var pngData = bitmap.pngData
-        defer { scrubData(&pngData) }
+        defer { bitmap.pngData.scrub() }
         let image = makeImagePayload(
-            pngData: pngData,
+            pngData: bitmap.pngData,
             width: bitmap.width,
             height: bitmap.height,
             originalWidth: bitmap.originalWidth,
@@ -456,7 +494,7 @@ public enum WindowCaptureBridge {
             configuration.capturesAudio = false
 
             let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
-            guard let encoded = StrippedPNGEncoder.png(cgImage) else { return .unavailable }
+            guard let encoded = StrippedPNGEncoder.scrubbedPNG(cgImage) else { return .unavailable }
             return .captured(CapturedBitmap(
                 pngData: encoded.data,
                 width: encoded.width,
@@ -596,12 +634,5 @@ public enum WindowCaptureBridge {
 
     private static func sanitizeText(_ text: String) -> String {
         String(decoding: text.utf8, as: UTF8.self)
-    }
-
-    private static func scrubData(_ data: inout Data) {
-        data.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress, raw.count > 0 else { return }
-            _ = Darwin.memset_s(base, raw.count, 0, raw.count)
-        }
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import FatfishAppKit
 import FatfishCore
 import SwiftUI
 

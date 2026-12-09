@@ -111,9 +111,113 @@ import Testing
             ) == 1
         )
 
-        // Front-most fallback when neither frame nor title matches; nil on empty.
+        // Fail closed (nil) whenever a non-nil frame or non-empty title was supplied and nothing matched.
+        #expect(
+            WindowCaptureBridge.selectWindowIndex(
+                candidates: candidates,
+                targetFrame: CGRect(x: 900, y: 900, width: 500, height: 500),
+                targetTitle: "Unmatched.txt"
+            ) == nil
+        )
+        #expect(
+            WindowCaptureBridge.selectWindowIndex(
+                candidates: candidates,
+                targetFrame: CGRect(x: 900, y: 900, width: 500, height: 500),
+                targetTitle: ""
+            ) == nil
+        )
+        #expect(
+            WindowCaptureBridge.selectWindowIndex(
+                candidates: candidates,
+                targetFrame: nil,
+                targetTitle: "Unmatched.txt"
+            ) == nil
+        )
+
+        // Front-most fallback ONLY when neither target frame nor target title was supplied; nil on empty.
         #expect(WindowCaptureBridge.selectWindowIndex(candidates: candidates, targetFrame: nil, targetTitle: "") == 0)
+        #expect(WindowCaptureBridge.selectWindowIndex(candidates: candidates, targetFrame: nil, targetTitle: "   \n") == 0)
         #expect(WindowCaptureBridge.selectWindowIndex(candidates: [], targetFrame: nil, targetTitle: "Any") == nil)
+    }
+
+    @Test func scrubbedDataZeroesBackingBufferInPlaceWithoutCowDuplication() throws {
+        let pattern = Data(repeating: 0xA5, count: 512)
+        let box = ScrubbedData(copying: pattern)
+        // Sharing another reference must NEVER trigger a Copy-on-Write duplication on scrub.
+        let alias = box
+
+        let baseAddress: UnsafePointer<UInt8> = try box.withUnsafeBytes { raw in
+            let ptr = try #require(raw.baseAddress)
+            return ptr.assumingMemoryBound(to: UInt8.self)
+        }
+        let aliasAddress: UnsafePointer<UInt8> = try alias.withUnsafeBytes { raw in
+            let ptr = try #require(raw.baseAddress)
+            return ptr.assumingMemoryBound(to: UInt8.self)
+        }
+        #expect(baseAddress == aliasAddress)
+        #expect(box.count == 512)
+        #expect(baseAddress[0] == 0xA5 && baseAddress[511] == 0xA5)
+        #expect(box.base64EncodedString() == pattern.base64EncodedString())
+
+        // Scrub via the aliased reference and verify the exact original heap allocation was zeroed in place.
+        alias.scrub()
+        for offset in 0..<512 {
+            #expect(baseAddress[offset] == 0, "expected backing byte at offset \(offset) to be zeroed in place")
+        }
+        #expect(box.isEmpty)
+        #expect(alias.isEmpty)
+        #expect(box.base64EncodedString().isEmpty)
+        // Second scrub is idempotent.
+        box.scrub()
+
+        // Consuming initializer copies bytes and clears the source Data.
+        var source = Data(repeating: 0x5A, count: 128)
+        let consumed = ScrubbedData(consuming: &source)
+        #expect(source.isEmpty)
+        #expect(consumed.count == 128)
+        #expect(consumed.withUnsafeBytes { Array($0) } == [UInt8](repeating: 0x5A, count: 128))
+        consumed.scrub()
+        #expect(consumed.isEmpty)
+    }
+
+    @Test func strippedPNGEncoderScrubbedPNGAndCaptureBridgeScrubBackingBufferInPlace() throws {
+        let image = Self.syntheticImage(width: 160, height: 100)
+        let regular = try #require(StrippedPNGEncoder.png(image))
+        let scrubbed = try #require(StrippedPNGEncoder.scrubbedPNG(image))
+        #expect(scrubbed.width == regular.width)
+        #expect(scrubbed.height == regular.height)
+        let pngCount = scrubbed.data.count
+        #expect(pngCount == regular.data.count)
+        #expect(scrubbed.data.withUnsafeBytes { Data($0) } == regular.data)
+
+        let backingPtr: UnsafePointer<UInt8> = try scrubbed.data.withUnsafeBytes { raw in
+            let ptr = try #require(raw.baseAddress)
+            return ptr.assumingMemoryBound(to: UInt8.self)
+        }
+        // PNG header is present before encoding.
+        #expect(backingPtr[0] == 0x89 && backingPtr[1] == 0x50 && backingPtr[2] == 0x4E && backingPtr[3] == 0x47)
+
+        let bitmap = WindowCaptureBridge.CapturedBitmap(
+            pngData: scrubbed.data,
+            width: scrubbed.width,
+            height: scrubbed.height,
+            originalWidth: 160,
+            originalHeight: 100,
+            pixelsPerUnit: 1.0
+        )
+        var payload = try #require(WindowCaptureBridge.encodePayloadWithBitmap(
+            app: AppIdentity(name: "TextEdit", bundleID: "com.apple.TextEdit"),
+            windowTitle: "Scrub proof",
+            nodes: [WindowCaptureBridge.CapturedNode(depth: 0, role: "AXWindow", title: "Scrub proof")],
+            bitmap: bitmap
+        ))
+        defer { scrubData(&payload) }
+
+        // encodePayloadWithBitmap must have zeroed the exact backing PNG allocation in place.
+        #expect(scrubbed.data.isEmpty)
+        for offset in 0..<pngCount {
+            #expect(backingPtr[offset] == 0, "expected captured PNG byte at offset \(offset) to be zeroed")
+        }
     }
 
     @Test func shouldReadValueSkipsOnlyPureNonTextContainersAndPreservesSecurityInvariants() {

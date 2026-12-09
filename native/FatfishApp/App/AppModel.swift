@@ -190,8 +190,8 @@ final class AppModel {
         isSynthetic = options.synthetic
         clock = options.synthetic ? .synthetic : .system
         self.updater = updater
-        let rawVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.4"
-        currentAppVersion = AppVersion(parsing: rawVersion) ?? AppVersion(major: 0, minor: 2, patch: 4)!
+        let rawVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+        currentAppVersion = AppVersion(parsing: rawVersion) ?? AppVersion(major: 0, minor: 0, patch: 0)!
         if options.synthetic {
             let synthetic = SyntheticOnboardBackend()
             transport = nil
@@ -590,7 +590,9 @@ final class AppModel {
 
     func ensurePicture(for item: MomentItem) async {
         guard !isSynthetic, item.hasImage, selection != nil else { return }
-        await media.ensurePicture(for: item) { await client.image(of: item.id) }
+        await media.ensurePicture(for: item) { () async throws(FatfishError) in
+            try await client.image(of: item.id)
+        }
     }
 
     /// Opens one item large, with its whole text and on-demand high-res picture. Nil closes it.
@@ -613,7 +615,7 @@ final class AppModel {
                 guard !Task.isCancelled, inspected?.id == itemID else { return }
                 inspectedError = error.sentence
             }
-            if wantsImage, let url = await client.image(of: itemID) {
+            if wantsImage, !Task.isCancelled, let url = try? await client.image(of: itemID) {
                 let full = await SecureImageLoader.loadAndUnlinkThumbnail(atPath: url.path, maxPixelSize: 2048)
                 guard !Task.isCancelled, inspected?.id == itemID else { return }
                 inspectedPicture = full
