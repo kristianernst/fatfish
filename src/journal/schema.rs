@@ -276,6 +276,7 @@ enum EditableState {
 #[serde(rename_all = "snake_case")]
 enum ImageExtent {
     WindowSurface,
+    UserImage,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -290,6 +291,7 @@ enum ImageMime {
 #[serde(rename_all = "snake_case")]
 enum CaptureMode {
     AutomaticNative,
+    UserProvided,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -309,10 +311,11 @@ struct RawSourceScale {
     pixels_per_unit_y: f64,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ReferenceSpace {
     WindowPoints,
+    ImagePixels,
 }
 
 #[derive(Deserialize)]
@@ -332,9 +335,12 @@ enum ModalityState {
 }
 
 fn validate(value: &Value, submitted: bool, error: &'static str) -> Result<(), &'static str> {
-    // Reject-only fast check so non-window agent feeders report `agent_text_only` directly.
+    // Reject-only fast check so text-only agent feeders report `agent_text_only` directly.
     if value["source"]["kind"] == "agent"
-        && value["source"]["agent"]["feeder"] != "window"
+        && matches!(
+            value["source"]["agent"]["feeder"].as_str(),
+            Some("git" | "shell" | "transcript" | "codex" | "cursor")
+        )
         && value["representations"]
             .as_array()
             .is_some_and(|r| r.iter().any(|r| r["kind"] == "image"))
@@ -378,7 +384,7 @@ fn validate(value: &Value, submitted: bool, error: &'static str) -> Result<(), &
     let _ = &env.representations;
     let representations = parse_representations(root, error)?;
     for rep in &representations {
-        validate_representation_shape(rep, submitted, error)?;
+        validate_representation_shape(rep, env.source.agent.feeder, submitted, error)?;
     }
 
     // Semantic and range checks (distinct error codes after structural validation).
@@ -415,6 +421,12 @@ fn validate(value: &Value, submitted: bool, error: &'static str) -> Result<(), &
         }
     }
 
+    if env.source.agent.feeder == Feeder::Note
+        && present.contains("image")
+        && !present.contains("text")
+    {
+        return Err(error);
+    }
     if (env.modality_status.text == ModalityState::Available) != present.contains("text")
         || (env.modality_status.image == ModalityState::Available) != present.contains("image")
     {
@@ -586,6 +598,7 @@ fn validate_quality(quality: &RawQuality<'_>, error: &'static str) -> Result<(),
 
 fn validate_representation_shape(
     rep: &RawRepresentation<'_>,
+    feeder: Feeder,
     submitted: bool,
     error: &'static str,
 ) -> Result<(), &'static str> {
@@ -636,7 +649,22 @@ fn validate_representation_shape(
             source_scale,
             ..
         }) => {
-            let _ = (extent, capture_mode);
+            let valid_feeder_variants = match feeder {
+                Feeder::Window => {
+                    *capture_mode == CaptureMode::AutomaticNative
+                        && *extent == ImageExtent::WindowSurface
+                        && source_scale.reference_space == ReferenceSpace::WindowPoints
+                }
+                Feeder::Note => {
+                    *capture_mode == CaptureMode::UserProvided
+                        && *extent == ImageExtent::UserImage
+                        && source_scale.reference_space == ReferenceSpace::ImagePixels
+                }
+                _ => return Err("agent_text_only"),
+            };
+            if !valid_feeder_variants {
+                return Err(error);
+            }
             if !submitted
                 && (!representation_id.is_some_and(is_uuid) || !payload_id.is_some_and(is_uuid))
             {
