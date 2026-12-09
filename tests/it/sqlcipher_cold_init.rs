@@ -79,18 +79,40 @@ fn concurrent_first_self_check_in_a_cold_process() {
     let trials = trials();
     let marker = child_marker(std::process::id());
     let exe = std::env::current_exe().unwrap();
-    // Spawn children from a private directory: macOS CoreFoundation scans the executable's
+    // Spawn children from a private directory on macOS: CoreFoundation scans the executable's
     // directory on first bundle init, which stalls if target/debug/deps holds 10k+ entries.
-    let cold = crate::common::TempHome::new("cold-init");
-    let child_exe = cold.root().join("it");
-    std::fs::copy(&exe, &child_exe).unwrap();
+    // Prefer hard-linking so no writable fd is opened (a concurrent test thread's fork() can
+    // briefly inherit an open write fd from fs::copy and trigger Linux ETXTBSY); if hard_link
+    // fails across filesystems, run `exe` directly off macOS and fall back to copy on macOS.
+    let _cold = crate::common::TempHome::new("cold-init");
+    let candidate = _cold.root().join("it");
+    let child_exe = if std::fs::hard_link(&exe, &candidate).is_ok() {
+        candidate
+    } else if cfg!(target_os = "macos") {
+        std::fs::copy(&exe, &candidate).unwrap();
+        candidate
+    } else {
+        exe
+    };
     let mut failed = Vec::new();
     for index in 0..trials {
-        let output = Command::new(&child_exe)
-            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
-            .env(CHILD, &marker)
-            .output()
-            .unwrap();
+        let mut attempts = 0usize;
+        let output = loop {
+            match Command::new(&child_exe)
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(CHILD, &marker)
+                .output()
+            {
+                Ok(out) => break out,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("spawning cold-init child failed: {err}"),
+            }
+        };
         if !output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout).into_owned()
                 + &String::from_utf8_lossy(&output.stderr);
