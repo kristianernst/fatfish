@@ -1666,6 +1666,131 @@ fn soa_vectors_and_partial_top_k_match_aos_scalar_ranking_and_ev_gate() {
 }
 
 #[test]
+fn hybrid_try_fuse_fuses_typo_expanded_bm25_with_dense_vectors_and_skips_warm_probe() {
+    use super::super::hybrid::take_embed_probe_runs;
+
+    struct TypoConeEncoder;
+    impl TypoConeEncoder {
+        fn unit(seed: u64, boost_dim: Option<(usize, f32)>) -> Vec<f32> {
+            let mut v = vec![0.0f32; 256];
+            v[0] = 3.6;
+            let mut s = seed;
+            for x in &mut v[1..] {
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                *x = ((s >> 40) as f32) / ((1u32 << 24) as f32) - 0.5;
+            }
+            if let Some((dim, val)) = boost_dim {
+                v[dim] = val;
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            v
+        }
+        fn hash(text: &str) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in text.bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h
+        }
+    }
+    impl Encoder for TypoConeEncoder {
+        fn model_id(&self) -> &str {
+            MODEL_ID
+        }
+        fn embed_document(&self, text: &str) -> Result<Vec<f32>, String> {
+            if text.contains("Payment gateway callback") {
+                // Slightly closer in dense vector space to the typo query than `target`,
+                // so dense-only ranking puts this distractor at rank 0 and `target` at rank 1.
+                Ok(Self::unit(Self::hash("stripe-topic"), Some((1, 8.5))))
+            } else if text.contains("stripe webhook signature") {
+                Ok(Self::unit(Self::hash("stripe-target"), Some((1, 7.0))))
+            } else {
+                Ok(Self::unit(Self::hash(text), None))
+            }
+        }
+        fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
+            if text.contains("stirpe") || text.contains("webhoook") {
+                Ok(Self::unit(Self::hash("stripe-topic"), Some((1, 8.5))))
+            } else {
+                Ok(Self::unit(Self::hash(text), None))
+            }
+        }
+    }
+
+    let f = Fixture::new();
+    let mut j = f.create();
+    let target = note(
+        &mut j,
+        "Verify stripe webhook signature before accepting payloads",
+    );
+    let distractor = note(&mut j, "Payment gateway callback verification checklist");
+    for i in 0..24usize {
+        note(&mut j, &format!("background journal topic alpha{i}"));
+    }
+    let enc = Arc::new(TypoConeEncoder);
+    assert_eq!(j.backfill_with_encoder(enc.as_ref()).unwrap(), 26);
+    j.set_encoder(enc);
+
+    // Cold hybrid search: probes SQLite embedding table once and populates Lean cache.
+    // Dense vectors alone rank `distractor` #1 and `target` #2, but typo-expanded BM25
+    // matches `target` at rank 0 and RRF lifts `target` to rank 1!
+    let _ = take_embed_probe_runs();
+    let hits = ids(&j, "stirpe webhoook signature");
+    assert_eq!(take_embed_probe_runs(), 1, "cold hybrid search must probe");
+    assert!(hits.len() >= 2, "{hits:?}");
+    assert_eq!(
+        hits[0], target,
+        "typo-expanded BM25 + RRF must lift target to #1"
+    );
+    assert!(hits.contains(&distractor));
+
+    // Warm hybrid search: cache is warm and non-empty for (workspace, model), so
+    // `SELECT 1 FROM embedding` is skipped completely.
+    let _ = take_embed_probe_runs();
+    let hits_warm = ids(&j, "stirpe webhoook signature");
+    assert_eq!(
+        take_embed_probe_runs(),
+        0,
+        "warm hybrid search must skip SQLite embedding probe"
+    );
+    assert_eq!(hits_warm[0], target);
+
+    // Warm hybrid `context` (OR joiner) with typo query also fuses typo-expanded BM25
+    // and skips the SQLite embedding probe.
+    let _ = take_embed_probe_runs();
+    let (ctx_hits, _) = j
+        .context(&workspace(), Some("stirpe webhoook"), &Filter::default())
+        .unwrap();
+    assert_eq!(
+        take_embed_probe_runs(),
+        0,
+        "warm hybrid context must skip SQLite embedding probe"
+    );
+    assert_eq!(
+        ctx_hits[0].envelope["observation_id"].as_str(),
+        Some(target.as_str())
+    );
+
+    // Unrelated no-answer query stays cleanly empty even with hybrid typo expansion wired.
+    let _ = take_embed_probe_runs();
+    assert!(ids(&j, "quantum annealing scheduler proofs").is_empty());
+    assert_eq!(take_embed_probe_runs(), 0);
+
+    // After cache invalidation, the next hybrid search re-probes cleanly.
+    j.invalidate_vectors();
+    let _ = take_embed_probe_runs();
+    let after_inv = ids(&j, "stirpe webhoook signature");
+    assert_eq!(take_embed_probe_runs(), 1);
+    assert_eq!(after_inv[0], target);
+}
+
+#[test]
 #[ignore]
 fn bench_vector_scan_aos_vs_soa() {
     use std::hint::black_box;
