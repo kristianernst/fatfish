@@ -489,24 +489,26 @@ fn ring_size_sql_excludes_pinned_and_shared_pinned_payloads() {
     let shared_png = tiny_2x2_png([4, 5, 6]);
     let unpinned_png = tiny_2x2_png([7, 8, 9]);
 
-    let make_img = |j: &Journal, label: &str, when: &str, bytes: &[u8], pinned: bool| -> JournalSubmission {
-        let mut s = submitted(j, label, "personal", when, true);
-        s.payloads[1].bytes = Zeroizing::new(bytes.to_vec());
-        s.payloads[1].keyed_digest = j.digest(&s.workspace, &s.payloads[1]);
-        let rep = &mut s.metadata["representations"][1];
-        rep["encoded_bytes"] = json!(bytes.len());
-        rep["original_width"] = json!(2);
-        rep["original_height"] = json!(2);
-        rep["stored_width"] = json!(2);
-        rep["stored_height"] = json!(2);
-        rep["crop_in_source_pixels"] = json!({"x": 0, "y": 0, "width": 2, "height": 2});
-        rep["opaque_masks_in_stored_pixels"] = json!([{"x": 0, "y": 0, "width": 1, "height": 1}]);
-        s.appshot_meta = Some(AppshotMeta {
-            tiled_dhash: None,
-            pinned,
-        });
-        s
-    };
+    let make_img =
+        |j: &Journal, label: &str, when: &str, bytes: &[u8], pinned: bool| -> JournalSubmission {
+            let mut s = submitted(j, label, "personal", when, true);
+            s.payloads[1].bytes = Zeroizing::new(bytes.to_vec());
+            s.payloads[1].keyed_digest = j.digest(&s.workspace, &s.payloads[1]);
+            let rep = &mut s.metadata["representations"][1];
+            rep["encoded_bytes"] = json!(bytes.len());
+            rep["original_width"] = json!(2);
+            rep["original_height"] = json!(2);
+            rep["stored_width"] = json!(2);
+            rep["stored_height"] = json!(2);
+            rep["crop_in_source_pixels"] = json!({"x": 0, "y": 0, "width": 2, "height": 2});
+            rep["opaque_masks_in_stored_pixels"] =
+                json!([{"x": 0, "y": 0, "width": 1, "height": 1}]);
+            s.appshot_meta = Some(AppshotMeta {
+                tiled_dhash: None,
+                pinned,
+            });
+            s
+        };
 
     let s1 = make_img(&j, "pinned-only", DATE, &pinned_only_png, true);
     register(&mut j, &s1);
