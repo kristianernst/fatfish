@@ -241,4 +241,102 @@ import Testing
             .split(separator: "\n").map(String.init) ?? []
         #expect(spawns == ["rpc"])
     }
+
+    @Test func loadFullPictureEnforcesLRUUnlinksViewsAndStaysCancelSafe() async throws {
+        let fm = FileManager.default
+        let viewsDir = fm.temporaryDirectory.appending(path: "fatfish-full-pic-\(UUID().uuidString)")
+        try fm.createDirectory(at: viewsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: viewsDir) }
+
+        #expect(MediaCache.defaultMaxCachedFullPictures == 4)
+        let cache = MediaCache(maxCachedFullPictures: 2, viewsDirectory: viewsDir)
+        let p1 = Self.sampleItem(id: "full-1")
+        let p2 = Self.sampleItem(id: "full-2")
+        let p3 = Self.sampleItem(id: "full-3")
+
+        // 1. Load p1 and p2 -> both decoded, view files unlinked immediately.
+        var fetches: [String] = []
+        let f1 = try Self.writeViewPNG(named: "full-1.png", in: viewsDir)
+        let img1 = await cache.loadFullPicture(for: p1) { () async throws(FatfishError) -> URL in
+            fetches.append(p1.id)
+            return f1
+        }
+        #expect(img1 != nil)
+        #expect(!fm.fileExists(atPath: f1.path))
+
+        let f2 = try Self.writeViewPNG(named: "full-2.png", in: viewsDir)
+        let img2 = await cache.loadFullPicture(for: p2) { () async throws(FatfishError) -> URL in
+            fetches.append(p2.id)
+            return f2
+        }
+        #expect(img2 != nil)
+        #expect(!fm.fileExists(atPath: f2.path))
+        #expect(fetches == ["full-1", "full-2"])
+
+        // 2. Touch p1 from LRU cache without invoking fetchURL; loading p3 evicts p2.
+        let cached1 = await cache.loadFullPicture(for: p1) { () async throws(FatfishError) -> URL in
+            fetches.append("unexpected-\(p1.id)")
+            throw .usage
+        }
+        #expect(cached1 != nil)
+        #expect(fetches == ["full-1", "full-2"])
+
+        let f3 = try Self.writeViewPNG(named: "full-3.png", in: viewsDir)
+        let img3 = await cache.loadFullPicture(for: p3) { () async throws(FatfishError) -> URL in
+            fetches.append(p3.id)
+            return f3
+        }
+        #expect(img3 != nil)
+        #expect(!fm.fileExists(atPath: f3.path))
+
+        // p2 was evicted, so loading it again invokes fetchURL; p1 is still cached.
+        let f2Again = try Self.writeViewPNG(named: "full-2-again.png", in: viewsDir)
+        let img2Again = await cache.loadFullPicture(for: p2) { () async throws(FatfishError) -> URL in
+            fetches.append(p2.id)
+            return f2Again
+        }
+        #expect(img2Again != nil)
+        #expect(!fm.fileExists(atPath: f2Again.path))
+        #expect(fetches == ["full-1", "full-2", "full-3", "full-2"])
+
+        // 3. clearPictures() clears the full-picture cache too.
+        cache.clearPictures()
+        let f3Again = try Self.writeViewPNG(named: "full-3-again.png", in: viewsDir)
+        let img3Again = await cache.loadFullPicture(for: p3) { () async throws(FatfishError) -> URL in
+            fetches.append("after-clear-\(p3.id)")
+            return f3Again
+        }
+        #expect(img3Again != nil)
+        #expect(!fm.fileExists(atPath: f3Again.path))
+        #expect(fetches.last == "after-clear-full-3")
+
+        // 4. Busy and cancellation never poison missingPictures, and a file materialized before cancel is still unlinked.
+        let pBusy = Self.sampleItem(id: "full-busy")
+        let busyImg = await cache.loadFullPicture(for: pBusy) { () async throws(FatfishError) -> URL in
+            throw .busy
+        }
+        #expect(busyImg == nil)
+        #expect(!cache.missingPictures.contains(pBusy.id))
+
+        let pCancel = Self.sampleItem(id: "full-cancel")
+        let fCancel = try Self.writeViewPNG(named: "full-cancel.png", in: viewsDir)
+        let cancelTask = Task { () -> NSImage? in
+            await cache.loadFullPicture(for: pCancel) { () async throws(FatfishError) -> URL in
+                fCancel
+            }
+        }
+        cancelTask.cancel()
+        let cancelledResult = await cancelTask.value
+        #expect(cancelledResult == nil)
+        #expect(!cache.missingPictures.contains(pCancel.id))
+        #expect(!fm.fileExists(atPath: fCancel.path))
+
+        // Retrying after cancel succeeds cleanly.
+        let fCancelRetry = try Self.writeViewPNG(named: "full-cancel-retry.png", in: viewsDir)
+        let retryImg = await cache.loadFullPicture(for: pCancel) { () async throws(FatfishError) -> URL in
+            fCancelRetry
+        }
+        #expect(retryImg != nil)
+        #expect(!fm.fileExists(atPath: fCancelRetry.path))
+    }
 }

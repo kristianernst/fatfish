@@ -66,7 +66,7 @@ public enum ItemKind: Hashable, Sendable {
 }
 
 public enum SearchScope: String, CaseIterable, Identifiable, Hashable, Sendable {
-    case all, appshots, notes, code
+    case all, appshots, notes, code, pictures
 
     public var id: Self { self }
 
@@ -76,18 +76,29 @@ public enum SearchScope: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .appshots: "Windows"
         case .notes: "Notes"
         case .code: "Code"
+        case .pictures: "Pictures"
         }
     }
 
+    /// True when the scope restricts results to items stored with an image (`"has_image": true`).
+    public var hasImage: Bool { self == .pictures }
+
     public func contains(_ kind: ItemKind) -> Bool {
         switch self {
-        case .all: true
+        case .all, .pictures: true
         case .appshots: kind == .appshot
         case .notes: kind == .note
         case .code: kind == .code
         }
     }
 
+    /// True when `item` belongs in this scope.
+    public func matches(_ item: MomentItem) -> Bool {
+        hasImage ? item.hasImage : contains(item.kind)
+    }
+
     /// The feeders a query is limited to. Empty means every feeder.
-    public var feeders: [Feeder] { self == .all ? [] : Feeder.allCases.filter { contains($0.kind) } }
+    public var feeders: [Feeder] {
+        self == .all || self == .pictures ? [] : Feeder.allCases.filter { contains($0.kind) }
+    }
 }

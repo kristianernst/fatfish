@@ -4,17 +4,35 @@ import Foundation
 // (src/bin/fatfish/rpc.rs), or one `fatfish <command> --json` run for commands `rpc` doesn't carry.
 // Result codes and feeder names are compared as strings in this file and nowhere else.
 
-/// What a `recent` or a `search` asks for. The limits are the most the CLI gives.
+/// What a `recent`, `moments`, or `search` asks for. The limits are the most the CLI gives.
 public struct RPCQuery: Hashable, Sendable {
     public var limit: Int
     public var snippetBytes: Int
     /// Empty means every feeder.
     public var feeders: [Feeder]
+    /// When true, restricts results to items stored with an image (`"has_image": true`).
+    public var hasImage: Bool
 
-    public init(feeders: [Feeder] = [], limit: Int = 50, snippetBytes: Int = 2000) {
+    public init(feeders: [Feeder] = [], limit: Int = 50, snippetBytes: Int = 2000, hasImage: Bool = false) {
         self.feeders = feeders
         self.limit = limit
         self.snippetBytes = snippetBytes
+        self.hasImage = hasImage
+    }
+}
+
+/// One visually similar item returned by `fatfish rpc` `"similar"`.
+public struct SimilarHit: Identifiable, Hashable, Sendable {
+    public let item: MomentItem
+    public let distance: Double
+    public let changedTiles: Int
+
+    public var id: String { item.id }
+
+    public init(item: MomentItem, distance: Double, changedTiles: Int) {
+        self.item = item
+        self.distance = distance
+        self.changedTiles = changedTiles
     }
 }
 
@@ -26,6 +44,7 @@ public enum RPCRequest: Hashable, Sendable {
     case show(id: String)
     case showMany(ids: [String])
     case showImage(id: String)
+    case similar(itemID: String, limit: Int = 6, maxDistance: Double? = nil)
     case note(text: String)
     /// The front window's accessibility tree, as `fatfish capture` reads it on stdin.
     case capture(window: Data)
@@ -48,11 +67,13 @@ public enum RPCRequest: Hashable, Sendable {
             let budgetMs: Int?
             let cmd: String
             let feeders: [String]?
+            let hasImage: Bool?
             let id: Int
             let ids: [String]?
             let includeItems: Bool?
             let itemId: String?
             let limit: Int?
+            let maxDistance: Double?
             let snippetBytes: Int?
             let terms: String?
             let text: String?
@@ -63,10 +84,12 @@ public enum RPCRequest: Hashable, Sendable {
                 id: Int,
                 budgetMs: Int? = nil,
                 feeders: [String]? = nil,
+                hasImage: Bool? = nil,
                 ids: [String]? = nil,
                 includeItems: Bool? = nil,
                 itemId: String? = nil,
                 limit: Int? = nil,
+                maxDistance: Double? = nil,
                 snippetBytes: Int? = nil,
                 terms: String? = nil,
                 text: String? = nil,
@@ -75,11 +98,13 @@ public enum RPCRequest: Hashable, Sendable {
                 self.budgetMs = budgetMs
                 self.cmd = cmd
                 self.feeders = feeders
+                self.hasImage = hasImage
                 self.id = id
                 self.ids = ids
                 self.includeItems = includeItems
                 self.itemId = itemId
                 self.limit = limit
+                self.maxDistance = maxDistance
                 self.snippetBytes = snippetBytes
                 self.terms = terms
                 self.text = text
@@ -88,10 +113,13 @@ public enum RPCRequest: Hashable, Sendable {
 
             enum CodingKeys: String, CodingKey {
                 case budgetMs = "budget_ms"
-                case cmd, feeders, id, ids
+                case cmd, feeders
+                case hasImage = "has_image"
+                case id, ids
                 case includeItems = "include_items"
                 case itemId = "item_id"
                 case limit
+                case maxDistance = "max_distance"
                 case snippetBytes = "snippet_bytes"
                 case terms, text, window
             }
@@ -102,21 +130,27 @@ public enum RPCRequest: Hashable, Sendable {
         case .recent(let query):
             Payload(
                 cmd: "recent", id: id, feeders: query.feeders.isEmpty ? nil : query.feeders.map(\.rawValue),
-                limit: query.limit, snippetBytes: query.snippetBytes)
+                hasImage: query.hasImage ? true : nil, limit: query.limit, snippetBytes: query.snippetBytes)
         case .moments(let query, let includeItems):
             Payload(
                 cmd: "moments", id: id, feeders: query.feeders.isEmpty ? nil : query.feeders.map(\.rawValue),
-                includeItems: includeItems ? true : nil, limit: query.limit, snippetBytes: query.snippetBytes)
+                hasImage: query.hasImage ? true : nil, includeItems: includeItems ? true : nil, limit: query.limit,
+                snippetBytes: query.snippetBytes)
         case .search(let terms, let query):
             Payload(
                 cmd: "search", id: id, feeders: query.feeders.isEmpty ? nil : query.feeders.map(\.rawValue),
-                limit: query.limit, snippetBytes: query.snippetBytes, terms: Self.words(terms).joined(separator: " "))
+                hasImage: query.hasImage ? true : nil, limit: query.limit, snippetBytes: query.snippetBytes,
+                terms: Self.words(terms).joined(separator: " "))
         case .show(let itemID):
             Payload(cmd: "show", id: id, itemId: itemID)
         case .showMany(let itemIDs):
             Payload(cmd: "show", id: id, ids: itemIDs)
         case .showImage(let itemID):
             Payload(cmd: "show_image", id: id, itemId: itemID)
+        case .similar(let itemID, let limit, let maxDistance):
+            Payload(
+                cmd: "similar", id: id, itemId: itemID, limit: limit,
+                maxDistance: maxDistance.flatMap { $0.isFinite ? $0 : nil })
         case .note(let text):
             Payload(cmd: "note", id: id, text: text)
         case .capture(let window):
@@ -203,6 +237,16 @@ public enum RPCCodec {
     /// One `fatfish rpc` `"sync"` request line: `{"budget_ms":250,"cmd":"sync","feeders":[...],"id":12}\n`.
     public static func syncRequest(id: Int, feeders: [Feeder], budgetMs: Int = 250) -> Data {
         RPCRequest.sync(feeders: feeders, budgetMs: budgetMs).line(id: id)
+    }
+
+    /// One `fatfish rpc` `"similar"` request line: `{"cmd":"similar","id":...,"item_id":"...","limit":6}\n`.
+    public static func similarRequest(
+        id: Int,
+        itemID: String,
+        limit: Int = 6,
+        maxDistance: Double? = nil
+    ) -> Data {
+        RPCRequest.similar(itemID: itemID, limit: limit, maxDistance: maxDistance).line(id: id)
     }
 
     /// The request a `fatfish rpc` reply line answers, or nil if none is named.
@@ -346,7 +390,7 @@ enum Timestamp {
 }
 
 /// One stored item in `recent`, `search` and `recent --moments`. `image` or `has_image` is present
-/// and true for a window stored with its picture.
+/// and true for a window or note stored with its picture.
 struct Hit: Decodable, Hashable, Sendable {
     var id: String
     var feeder: String
@@ -356,9 +400,48 @@ struct Hit: Decodable, Hashable, Sendable {
     var snippet: String
     var image: Bool?
     var hasImage: Bool?
+    var nearDuplicateOf: String?
 
     var resolvedHasImage: Bool {
         (image ?? false) || (hasImage ?? false)
+    }
+}
+
+/// One visually similar item returned by `fatfish rpc` `"similar"`: all `Hit` fields plus
+/// `distance` and `changed_tiles`.
+struct SimilarHitReply: Decodable, Hashable, Sendable {
+    var id: String
+    var feeder: String
+    var ref: String?
+    var locator: String?
+    var at: String
+    var snippet: String
+    var image: Bool?
+    var hasImage: Bool?
+    var nearDuplicateOf: String?
+    var distance: Double
+    var changedTiles: Int
+
+    var hit: Hit {
+        Hit(
+            id: id,
+            feeder: feeder,
+            ref: ref,
+            locator: locator,
+            at: at,
+            snippet: snippet,
+            image: image,
+            hasImage: hasImage,
+            nearDuplicateOf: nearDuplicateOf)
+    }
+}
+
+extension SimilarHit {
+    init(reply: SimilarHitReply) throws(FatfishError) {
+        self.init(
+            item: try MomentItem(hit: reply.hit),
+            distance: reply.distance,
+            changedTiles: reply.changedTiles)
     }
 }
 
@@ -374,7 +457,7 @@ extension MomentItem {
             id: hit.id, kind: kind, app: AppIdentity(name: app), place: kind == .appshot ? nil : hit.locator,
             title: lines.first.map { $0.trimmingCharacters(in: .whitespaces) } ?? app,
             body: lines.count > 1 ? lines[1].trimmingCharacters(in: .whitespacesAndNewlines) : "",
-            capturedAt: capturedAt, hasImage: hit.resolvedHasImage)
+            capturedAt: capturedAt, hasImage: hit.resolvedHasImage, nearDuplicateOf: hit.nearDuplicateOf)
     }
 }
 
@@ -447,7 +530,8 @@ struct MomentsReply: Decodable {
                     guard item.kind == .appshot else { return item }
                     return MomentItem(
                         id: item.id, kind: item.kind, app: item.app, place: item.place,
-                        title: item.title, body: item.body, capturedAt: item.capturedAt, hasImage: true)
+                        title: item.title, body: item.body, capturedAt: item.capturedAt, hasImage: true,
+                        nearDuplicateOf: item.nearDuplicateOf)
                 }
             }
             return Moment(
@@ -516,13 +600,15 @@ struct ShownImage: Decodable {
     let height: Int
 }
 
-/// `note` and `capture`: `{"status":"ok","id":"…"}`, `{"status":"dup"}` or
+/// `note`, `capture`, and `ingest`: `{"status":"ok","id":"…"}`, `{"status":"dup"}` or
 /// `{"status":"rejected","code":"secret_detected"}`.
 struct StoreReply: Decodable {
     let status: String
     let id: String?
     let code: String?
     let image: Bool?
+    let imageDropped: String?
+    let nearDuplicateOf: String?
 }
 
 /// `source` and `forget`: `{"v":1,"ok":true,…}`.
@@ -567,7 +653,13 @@ extension CaptureOutcome {
     /// `app` is the window's app. A duplicate is already in the journal, so it is saved too.
     init(reply: StoreReply, app: String) {
         self = switch (reply.status, reply.code) {
-        case ("ok", _), ("dup", _): .saved(id: reply.id, app: app, hasImage: reply.image ?? false)
+        case ("ok", _), ("dup", _):
+            .saved(
+                id: reply.id,
+                app: app,
+                hasImage: reply.image ?? false,
+                imageDropped: reply.imageDropped,
+                nearDuplicateOf: reply.nearDuplicateOf)
         case (_, "empty_text"): .emptyWindow
         case (_, "secret_detected"): .looksLikeSecret
         case (_, "appshot_excluded_app"): .excludedApp(name: app)
@@ -575,6 +667,10 @@ extension CaptureOutcome {
         case (_, "source_paused"): .capturePaused
         case (_, "appshot_private_window"): .failed("Private windows are never captured")
         case (_, "text_too_large"), (_, "batch_too_large"): .failed("This window is too large to save")
+        case (_, "ocr_required"): .failed("Image couldn't be scanned; nothing stored")
+        case (_, "ocr_timeout"): .failed("Image scan timed out; try again in a moment")
+        case (_, "ocr_unavailable"): .failed("On-device image scanning isn't available on this Mac")
+        case (_, "invalid_image"): .failed("That image couldn't be read")
         default: .failed("This couldn't be saved")
         }
     }
@@ -584,6 +680,7 @@ extension CaptureOutcome {
         case .notInstalled: .notInstalled
         case .sourceOff: .captureOff
         case .sourcePaused: .capturePaused
+        case .refused(code: "ocr_unavailable"): .failed("On-device image scanning isn't available on this Mac")
         default: .failed(error.sentence)
         }
     }

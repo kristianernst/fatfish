@@ -1,7 +1,7 @@
 /// What one capture did. A person reads `sentence`; nothing here carries a result code.
 public enum CaptureOutcome: Hashable, Sendable {
     /// In the journal. `id` is missing only while an identical capture is still being written.
-    case saved(id: String?, app: String, hasImage: Bool)
+    case saved(id: String?, app: String, hasImage: Bool, imageDropped: String? = nil, nearDuplicateOf: String? = nil)
     case emptyWindow
     case looksLikeSecret
     case excludedApp(name: String)
@@ -16,8 +16,18 @@ public enum CaptureOutcome: Hashable, Sendable {
         if case .saved = self { true } else { false }
     }
 
+    public var imageDropped: String? {
+        if case .saved(_, _, _, let reason, _) = self { reason } else { nil }
+    }
+
+    public var nearDuplicateOf: String? {
+        if case .saved(_, _, _, _, let id) = self { id } else { nil }
+    }
+
     public var sentence: String {
         switch self {
+        case .saved(_, _, false, .some("ocr_required"), _): "Saved text only"
+        case .saved(_, _, false, .some, _): "Saved text only"
         case .saved: "Saved"
         case .emptyWindow: "No text in this window"
         case .looksLikeSecret: "Left out: it looked like a secret"
@@ -33,7 +43,7 @@ public enum CaptureOutcome: Hashable, Sendable {
     /// Only what is stored can be taken back.
     public var actions: [AppshotAction] {
         switch self {
-        case .saved(.some, _, _): [.undo]
+        case .saved(.some, _, _, _, _): [.undo]
         case .permissionNeeded: [.openSettings]
         default: []
         }

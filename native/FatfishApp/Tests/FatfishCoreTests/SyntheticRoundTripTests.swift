@@ -65,6 +65,8 @@ private func tree(app: String, _ text: String...) -> Data {
         #expect(try await found("lens", .appshots) == ["i5", "i6", "i12"])
         #expect(try await found("lens", .code) == ["i13"])
         #expect(try await found("payment", .notes) == ["i8", "i10"])
+        #expect(try await found("payment", .pictures) == ["i3", "i4"])
+        #expect(try await found("lens", .pictures) == ["i5"])
         #expect(try await found("nothing-like-this").isEmpty)
     }
 
@@ -72,12 +74,12 @@ private func tree(app: String, _ text: String...) -> Data {
     func theTimelineInAScopeHoldsOnlyThatScope(scope: SearchScope) async throws {
         let moments = try await FatfishClient(backend: SyntheticBackend()).moments(in: scope)
         #expect(!moments.isEmpty)
-        #expect(moments.allSatisfy { $0.items.allSatisfy { scope.contains($0.kind) } })
+        #expect(moments.allSatisfy { $0.items.allSatisfy { scope.matches($0) } })
     }
 
     @Test func aNoteIsStoredAndShown() async throws {
         let client = FatfishClient(backend: SyntheticBackend())
-        guard case .saved(let id?, "Notes", false) = await client.note("Ship the HUD\nAfter the review") else {
+        guard case .saved(let id?, "Notes", false, nil, nil) = await client.note("Ship the HUD\nAfter the review") else {
             Issue.record("the note was not stored")
             return
         }
@@ -146,6 +148,92 @@ private func tree(app: String, _ text: String...) -> Data {
         await #expect(throws: FatfishError.refused(code: "image_not_found")) {
             _ = try await FatfishClient(backend: SyntheticBackend()).image(of: "i3")
         }
+    }
+
+    @Test func syntheticSimilarAndOcrTextWorkEndToEnd() async throws {
+        let client = FatfishClient(backend: SyntheticBackend())
+        let text = try await client.text(of: "i3")
+        #expect(text.contains("## Visible screen text\nApple Pay · Express Checkout"))
+
+        let i3Similar = try await client.similar(to: "i3")
+        #expect(i3Similar.map(\.id) == ["i11", "i4"])
+        #expect(i3Similar[0].distance == 0.11)
+        #expect(i3Similar[0].changedTiles == 2)
+        #expect(i3Similar[1].distance == 0.19)
+        #expect(i3Similar[1].changedTiles == 4)
+
+        let tight = try await client.similar(to: "i3", maxDistance: 0.15)
+        #expect(tight.map(\.id) == ["i11"])
+
+        let i11Similar = try await client.similar(to: "i11")
+        #expect(i11Similar.map(\.id) == ["i3"])
+
+        // Non-pictured and unknown items return empty cleanly.
+        #expect(try await client.similar(to: "i1").isEmpty)
+        #expect(try await client.similar(to: "missing").isEmpty)
+    }
+
+    @Test func syntheticIngestImageNoteValidatesAndStoresIntoPicturesScope() async throws {
+        let client = FatfishClient(backend: SyntheticBackend())
+        func payload(
+            text: String? = "Whiteboard sketch",
+            ocrStatus: String? = "ok",
+            ocrLines: [[String: Any]] = [["t": "Gateway -> Queue", "c": 0.94]],
+            mimeType: String = "image/png"
+        ) throws -> Data {
+            var root: [String: Any] = [
+                "v": 1,
+                "image": [
+                    "mime_type": mimeType,
+                    "data_base64": "iVBORw0KGgo=",
+                    "original_width": 640,
+                    "original_height": 400,
+                ],
+            ]
+            if let text { root["text"] = text }
+            if let ocrStatus {
+                root["ocr"] = ["v": 1, "engine": "vn-text/3", "status": ocrStatus, "lines": ocrLines]
+            }
+            return try JSONSerialization.data(withJSONObject: root)
+        }
+
+        // Rejects missing OCR, non-ok OCR, timeout, invalid image, and secrets.
+        #expect(
+            await client.ingestImageNote(payload: try payload(ocrStatus: nil))
+                == .failed("Image couldn't be scanned; nothing stored"))
+        #expect(
+            await client.ingestImageNote(payload: try payload(ocrStatus: "failed"))
+                == .failed("Image couldn't be scanned; nothing stored"))
+        #expect(
+            await client.ingestImageNote(payload: try payload(ocrStatus: "timeout"))
+                == .failed("Image scan timed out; try again in a moment"))
+        #expect(
+            await client.ingestImageNote(payload: try payload(mimeType: "image/jpeg"))
+                == .failed("That image couldn't be read"))
+        #expect(
+            await client.ingestImageNote(payload: try payload(text: "export API_TOKEN=tk_fake"))
+                == .looksLikeSecret)
+        #expect(
+            await client.ingestImageNote(payload: try payload(ocrLines: [["t": "API_TOKEN=tk_fake", "c": 0.99]]))
+                == .looksLikeSecret)
+
+        // Valid image note is stored and appears in the Pictures scope.
+        let saved = await client.ingestImageNote(payload: try payload())
+        guard case .saved(let id?, "Notes", true, nil, nil) = saved else {
+            Issue.record("expected saved image note, got \(saved)")
+            return
+        }
+        let pictureIDs = try await client.moments(in: .pictures).flatMap { $0.items.map(\.id) }
+        #expect(pictureIDs.contains(id))
+        let storedText = try await client.text(of: id)
+        #expect(storedText.contains("Whiteboard sketch"))
+        #expect(storedText.contains("## Visible screen text\nGateway -> Queue"))
+
+        // Respects note source pause/off consent.
+        try await client.setSource(.note, .pause)
+        #expect(await client.ingestImageNote(payload: try payload()) == .capturePaused)
+        try await client.setSource(.note, .disable)
+        #expect(await client.ingestImageNote(payload: try payload()) == .captureOff)
     }
 
     @Test func theSyntheticDataCoversWhatThePlatesShow() {

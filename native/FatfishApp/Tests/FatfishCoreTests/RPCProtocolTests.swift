@@ -24,6 +24,35 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
                 == #"{"budget_ms":250,"cmd":"sync","feeders":["shell","transcript","codex","cursor"],"id":12}"# + "\n")
     }
 
+    @Test func hasImageQueryEmitsOnlyWhenTrue() {
+        #expect(
+            text(RPCRequest.recent(RPCQuery(hasImage: true)).line(id: 21))
+                == #"{"cmd":"recent","has_image":true,"id":21,"limit":50,"snippet_bytes":2000}"# + "\n")
+        #expect(
+            text(RPCRequest.moments(RPCQuery(hasImage: true), includeItems: true).line(id: 22))
+                == #"{"cmd":"moments","has_image":true,"id":22,"include_items":true,"limit":50,"snippet_bytes":2000}"# + "\n")
+        #expect(
+            text(RPCRequest.search(terms: "payment", RPCQuery(hasImage: true)).line(id: 23))
+                == #"{"cmd":"search","has_image":true,"id":23,"limit":50,"snippet_bytes":2000,"terms":"payment"}"# + "\n")
+        // Omitted when false (byte-identical to pre-Wave 8 wire format).
+        #expect(!text(RPCRequest.recent(RPCQuery(hasImage: false)).line(id: 24)).contains("has_image"))
+        #expect(!text(RPCRequest.moments(RPCQuery(hasImage: false), includeItems: true).line(id: 25)).contains("has_image"))
+        #expect(!text(RPCRequest.search(terms: "payment", RPCQuery(hasImage: false)).line(id: 26)).contains("has_image"))
+    }
+
+    @Test func similarRequestEncodesItemLimitAndOptionalMaxDistance() {
+        #expect(
+            text(RPCCodec.similarRequest(id: 30, itemID: "5c2a9d40"))
+                == #"{"cmd":"similar","id":30,"item_id":"5c2a9d40","limit":6}"# + "\n")
+        #expect(
+            text(RPCCodec.similarRequest(id: 31, itemID: "5c2a9d40", limit: 4, maxDistance: 0.25))
+                == #"{"cmd":"similar","id":31,"item_id":"5c2a9d40","limit":4,"max_distance":0.25}"# + "\n")
+        // Non-finite maxDistance is omitted rather than breaking JSON encoding.
+        #expect(
+            text(RPCRequest.similar(itemID: "5c2a9d40", limit: 3, maxDistance: .nan).line(id: 32))
+                == #"{"cmd":"similar","id":32,"item_id":"5c2a9d40","limit":3}"# + "\n")
+    }
+
     @Test func syncRequestEncodesFeedersAndBudgetForWarmRpc() {
         #expect(
             text(RPCCodec.syncRequest(id: 12, feeders: [.shell, .transcript, .codex, .cursor], budgetMs: 250))
@@ -208,6 +237,20 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         #expect(items.count == 2)
         #expect(items[0].hasImage)
         #expect(items[1].hasImage)
+    }
+
+    @Test func hitDecodesNearDuplicateOfAndPreservesThroughMomentsReply() throws {
+        let json = #"{"v":1,"id":"a","feeder":"window","ref":null,"locator":"Design","at":"2026-12-07T14:21:00Z","snippet":"Checkout redesign","near_duplicate_of":"prev9"}"#
+        let hits = try RPCCodec.result([Hit].self, rpcReply: Data(#"{"id":1,"ok":true,"result":[\#(json)]}"#.utf8))
+        let item = try MomentItem(hit: try #require(hits.first))
+        #expect(item.nearDuplicateOf == "prev9")
+
+        // When MomentsReply propagates entry.hasImage onto window items, nearDuplicateOf must survive.
+        let lineWithImage = MomentsReplyTests.line.replacingOccurrences(of: #""has_image":false"#, with: #""has_image":true"#)
+        let moment = try #require(try MomentsReplyTests.reply(lineWithImage).moments(of: [item]).first)
+        let preserved = try #require(moment.items.first { $0.id == "a" })
+        #expect(preserved.hasImage)
+        #expect(preserved.nearDuplicateOf == "prev9")
     }
 
     @Test func anItemWithNoReadableTimeIsNotShown() {
@@ -506,6 +549,88 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         let cancelled = Task { try await client.image(of: "ok1") }
         cancelled.cancel()
         await #expect(throws: FatfishError.busy) { _ = try await cancelled.value }
+    }
+
+    @Test func similarDecodesRepliesValidatesIDsAndDegradesGracefully() async throws {
+        actor SimilarBackend: FatfishBackend {
+            private(set) var lines: [String] = []
+            func rpc(_ line: Data, id: Int) -> Data {
+                lines.append(String(decoding: line, as: UTF8.self))
+                guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                    let itemID = obj["item_id"] as? String
+                else {
+                    return Data(#"{"id":\#(id),"ok":false,"code":"usage","retryable":false}"#.utf8)
+                }
+                switch itemID {
+                case "i3":
+                    return Data(
+                        #"{"id":\#(id),"ok":true,"result":[{"v":1,"id":"i11","feeder":"window","ref":null,"locator":"Design","at":"2026-12-06T17:48:00Z","snippet":"Checkout redesign — shipping step\nAddress","image":true,"near_duplicate_of":"i3","distance":0.11,"changed_tiles":2}]}"#
+                            .utf8)
+                case "legacy":
+                    return Data(#"{"id":\#(id),"ok":false,"code":"usage","retryable":false}"#.utf8)
+                case "gone":
+                    return Data(#"{"id":\#(id),"ok":false,"code":"not_found","retryable":false}"#.utf8)
+                case "noimg":
+                    return Data(#"{"id":\#(id),"ok":false,"code":"image_not_found","retryable":false}"#.utf8)
+                case "busy":
+                    return Data(#"{"id":\#(id),"ok":false,"code":"journal_writer_already_open","retryable":true}"#.utf8)
+                default:
+                    return Data(#"{"id":\#(id),"ok":true,"result":[]}"#.utf8)
+                }
+            }
+            func run(_ arguments: [String], stdin: Data?) -> Data { Data() }
+        }
+        let backend = SimilarBackend()
+        let client = FatfishClient(backend: backend)
+
+        let hits = try await client.similar(to: "i3", limit: 4, maxDistance: 0.25)
+        #expect(hits.count == 1)
+        #expect(hits[0].id == "i11")
+        #expect(hits[0].item.hasImage)
+        #expect(hits[0].item.nearDuplicateOf == "i3")
+        #expect(hits[0].distance == 0.11)
+        #expect(hits[0].changedTiles == 2)
+        #expect(await backend.lines.first == #"{"cmd":"similar","id":1,"item_id":"i3","limit":4,"max_distance":0.25}"# + "\n")
+
+        // Older CLI (.usage), missing item (.notFound), and missing image degrade to [].
+        #expect(try await client.similar(to: "legacy").isEmpty)
+        #expect(try await client.similar(to: "gone").isEmpty)
+        #expect(try await client.similar(to: "noimg").isEmpty)
+        // Transient contention still surfaces as .busy.
+        await #expect(throws: FatfishError.busy) { _ = try await client.similar(to: "busy") }
+        // Invalid IDs are rejected locally without touching the backend.
+        let callsBefore = await backend.lines.count
+        await #expect(throws: FatfishError.usage) { _ = try await client.similar(to: "") }
+        await #expect(throws: FatfishError.usage) { _ = try await client.similar(to: "--bad") }
+        #expect(await backend.lines.count == callsBefore)
+    }
+
+    @Test func ingestImageNoteRunsCliCommandAndDecodesOutcome() async throws {
+        actor IngestBackend: FatfishBackend {
+            private(set) var calls: [([String], Data?)] = []
+            var response = Data(#"{"v":1,"line":1,"status":"ok","id":"n9","image":true}"#.utf8 + [0x0A])
+            func setResponse(_ data: Data) { response = data }
+            func rpc(_ line: Data, id: Int) -> Data { Data() }
+            func run(_ arguments: [String], stdin: Data?) -> Data {
+                calls.append((arguments, stdin))
+                return response
+            }
+        }
+        let backend = IngestBackend()
+        let client = FatfishClient(backend: backend)
+        let payload = Data(#"{"v":1,"text":"Diagram"}"#.utf8)
+
+        let saved = await client.ingestImageNote(payload: payload)
+        #expect(saved == .saved(id: "n9", app: "Notes", hasImage: true))
+        let call = try #require(await backend.calls.first)
+        #expect(call.0 == ["ingest", "--feeder", "note", "--image", "-", "--json"])
+        #expect(call.1 == payload)
+
+        await backend.setResponse(Data(#"{"v":1,"line":1,"status":"rejected","code":"ocr_required"}"#.utf8 + [0x0A]))
+        #expect(await client.ingestImageNote(payload: payload) == .failed("Image couldn't be scanned; nothing stored"))
+
+        await backend.setResponse(Data(#"{"v":1,"ok":false,"code":"ocr_unavailable","retryable":false}"#.utf8 + [0x0A]))
+        #expect(await client.ingestImageNote(payload: payload) == .failed("On-device image scanning isn't available on this Mac"))
     }
 
     @Test func isSafeAbsolutePathRejectsRelativeNullAndTraversal() {

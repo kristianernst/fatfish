@@ -61,13 +61,16 @@ public actor FatfishClient {
 
     /// The newest moments, newest first, with every referenced item hydrated in a single warm RPC call.
     public func moments(in scope: SearchScope = .all) async throws(FatfishError) -> [Moment] {
-        try await send(.moments(RPCQuery(feeders: scope.feeders), includeItems: true), as: MomentsReply.self)
-            .hydratedMoments()
+        try await send(
+            .moments(RPCQuery(feeders: scope.feeders, hasImage: scope.hasImage), includeItems: true),
+            as: MomentsReply.self
+        )
+        .hydratedMoments()
     }
 
     /// The moments that hold what matches every word of `terms`.
     public func search(_ terms: String, in scope: SearchScope = .all) async throws(FatfishError) -> [Moment] {
-        Moment.grouped(try await items(.search(terms: terms, RPCQuery(feeders: scope.feeders))))
+        Moment.grouped(try await items(.search(terms: terms, RPCQuery(feeders: scope.feeders, hasImage: scope.hasImage))))
     }
 
     /// One item's whole text, not the snippet a moment carries.
@@ -87,8 +90,42 @@ public actor FatfishClient {
         return URL(fileURLWithPath: rawPath)
     }
 
+    /// Returns visually similar items for `id` over warm `fatfish rpc` `"similar"`.
+    /// Returns `[]` gracefully when an older CLI does not recognize `"similar"` (`.usage`)
+    /// or when the item / its image is not found (`.notFound` / `"image_not_found"`).
+    public func similar(
+        to id: String,
+        limit: Int = 6,
+        maxDistance: Double? = nil
+    ) async throws(FatfishError) -> [SimilarHit] {
+        guard Self.isValidID(id) else { throw .usage }
+        do throws(FatfishError) {
+            let replies = try await send(
+                .similar(itemID: id, limit: limit, maxDistance: maxDistance),
+                as: [SimilarHitReply].self)
+            var results: [SimilarHit] = []
+            results.reserveCapacity(replies.count)
+            for reply in replies {
+                results.append(try SimilarHit(reply: reply))
+            }
+            return results
+        } catch .usage, .notFound, .refused(code: "image_not_found") {
+            return []
+        }
+    }
+
     public func note(_ text: String) async -> CaptureOutcome {
         await store(.note(text: text), app: Feeder.note.label)
+    }
+
+    /// Stores a user-provided image note via `fatfish ingest --feeder note --image - --json`.
+    public func ingestImageNote(payload: Data) async -> CaptureOutcome {
+        do {
+            let stdout = try await backend.run(["ingest", "--feeder", "note", "--image", "-", "--json"], stdin: payload)
+            return CaptureOutcome(reply: try RPCCodec.result(StoreReply.self, stdout: stdout), app: Feeder.note.label)
+        } catch {
+            return CaptureOutcome(error: error)
+        }
     }
 
     /// Stores the front window from its accessibility tree (WindowCaptureBridge).

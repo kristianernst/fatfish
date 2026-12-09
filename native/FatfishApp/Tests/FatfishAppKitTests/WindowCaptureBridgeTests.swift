@@ -570,7 +570,7 @@ import os
         }
         defer { scrubData(&payload) }
 
-        guard case .saved(let id?, "Notes", true) = await client.captureWithImage(window: payload, app: "Notes") else {
+        guard case .saved(let id?, "Notes", true, _, _) = await client.captureWithImage(window: payload, app: "Notes") else {
             Issue.record("Rust `fatfish capture --image` did not accept additive ocr + tiled_dhash_base64 payload")
             return
         }
