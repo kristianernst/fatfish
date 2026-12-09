@@ -1,4 +1,5 @@
 import AppKit
+import FatfishAppKit
 import FatfishCore
 import SwiftUI
 
@@ -83,6 +84,26 @@ enum Snapshot {
         }
     }
 
+    static func syntheticQuickNoteAttachment(scheme: ColorScheme) -> ImageIntake.Attachment {
+        let renderer = ImageRenderer(
+            content: MiniWindow(picture: .paymentForm, title: "Checkout redesign — payment step")
+                .frame(width: 240, height: 150)
+                .environment(\.colorScheme, scheme)
+        )
+        renderer.scale = 2
+        let preview = renderer.cgImage.map { NSImage(cgImage: $0, size: NSSize(width: 240, height: 150)) }
+        let normalized = NormalizedImage.syntheticPreview(
+            width: 1440,
+            height: 900,
+            preview: preview,
+            ocrLines: [
+                OCRLine(t: "Apple Pay", c: 0.99),
+                OCRLine(t: "Card number, expiry, CVC", c: 0.97),
+            ]
+        )
+        return ImageIntake.Attachment(displayName: "checkout-confirmation.png", normalized: normalized)
+    }
+
     static func write(to directory: URL) async -> Int32 {
         let model = AppModel(options: .current)
         await model.refresh()
@@ -126,7 +147,16 @@ enum Snapshot {
                 await model.refreshTimeline()
             },
             RenderCase(name: "appshot-hud-dark", scheme: .dark, view: AnyView(HUDPlate())),
-            RenderCase(name: "settings-light", scheme: .light, view: AnyView(SettingsPlate())) { model.settingsTab = .sources },
+            RenderCase(name: "quicknote-image-dark", scheme: .dark, view: AnyView(QuickNotePlate())) {
+                model.voiceNotesEnabled = true
+            },
+            RenderCase(name: "quicknote-image-light", scheme: .light, view: AnyView(QuickNotePlate())) {
+                model.voiceNotesEnabled = true
+            },
+            RenderCase(name: "settings-light", scheme: .light, view: AnyView(SettingsPlate())) {
+                model.voiceNotesEnabled = false
+                model.settingsTab = .sources
+            },
             RenderCase(name: "settings-dark", scheme: .dark, view: AnyView(SettingsPlate())) { model.settingsTab = .permissions },
             RenderCase(name: "settings-updates-dark", scheme: .dark, view: AnyView(SettingsPlate())) { model.settingsTab = .updates },
             RenderCase(name: "settings-data-dark", scheme: .dark, view: AnyView(SettingsPlate())) { model.settingsTab = .data },
@@ -294,5 +324,25 @@ private struct SettingsPlate: View {
             .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.12), radius: 22, y: 10)
             .padding(40)
             .background(palette.surface.color)
+    }
+}
+
+/// The Quick Note sheet with an attached EXIF-stripped picture and opt-in voice dictation button.
+private struct QuickNotePlate: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let palette = AppPalette.of(scheme)
+        let sheet = RoundedRectangle(cornerRadius: Metric.cardRadius, style: .continuous)
+        QuickNoteView(
+            initialText: "Checkout confirmation banner after switching to Apple Pay.",
+            initialAttachment: Snapshot.syntheticQuickNoteAttachment(scheme: scheme)
+        )
+        .clipShape(sheet)
+        .overlay { sheet.strokeBorder(palette.border.color, lineWidth: Metric.hairline) }
+        .compositingGroup()
+        .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.12), radius: 22, y: 10)
+        .padding(40)
+        .background(palette.surface.color)
     }
 }

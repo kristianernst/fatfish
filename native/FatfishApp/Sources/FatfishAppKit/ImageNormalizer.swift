@@ -87,6 +87,26 @@ public struct NormalizedImage: Sendable {
     public func scrub() {
         pngData.scrub()
     }
+
+    /// Synthetic normalized image metadata + preview thumbnail for deterministic snapshot plates
+    /// and headless QA checks (no file I/O, no real pixels).
+    public static func syntheticPreview(
+        width: Int,
+        height: Int,
+        preview: NSImage?,
+        ocrLines: [OCRLine] = []
+    ) -> NormalizedImage {
+        NormalizedImage(
+            pngData: ScrubbedData(byteCount: 0) { _ in },
+            width: width,
+            height: height,
+            originalWidth: width,
+            originalHeight: height,
+            tiledDhash: Data(),
+            ocr: OCRResult(status: .ok, lines: ocrLines),
+            preview: preview
+        )
+    }
 }
 
 /// Normalizes user-provided images (PNG, JPEG, HEIC, TIFF, WebP, etc.) off `@MainActor` with:
