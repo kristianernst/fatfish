@@ -506,3 +506,96 @@ fn forget_brief_item_unlinks_linked_child_image_views() {
     );
     assert!(unrelated_view.exists(), "unrelated view must remain intact");
 }
+
+#[test]
+fn indexed_forget_item_preview_deduplicates_self_link_and_filters_expired_children() {
+    use crate::clock::ManualClock;
+
+    let f = Fixture::new();
+    let mut j = f.create();
+    let brief_at = "2026-09-15T10:00:00.000000000Z";
+    let child1_at = "2026-09-15T08:00:00.000000000Z";
+    let child2_at = "2026-09-15T12:00:00.000000000Z";
+    let expired_at = "2026-09-15T07:00:00.000000000Z";
+
+    let brief_sub = submitted(&j, "indexed preview brief", "personal", brief_at, false);
+    register(&mut j, &brief_sub);
+    let (brief_id, _) = commit(&mut j, brief_sub);
+    let s1 = submitted(&j, "indexed preview child1", "personal", child1_at, false);
+    let (child1_id, _) = commit(&mut j, s1);
+    let s2 = submitted(&j, "indexed preview child2", "personal", child2_at, false);
+    let (child2_id, _) = commit(&mut j, s2);
+    let s3 = submitted(&j, "indexed preview exp", "personal", expired_at, false);
+    let (expired_child_id, _) = commit(&mut j, s3);
+    let s4 = submitted(&j, "indexed preview plain", "personal", child2_at, false);
+    let (plain_id, _) = commit(&mut j, s4);
+
+    j.db.execute(
+        "INSERT INTO sessions(session_id,workspace_id,slug,status,mode,brief_item_id,created_at,updated_at,committed_at) \
+         VALUES('sess-prev-1','personal','slug-prev','committed','walkthrough',?1,?2,?2,?2)",
+        &[Param::Text(&brief_id), Param::Text(brief_at)],
+    )
+    .unwrap();
+    // Self-link ('produced' -> brief_id) must be deduplicated by UNION; duplicate child links too.
+    for (item_id, rel) in [
+        (&brief_id, "produced"),
+        (&child1_id, "evidence"),
+        (&child1_id, "cited"),
+        (&child2_id, "pinned"),
+        (&expired_child_id, "evidence"),
+    ] {
+        j.db.execute(
+            "INSERT INTO session_links(session_id,item_id,anchor,relation,caption,created_at) \
+             VALUES('sess-prev-1',?1,NULL,?2,'cap',?3)",
+            &[Param::Text(item_id), Param::Text(rel), Param::Text(brief_at)],
+        )
+        .unwrap();
+    }
+    // Mark one linked child already due for expiry.
+    j.db.execute(
+        "UPDATE observations SET expires_at_utc='2026-09-15T09:00:00.000000000Z' WHERE observation_id=?1",
+        &[Param::Text(&expired_child_id)],
+    )
+    .unwrap();
+
+    // Journal::preview_forget counts all 4 rows currently in observations (deduplicated).
+    let brief_scope = Forget::Item {
+        workspace: workspace(),
+        observation_id: brief_id.clone(),
+    };
+    let plain_scope = Forget::Item {
+        workspace: workspace(),
+        observation_id: plain_id.clone(),
+    };
+    let missing_scope = Forget::Item {
+        workspace: workspace(),
+        observation_id: "00000000-0000-4000-8000-ffffffffffff".into(),
+    };
+    assert_eq!(j.preview_forget(&brief_scope).unwrap(), 4);
+    assert_eq!(j.preview_forget(&plain_scope).unwrap(), 1);
+    assert_eq!(j.preview_forget(&missing_scope).unwrap(), 0);
+    drop(j);
+
+    // Snapshot::preview_forget at 2026-09-15T13:00:00Z excludes the expired child (count=3)
+    // and computes min/max wall_start_utc across brief + live children.
+    let snap_ns = schema::wall_ns("2026-09-15T13:00:00Z").unwrap() as u64;
+    let snap = Snapshot::open_with(
+        &f.cipher,
+        &f.directory,
+        f.key.as_ref(),
+        Box::new(ManualClock::new(snap_ns)),
+    )
+    .unwrap();
+    assert_eq!(
+        snap.preview_forget(&brief_scope).unwrap(),
+        (3, 0, Some(child1_at.into()), Some(child2_at.into()))
+    );
+    assert_eq!(
+        snap.preview_forget(&plain_scope).unwrap(),
+        (1, 0, Some(child2_at.into()), Some(child2_at.into()))
+    );
+    assert_eq!(
+        snap.preview_forget(&missing_scope).unwrap(),
+        (0, 0, None, None)
+    );
+}

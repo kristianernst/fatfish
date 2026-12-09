@@ -553,15 +553,19 @@ impl Journal {
     }
 
     pub fn preview_forget(&self, scope: &Forget) -> Result<u64, String> {
+        if let Forget::Item {
+            workspace,
+            observation_id,
+        } = scope
+        {
+            return Ok(integer(self.db.scalar(
+                PREVIEW_FORGET_ITEM_SQL,
+                &[Param::Text(workspace.as_str()), Param::Text(observation_id)],
+            )?)? as u64);
+        }
         let (predicate, values) = forget_predicate(scope)?;
         let params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
-        let sql = if matches!(scope, Forget::Item { .. }) {
-            format!(
-                "SELECT count(*) FROM observations WHERE ({predicate}) OR (workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL))"
-            )
-        } else {
-            format!("SELECT count(*) FROM observations WHERE {predicate}")
-        };
+        let sql = format!("SELECT count(*) FROM observations WHERE {predicate}");
         Ok(integer(self.db.scalar(&sql, &params)?)? as u64)
     }
 
@@ -645,10 +649,10 @@ impl Journal {
                         SELECT observation_id AS id FROM observations WHERE workspace_id=?1 AND observation_id=?2 \
                         UNION \
                         SELECT l.item_id AS id FROM session_links l JOIN sessions s USING(session_id) \
-                         WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL \
+                         WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND l.item_id IS NOT NULL \
                         UNION \
                         SELECT f.item_id AS id FROM session_frames f JOIN sessions s USING(session_id) \
-                         WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND f.item_id IS NOT NULL\
+                         WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND f.item_id IS NOT NULL\
                     ) WHERE id>?3 ORDER BY id LIMIT 1000";
                     let mut last = String::new();
                     loop {
@@ -668,7 +672,7 @@ impl Journal {
                 }
                 // Deleting an onboard Task Brief must also forget all linked child scene/frame observations.
                 self.db.execute(
-                    "DELETE FROM observations WHERE workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL)",
+                    "DELETE FROM observations WHERE workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND l.item_id IS NOT NULL)",
                     &params,
                 )?;
                 self.db.execute(
@@ -742,21 +746,29 @@ impl Snapshot {
         scope: &Forget,
     ) -> Result<(u64, u64, Option<String>, Option<String>), String> {
         let now = self.now()?;
-        let (predicate, values) = forget_predicate(scope)?;
-        let mut params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
-        params.push(Param::Text(&now));
-        let where_clause = if matches!(scope, Forget::Item { .. }) {
-            format!(
-                "(({predicate}) OR (workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND l.item_id IS NOT NULL)))"
-            )
+        let rows = if let Forget::Item {
+            workspace,
+            observation_id,
+        } = scope
+        {
+            self.db.query(
+                SNAPSHOT_PREVIEW_FORGET_ITEM_SQL,
+                &[
+                    Param::Text(workspace.as_str()),
+                    Param::Text(observation_id),
+                    Param::Text(&now),
+                ],
+            )?
         } else {
-            format!("({predicate})")
+            let (predicate, values) = forget_predicate(scope)?;
+            let mut params: Vec<_> = values.iter().map(|v| Param::Text(v)).collect();
+            params.push(Param::Text(&now));
+            let sql = format!(
+                "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE ({predicate}) AND expires_at_utc>?{}",
+                params.len()
+            );
+            self.db.query(&sql, &params)?
         };
-        let sql = format!(
-            "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM observations WHERE {where_clause} AND expires_at_utc>?{}",
-            params.len()
-        );
-        let rows = self.db.query(&sql, &params)?;
         let at = |cell: &Cell| match cell {
             Cell::Text(at) => Some(at.clone()),
             _ => None,
@@ -913,6 +925,26 @@ pub(super) const ITEMS_SQL: &str = concat!(
     stored!(),
     " FROM json_each(?3) j CROSS JOIN observations o ON o.observation_id=j.value AND o.workspace_id=?1 WHERE o.expires_at_utc>?2"
 );
+// Indexed `forget --id` preview (PK lookup + `sessions_by_brief` cascade, deduplicated via UNION).
+// Plan pinned by journal::tests::plans. ?1 workspace, ?2 observation_id.
+pub(super) const PREVIEW_FORGET_ITEM_SQL: &str = "SELECT count(*) FROM (\
+    SELECT o.observation_id FROM observations o WHERE o.workspace_id=?1 AND o.observation_id=?2 \
+    UNION \
+    SELECT o.observation_id FROM sessions s \
+    CROSS JOIN session_links l ON l.session_id=s.session_id \
+    CROSS JOIN observations o ON o.observation_id=l.item_id AND o.workspace_id=?1 \
+    WHERE s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND s.workspace_id=?1 AND l.item_id IS NOT NULL\
+)";
+// Indexed `forget --id --dry-run` preview excluding due rows. Plan pinned by journal::tests::plans.
+// ?1 workspace, ?2 observation_id, ?3 now.
+pub(super) const SNAPSHOT_PREVIEW_FORGET_ITEM_SQL: &str = "SELECT count(*),min(wall_start_utc),max(wall_start_utc) FROM (\
+    SELECT o.observation_id,o.wall_start_utc FROM observations o WHERE o.workspace_id=?1 AND o.observation_id=?2 AND o.expires_at_utc>?3 \
+    UNION \
+    SELECT o.observation_id,o.wall_start_utc FROM sessions s \
+    CROSS JOIN session_links l ON l.session_id=s.session_id \
+    CROSS JOIN observations o ON o.observation_id=l.item_id AND o.workspace_id=?1 AND o.expires_at_utc>?3 \
+    WHERE s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND s.workspace_id=?1 AND l.item_id IS NOT NULL\
+)";
 
 fn parse_row_owned(row: &mut [Cell]) -> Result<(String, Record), String> {
     let (id, has_text, has_image, mut envelope) = compact::parse_row_owned(row)?;

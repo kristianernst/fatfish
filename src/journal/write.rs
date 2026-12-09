@@ -1,5 +1,10 @@
 use super::*;
 
+/// Soft WAL checkpoint threshold: once `journal.db-wal` reaches 4 MiB after a commit,
+/// attempt a non-blocking `TRUNCATE` checkpoint so WAL stays bounded even while a
+/// persistent RPC reader is open (idle between queries).
+pub(super) const WAL_SOFT_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
+
 impl Journal {
     pub(super) fn commit_transaction(
         &mut self,
@@ -21,7 +26,12 @@ impl Journal {
         let result = self.write_observation(submission);
         match result {
             Ok(value) => match self.db.execute(commit, &[]) {
-                Ok(()) => Ok(value),
+                Ok(()) => {
+                    if !self.batch {
+                        self.maybe_soft_checkpoint();
+                    }
+                    Ok(value)
+                }
                 Err(error) => {
                     self.rollback_item();
                     Err(CommitError::StorageCause(error))
@@ -72,11 +82,22 @@ impl Journal {
             .and_then(|()| self.db.execute("COMMIT", &[]));
         if result.is_err() {
             let _ = self.db.execute("ROLLBACK", &[]);
-        } else if stored_image {
-            let _ = self.evict_image_ring(self.image_ring_cap);
+        } else {
+            if stored_image {
+                let _ = self.evict_image_ring(self.image_ring_cap);
+            }
+            self.maybe_soft_checkpoint();
         }
         self.flush_gaps();
         result
+    }
+
+    /// Best-effort non-blocking WAL truncate checkpoint when WAL size crosses 4 MiB.
+    /// Ignores busy/locked results (with `busy_timeout=0`) so active readers never stall writers.
+    pub(super) fn maybe_soft_checkpoint(&self) {
+        if self.wal_len() >= WAL_SOFT_CHECKPOINT_BYTES {
+            let _ = self.truncate_wal();
+        }
     }
 
     /// Rolls back an open batch transaction cleanly and resets `batch` state.
