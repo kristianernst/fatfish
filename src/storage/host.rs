@@ -66,7 +66,6 @@ pub fn verify_private_file(path: &Path) -> Result<fs::Metadata, PrivatePathError
 
 /// Retries `op` with jittered exponential backoff (5 ms .. 50 ms) while `is_retryable`
 /// holds and the elapsed time plus the next base delay stays within `wait`.
-#[cfg_attr(not(any(feature = "embed-ort", test)), allow(dead_code))]
 pub fn retry_busy<T, E>(
     wait: Duration,
     is_retryable: impl Fn(&E) -> bool,

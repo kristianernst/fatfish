@@ -42,7 +42,10 @@ pub fn worker_command(exe: &Path, home: Option<&Path>) -> Command {
 }
 
 #[cfg(feature = "embed-ort")]
-pub use ipc::{circuit_is_open, connect_or_start_for_model, embed_worker_ready, run_worker};
+pub use ipc::{
+    WorkerConnect, circuit_is_open, connect_or_start_for_model, connect_or_start_for_query,
+    embed_worker_ready, run_worker,
+};
 #[cfg(all(feature = "embed-ort", test))]
 pub use ipc::{serve, socket_paths};
 
@@ -87,7 +90,8 @@ mod ipc {
     pub(super) const DOCUMENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
     const BREAKER_FAILURE_THRESHOLD: u32 = 2;
     const BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
-    const WORKER_START_TIMEOUT: Duration = Duration::from_secs(8);
+    pub(super) const WORKER_START_TIMEOUT: Duration = Duration::from_secs(8);
+    pub(super) const INTERACTIVE_WORKER_START_TIMEOUT: Duration = Duration::from_millis(200);
     const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(20);
     #[cfg(target_os = "macos")]
     pub(super) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -303,7 +307,7 @@ mod ipc {
     }
 
     /// Acquires an exclusive non-blocking flock for one worker per runtime dir.
-    fn acquire_worker_lock(run_dir: &Path, sock_name: &str) -> Result<File, String> {
+    pub(super) fn acquire_worker_lock(run_dir: &Path, sock_name: &str) -> Result<File, String> {
         let lock_path = run_dir.join(format!("{sock_name}.lock"));
         let lock = OpenOptions::new()
             .read(true)
@@ -420,7 +424,7 @@ mod ipc {
         AcceptAction::Continue
     }
 
-    fn serve_with_lock(
+    pub(super) fn serve_with_lock(
         sock_path: &Path,
         _lock: File,
         encoder: Arc<dyn Encoder>,
@@ -1039,44 +1043,93 @@ mod ipc {
         }
     }
 
+    /// Result of attempting to connect to or cold-start the keyless `embed --worker`.
+    pub enum WorkerConnect {
+        /// Connected to a live worker ready to serve requests.
+        Ready(Client),
+        /// A newly spawned (or already warming) worker did not bind within the caller's
+        /// interactive startup cap; it continues warming in the background without tripping
+        /// the 60s circuit breaker.
+        Warming,
+        /// Model/runtime missing, circuit open, spawn failed, or worker exited with an error.
+        Unavailable,
+    }
+
     /// Connects to a live keyless `embed --worker` for `model_dir`, or starts one detached
     /// (isolated via `--home <base_dir>` and confined with `sandbox-exec` on macOS) when
     /// the model and runtime files are installed and no worker socket answers yet.
     ///
-    /// Returns `None` on any spawn, startup, permission, circuit-open, or timeout failure.
+    /// Uses the longer 8s startup timeout intended for background backfill.
     pub fn connect_or_start_for_model(model_dir: &Path) -> Option<Client> {
+        match connect_or_start_for_model_with_timeout(model_dir, WORKER_START_TIMEOUT) {
+            WorkerConnect::Ready(client) => Some(client),
+            WorkerConnect::Warming | WorkerConnect::Unavailable => None,
+        }
+    }
+
+    /// Interactive query startup path: caps cold-start wait at 200 ms so search falls back
+    /// to BM25 immediately while the detached worker finishes warming in the background,
+    /// without tripping the 60s circuit breaker on a normal cold start.
+    pub fn connect_or_start_for_query(model_dir: &Path) -> WorkerConnect {
+        connect_or_start_for_model_with_timeout(model_dir, INTERACTIVE_WORKER_START_TIMEOUT)
+    }
+
+    fn connect_or_start_for_model_with_timeout(
+        model_dir: &Path,
+        timeout: Duration,
+    ) -> WorkerConnect {
         if circuit_is_open(model_dir) {
-            return None;
+            return WorkerConnect::Unavailable;
         }
         if let Some(client) = try_connect_for_model(model_dir) {
-            return Some(client);
+            return WorkerConnect::Ready(client);
         }
         if circuit_is_open(model_dir) {
-            return None;
+            return WorkerConnect::Unavailable;
         }
         if !install::model_installed(model_dir) || !runtime_file_present(model_dir) {
-            return None;
+            return WorkerConnect::Unavailable;
         }
-        let exe = std::env::current_exe().ok()?;
-        connect_or_start_with(model_dir, WORKER_START_TIMEOUT, |base_dir| {
+        let Ok(exe) = std::env::current_exe() else {
+            return WorkerConnect::Unavailable;
+        };
+        connect_or_start_with_status(model_dir, timeout, |base_dir| {
             spawn_detached(sandboxed_worker_command(&exe, base_dir, model_dir))
         })
     }
 
+    #[cfg(test)]
     pub(super) fn connect_or_start_with(
         model_dir: &Path,
         timeout: Duration,
         spawn: impl FnOnce(&Path) -> std::io::Result<Child>,
     ) -> Option<Client> {
+        match connect_or_start_with_status(model_dir, timeout, spawn) {
+            WorkerConnect::Ready(client) => Some(client),
+            WorkerConnect::Warming | WorkerConnect::Unavailable => None,
+        }
+    }
+
+    pub(super) fn connect_or_start_with_status(
+        model_dir: &Path,
+        timeout: Duration,
+        spawn: impl FnOnce(&Path) -> std::io::Result<Child>,
+    ) -> WorkerConnect {
         if circuit_is_open(model_dir) {
-            return None;
+            return WorkerConnect::Unavailable;
         }
         if let Some(client) = try_connect_for_model(model_dir) {
-            return Some(client);
+            return WorkerConnect::Ready(client);
         }
-        let base = base_from_model_dir(model_dir)?;
-        let (run_dir, sock_path) = socket_paths(&base).ok()?;
-        let sock_name = sock_path.file_name().and_then(|s| s.to_str())?;
+        let Some(base) = base_from_model_dir(model_dir) else {
+            return WorkerConnect::Unavailable;
+        };
+        let Ok((run_dir, sock_path)) = socket_paths(&base) else {
+            return WorkerConnect::Unavailable;
+        };
+        let Some(sock_name) = sock_path.file_name().and_then(|s| s.to_str()) else {
+            return WorkerConnect::Unavailable;
+        };
 
         // If a live worker already bound its socket and failed ping with a timeout,
         // it is stalled behind heavy work rather than cold-starting; fail fast.
@@ -1084,11 +1137,11 @@ mod ipc {
             match Client::connect(sock_path.clone()) {
                 Ok(client) => {
                     global_breaker().record_success(&sock_path);
-                    return Some(client);
+                    return WorkerConnect::Ready(client);
                 }
                 Err(err) if err == "embed_ipc_timeout" => {
                     global_breaker().record_failure(&sock_path, Instant::now());
-                    return None;
+                    return WorkerConnect::Unavailable;
                 }
                 Err(_) => {}
             }
@@ -1099,7 +1152,7 @@ mod ipc {
         } else {
             match spawn(&base) {
                 Ok(child) => Some(child),
-                Err(_) => return None,
+                Err(_) => return WorkerConnect::Unavailable,
             }
         };
 
@@ -1109,14 +1162,14 @@ mod ipc {
                 if let Some(child) = child.take() {
                     reap_detached(child);
                 }
-                return Some(client);
+                return WorkerConnect::Ready(client);
             }
             if let Some(c) = child.as_mut() {
                 match c.try_wait() {
                     Ok(Some(status)) => {
                         child = None;
                         if !status.success() {
-                            return None;
+                            return WorkerConnect::Unavailable;
                         }
                     }
                     Ok(None) => {}
@@ -1124,17 +1177,25 @@ mod ipc {
                         if let Some(child) = child.take() {
                             reap_detached(child);
                         }
-                        return None;
+                        return WorkerConnect::Unavailable;
                     }
                 }
             } else if !worker_lock_held(&run_dir, sock_name) {
-                return try_connect_for_model(model_dir);
+                return match try_connect_for_model(model_dir) {
+                    Some(client) => WorkerConnect::Ready(client),
+                    None => WorkerConnect::Unavailable,
+                };
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                let warming = child.is_some() || worker_lock_held(&run_dir, sock_name);
                 if let Some(child) = child.take() {
                     reap_detached(child);
                 }
-                return None;
+                return if warming {
+                    WorkerConnect::Warming
+                } else {
+                    WorkerConnect::Unavailable
+                };
             };
             std::thread::sleep(remaining.min(WORKER_POLL_INTERVAL));
         }
@@ -1251,6 +1312,26 @@ mod tests {
         assert!(!sock_path.exists());
     }
 
+    fn connect_stream_retry(sock_path: &Path, deadline: Instant) -> UnixStream {
+        loop {
+            match UnixStream::connect(sock_path) {
+                Ok(stream) => return stream,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!(
+                    "connect to {} failed before deadline: {err}",
+                    sock_path.display()
+                ),
+            }
+        }
+    }
+
     #[test]
     fn worker_rejects_oversized_batch_and_bad_magic() {
         let tmp = temp_dir("bounds");
@@ -1271,18 +1352,13 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !sock_path.exists() {
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(10));
-        }
-
-        let mut stream = UnixStream::connect(&sock_path).unwrap();
+        let mut stream = connect_stream_retry(&sock_path, deadline);
         stream.write_all(&[b'B', b'A', b'D', b'!', 0, 1]).unwrap();
         let mut resp = [0u8; 6];
         stream.read_exact(&mut resp).unwrap();
         assert_eq!(resp[4], STATUS_ERR);
 
-        let mut stream = UnixStream::connect(&sock_path).unwrap();
+        let mut stream = connect_stream_retry(&sock_path, deadline);
         stream
             .write_all(&[MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], KIND_DOCUMENT, 17])
             .unwrap();
@@ -1774,6 +1850,93 @@ mod tests {
         )));
         assert_eq!(QUERY_IO_TIMEOUT, Duration::from_millis(500));
         assert_eq!(DOCUMENT_IO_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(INTERACTIVE_WORKER_START_TIMEOUT, Duration::from_millis(200));
+        assert_eq!(WORKER_START_TIMEOUT, Duration::from_secs(8));
+    }
+
+    #[test]
+    fn interactive_cold_start_caps_wait_at_200ms_without_tripping_breaker() {
+        if let Ok(base) = std::env::var("FATFISH_TEST_SLOW_COLD_WORKER") {
+            let base = PathBuf::from(base);
+            let (run_dir, sock) = socket_paths(&base).unwrap();
+            ensure_private_dir(&run_dir).unwrap();
+            let sock_name = sock.file_name().and_then(|s| s.to_str()).unwrap();
+            // Mirror `run_worker`: hold the exclusive worker lock while loading the model.
+            let lock = acquire_worker_lock(&run_dir, sock_name).unwrap();
+            thread::sleep(Duration::from_millis(450));
+            serve_with_lock(
+                &sock,
+                lock,
+                Arc::new(FakeEncoder),
+                Duration::from_millis(600),
+                true,
+            )
+            .unwrap();
+            unreachable!("hard_exit must terminate via _exit(0)");
+        }
+
+        let tmp = temp_dir("cold-200ms");
+        let model_dir = tmp.0.join("models").join("embeddinggemma-2");
+        fs::create_dir_all(&model_dir).unwrap();
+        let spawns = std::sync::atomic::AtomicUsize::new(0);
+        let spawn_slow = |base: &Path| {
+            spawns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            spawn_detached({
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args([
+                    "--exact",
+                    "journal::embed_ipc::tests::interactive_cold_start_caps_wait_at_200ms_without_tripping_breaker",
+                    "--test-threads=1",
+                ])
+                .env("FATFISH_TEST_SLOW_COLD_WORKER", base);
+                cmd
+            })
+        };
+
+        // First interactive call waits ~200 ms and degrades cleanly to Warming (BM25 fallback),
+        // leaving the spawned worker running in the background and the 60s breaker CLOSED.
+        let t0 = Instant::now();
+        let first =
+            connect_or_start_with_status(&model_dir, INTERACTIVE_WORKER_START_TIMEOUT, spawn_slow);
+        let elapsed = t0.elapsed();
+        assert!(matches!(first, WorkerConnect::Warming));
+        assert!(
+            elapsed < Duration::from_millis(420),
+            "interactive cold start stalled for {elapsed:?}"
+        );
+        assert!(
+            !circuit_is_open(&model_dir),
+            "normal cold-start warmup must never trip the 60s circuit breaker"
+        );
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Once the background worker finishes binding, the next interactive call connects
+        // immediately without spawning a second worker.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let client = loop {
+            if let WorkerConnect::Ready(client) =
+                connect_or_start_with_status(&model_dir, Duration::from_millis(50), |_| {
+                    panic!("warming worker must not be spawned twice")
+                })
+            {
+                break client;
+            }
+            assert!(Instant::now() < deadline, "warming worker did not bind");
+            thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(
+            client.embed_query("post-warmup").unwrap(),
+            FakeEncoder.embed_query("post-warmup").unwrap()
+        );
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!circuit_is_open(&model_dir));
+
+        let (_, sock) = socket_paths(&tmp.0).unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while sock.exists() && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!sock.exists());
     }
 
     #[cfg(target_os = "macos")]

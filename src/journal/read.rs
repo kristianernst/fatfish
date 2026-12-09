@@ -614,7 +614,7 @@ impl Journal {
                     "INSERT INTO schema_meta(key, value) \
                      SELECT 'tombstone:' || source_id || ':' || adapter_submission_id, ?1 \
                      FROM observations \
-                     WHERE feeder IN ('shell','transcript','codex','cursor','git') \
+                     WHERE feeder IN ('shell','transcript','codex','cursor','git','note') \
                        AND expires_at_utc>?2 \
                      ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     &[Param::Text(&tombstone_expires), Param::Text(&now)],
@@ -706,7 +706,7 @@ impl Journal {
                        CROSS JOIN observations o ON o.observation_id=l.item_id AND o.workspace_id=?1 \
                        WHERE s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND s.workspace_id=?1 AND l.item_id IS NOT NULL\
                      ) o \
-                     WHERE o.feeder IN ('shell','transcript','codex','cursor','git') \
+                     WHERE o.feeder IN ('shell','transcript','codex','cursor','git','note') \
                      ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     &[params[0], params[1], Param::Text(&tombstone_expires)],
                 )?;
@@ -750,7 +750,7 @@ impl Journal {
                          SELECT 'tombstone:' || source_id || ':' || adapter_submission_id, ?2 \
                          FROM observations \
                          WHERE observation_id IN (SELECT value FROM json_each(?1)) \
-                           AND feeder IN ('shell','transcript','codex','cursor','git') \
+                           AND feeder IN ('shell','transcript','codex','cursor','git','note') \
                          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         &[Param::Text(&ids_json), Param::Text(&tombstone_expires)],
                     )?;

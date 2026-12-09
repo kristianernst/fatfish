@@ -717,7 +717,8 @@ fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_th
             .unwrap()
     );
 
-    // 2. Forget::Item on note and window must NOT create tombstones, but still bump feed_epoch.
+    // 2. Forget::Item on note records a tombstone (so feed-markdown won't re-import);
+    // window must NOT create a tombstone. Both still bump feed_epoch.
     assert_eq!(
         j.forget(&Forget::Item {
             workspace: ws.clone(),
@@ -736,7 +737,7 @@ fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_th
     );
     assert_eq!(j.sync_token().unwrap(), (owner.clone(), 8, 4));
     assert!(
-        !j.is_ref_tombstoned(&src_of(Feeder::Note), Feeder::Note, "note-ref-1")
+        j.is_ref_tombstoned(&src_of(Feeder::Note), Feeder::Note, "note-ref-1")
             .unwrap()
     );
     assert!(
@@ -792,7 +793,7 @@ fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_th
         )
         .unwrap()
     };
-    assert_eq!(tombstone_rows(&j), 5);
+    assert_eq!(tombstone_rows(&j), 6);
 
     // Tombstone keys in schema_meta must contain zero raw ref text (only opaque keyed UUIDs).
     let keys =
@@ -805,6 +806,7 @@ fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_th
         let k = text(&row[0]).unwrap();
         for raw_ref in [
             "sha-git-1",
+            "note-ref-1",
             "shell-ref-1",
             "tx-ref-1",
             "codex-ref-1",
@@ -814,11 +816,15 @@ fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_th
         }
     }
 
-    // 5. Advance to day 31: the 3 day-0 tombstones (git, codex, shell) are logically expired
+    // 5. Advance to day 31: the 4 day-0 tombstones (git, note, codex, shell) are logically expired
     // immediately and physically swept by `expire_if_due`, while the 2 day-10 tombstones survive.
     clock.advance(21 * DAY_NS);
     assert!(
         !j.is_ref_tombstoned(&src_of(Feeder::Git), Feeder::Git, "sha-git-1")
+            .unwrap()
+    );
+    assert!(
+        !j.is_ref_tombstoned(&src_of(Feeder::Note), Feeder::Note, "note-ref-1")
             .unwrap()
     );
     assert!(

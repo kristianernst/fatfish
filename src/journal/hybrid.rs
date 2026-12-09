@@ -20,7 +20,9 @@ use zeroize::Zeroizing;
 use super::compact::Columns;
 #[cfg(feature = "embed-ort")]
 pub(super) use super::install::load_gemma;
+#[cfg(feature = "embed-ort")]
 use super::install::load_installed_encoder;
+use super::install::load_query_encoder;
 use super::*;
 
 pub const MODEL_ID: &str = "embeddinggemma-2-int8-256";
@@ -583,10 +585,23 @@ impl Journal {
         if let Some(encoder) = self.embed.borrow().encoder.clone() {
             return Some(encoder);
         }
-        let dir = self.embed.borrow_mut().model_dir.take()?;
-        let encoder = load_installed_encoder(&dir).ok()?;
-        self.set_encoder(Arc::clone(&encoder));
-        Some(encoder)
+        let dir = self.embed.borrow().model_dir.clone()?;
+        match load_query_encoder(&dir) {
+            Ok(encoder) => {
+                self.embed.borrow_mut().model_dir = None;
+                self.set_encoder(Arc::clone(&encoder));
+                Some(encoder)
+            }
+            Err(err) if err == "embed_ipc_warming" || err == "embed_ipc_circuit_open" => {
+                // Keep `model_dir` so a subsequent query on a warm persistent reader
+                // picks up the worker once cold warmup or circuit cooldown finishes.
+                None
+            }
+            Err(_) => {
+                self.embed.borrow_mut().model_dir = None;
+                None
+            }
+        }
     }
 
     /// Encodes all missing payloads in batches using `encoder` on this open journal
