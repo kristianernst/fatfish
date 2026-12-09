@@ -13,6 +13,7 @@ public actor FatfishTransport: FatfishBackend {
     private let executable: URL
     private let maxReplyBytes: Int
     private let requestTimeout: Duration
+    private let viewsDirectory: URL
     private let queue = DispatchSerialQueue(label: "org.fatfish.transport")
     private let runQueue = DispatchQueue(label: "org.fatfish.transport.run", qos: .userInitiated, attributes: .concurrent)
     private let runSlots = RunSlotLimiter(limit: 4)
@@ -28,11 +29,13 @@ public actor FatfishTransport: FatfishBackend {
     public init(
         executable: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/bin/fatfish"),
         maxReplyBytes: Int = 16 * 1024 * 1024,
-        requestTimeout: Duration = .seconds(15)
+        requestTimeout: Duration = .seconds(15),
+        viewsDirectory: URL = SecureImageLoader.defaultViewsDirectory()
     ) {
         self.executable = executable
         self.maxReplyBytes = maxReplyBytes
         self.requestTimeout = requestTimeout
+        self.viewsDirectory = viewsDirectory
     }
 
     /// Bounded synchronous teardown safe to call from `applicationWillTerminate(_:)` without
@@ -99,28 +102,112 @@ public actor FatfishTransport: FatfishBackend {
                 child = try Child(executable, ["rpc"], registry: registry)
             }
             guard let active = child else { throw .unreadable }
-            let sent = active.write(line, deadline: deadline, cancel: cancel)
-            if sent, let reply = active.readLine(limit: maxReplyBytes, deadline: deadline, cancel: cancel), RPCCodec.replyID(reply) == id {
-                consecutiveRPCFailures = 0
-                rpcBackoffUntil = nil
-                return reply
-            }
-            // The child is gone, timed out, cancelled, or printed what answers nothing asked.
-            let wasCancelled = cancel.isCancelled
-            let timedOut = ContinuousClock.now >= deadline
-            stop(graceful: !wasCancelled && !timedOut)
-            if wasCancelled { throw .busy }
-            if timedOut {
+
+            switch active.writeDetailed(line, deadline: deadline, cancel: cancel) {
+            case .cancelledBeforeWrite:
+                // Nothing was written to stdin: keep the warm child alive.
+                throw .busy
+            case .cancelledPartial:
+                // Partial request line left stdin framing desynchronized: kill the child.
+                stop(graceful: false)
+                throw .busy
+            case .timedOut:
+                stop(graceful: false)
                 recordRPCFailure()
                 throw .busy
+            case .failed(let wroteAny):
+                stop(graceful: !wroteAny)
+                // A line the child never took in full was never run, so it goes to a new child once.
+                guard !retried else {
+                    recordRPCFailure()
+                    throw .unreadable
+                }
+                retried = true
+                continue
+            case .completed:
+                break
             }
-            // A line the child never took in full was never run, so it goes to a new child once.
-            // One it took may have been run: that is not sent twice.
-            guard !sent, !retried else {
+
+            // Full request line was written to stdin. Read its reply; if the Swift caller cancels
+            // while waiting, drain incoming replies up to `deadline` until `id` arrives so the
+            // warm `fatfish rpc` child stays alive and aligned, unlinking any late `image_path`.
+            switch active.readLineDetailed(limit: maxReplyBytes, deadline: deadline, cancel: cancel) {
+            case .line(var reply):
+                if RPCCodec.replyID(reply) == id {
+                    consecutiveRPCFailures = 0
+                    rpcBackoffUntil = nil
+                    if cancel.isCancelled {
+                        discardCancelledReply(&reply)
+                        throw .busy
+                    }
+                    return reply
+                }
+                // Wrong reply ID while uncancelled: child stream is desynchronized.
+                scrubData(&reply)
+                stop(graceful: true)
+                recordRPCFailure()
+                throw .unreadable
+            case .cancelled:
+                drainCancelledReply(from: active, id: id, deadline: deadline)
+                throw .busy
+            case .timedOut:
+                stop(graceful: false)
+                recordRPCFailure()
+                throw .busy
+            case .oversized:
+                stop(graceful: false)
+                recordRPCFailure()
+                throw .unreadable
+            case .eofOrError:
+                stop(graceful: true)
                 recordRPCFailure()
                 throw .unreadable
             }
-            retried = true
+        }
+    }
+
+    /// Drains replies after a fully-written RPC was cancelled by its Swift caller, discarding each
+    /// reply (and unlinking any materialized `image_path` confined to `viewsDirectory`) until the
+    /// matching `id` arrives so the warm `fatfish rpc` child stays alive and synchronized.
+    /// Kills the child only on genuine timeout, oversized line, or EOF/pipe error.
+    private func drainCancelledReply(from active: Child, id: Int, deadline: ContinuousClock.Instant) {
+        while true {
+            switch active.readLineDetailed(limit: maxReplyBytes, deadline: deadline, cancel: nil) {
+            case .line(var reply):
+                let matched = RPCCodec.replyID(reply) == id
+                discardCancelledReply(&reply)
+                if matched {
+                    consecutiveRPCFailures = 0
+                    rpcBackoffUntil = nil
+                    return
+                }
+            case .timedOut:
+                stop(graceful: false)
+                recordRPCFailure()
+                return
+            case .oversized:
+                stop(graceful: false)
+                recordRPCFailure()
+                return
+            case .eofOrError:
+                stop(graceful: true)
+                return
+            case .cancelled:
+                stop(graceful: false)
+                return
+            }
+        }
+    }
+
+    private func discardCancelledReply(_ reply: inout Data) {
+        defer { scrubData(&reply) }
+        struct ImagePathResult: Decodable {
+            let imagePath: String?
+        }
+        if let result = try? RPCCodec.result(ImagePathResult.self, rpcReply: reply),
+            let rawPath = result.imagePath
+        {
+            SecureImageLoader.unlinkViewIfSafe(atPath: rawPath, viewsDirectory: viewsDirectory)
         }
     }
 
@@ -171,7 +258,7 @@ public actor FatfishTransport: FatfishBackend {
     /// current user (`getuid()`) with no group/other write bits (`mode & 0o022 == 0`), residing in
     /// a non-symlink directory owned by the current user with no group/other write bits.
     package static func validateExecutable(_ url: URL) throws(FatfishError) {
-        guard url.isFileURL, SecureImageLoader.isSafeAbsolutePath(url.path) else {
+        guard url.isFileURL, FatfishClient.isSafeAbsolutePath(url.path) else {
             throw .refused(code: "unsafe_executable")
         }
         let parent = url.deletingLastPathComponent()
@@ -493,15 +580,54 @@ package final class Child {
         try? output.close()
     }
 
+    enum WriteOutcome {
+        case completed
+        case cancelledBeforeWrite
+        case cancelledPartial
+        case timedOut(wroteAny: Bool)
+        case failed(wroteAny: Bool)
+    }
+
+    enum ReadLineOutcome {
+        case line(Data)
+        case cancelled
+        case timedOut
+        case oversized
+        case eofOrError
+    }
+
+    private enum ReadChunkOutcome {
+        case data(Data)
+        case cancelled
+        case timedOut
+        case eofOrError
+    }
+
     /// False when the child left, timed out, or was cancelled before taking all of `data`.
     package func write(_ data: Data, deadline: ContinuousClock.Instant, cancel: CancelFlag) -> Bool {
-        guard !inputClosed else { return false }
+        if case .completed = writeDetailed(data, deadline: deadline, cancel: cancel) {
+            return true
+        }
+        return false
+    }
+
+    /// Writes `data` to stdin, distinguishing pre-write cancellation from partial writes and pipe errors.
+    func writeDetailed(_ data: Data, deadline: ContinuousClock.Instant, cancel: CancelFlag) -> WriteOutcome {
+        guard !inputClosed else { return .failed(wroteAny: false) }
         let fd = input.fileDescriptor
         return data.withUnsafeBytes { bytes in
-            guard let base = bytes.baseAddress else { return true }
+            guard let base = bytes.baseAddress else { return .completed }
             var sent = 0
             while sent < bytes.count {
-                if cancel.isCancelled || ContinuousClock.now >= deadline { return false }
+                if cancel.isCancelled {
+                    return sent == 0 ? .cancelledBeforeWrite : .cancelledPartial
+                }
+                if registry.isShutDown {
+                    return .failed(wroteAny: sent > 0)
+                }
+                if ContinuousClock.now >= deadline {
+                    return .timedOut(wroteAny: sent > 0)
+                }
                 let count = Darwin.write(fd, base + sent, bytes.count - sent)
                 if count > 0 {
                     sent += count
@@ -510,15 +636,17 @@ package final class Child {
                 } else if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
                     var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
                     let slice = pollSliceMs(until: deadline)
-                    if slice <= 0 { return false }
+                    if slice <= 0 { return .timedOut(wroteAny: sent > 0) }
                     let ready = Darwin.poll(&pfd, 1, slice)
-                    if ready < 0 && errno != EINTR { return false }
-                    if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 { return false }
+                    if ready < 0 && errno != EINTR { return .failed(wroteAny: sent > 0) }
+                    if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                        return .failed(wroteAny: sent > 0)
+                    }
                 } else {
-                    return false
+                    return .failed(wroteAny: sent > 0)
                 }
             }
-            return true
+            return .completed
         }
     }
 
@@ -616,53 +744,85 @@ package final class Child {
         }
     }
 
-    /// Reads one non-blocking chunk from stdout within `deadline`, or nil on EOF/timeout/cancel.
-    private func readChunk(deadline: ContinuousClock.Instant, cancel: CancelFlag) -> Data? {
-        guard !outputClosed else { return nil }
+    /// Reads one non-blocking chunk from stdout within `deadline`, preserving EOF/timeout/cancel distinction.
+    private func readChunkDetailed(deadline: ContinuousClock.Instant, cancel: CancelFlag?) -> ReadChunkOutcome {
+        guard !outputClosed else { return .eofOrError }
         let fd = output.fileDescriptor
         var chunk = [UInt8](repeating: 0, count: 65_536)
         defer { scrubBytes(&chunk) }
         while true {
-            if cancel.isCancelled || ContinuousClock.now >= deadline { return nil }
+            if let cancel, cancel.isCancelled { return .cancelled }
+            if registry.isShutDown { return .eofOrError }
+            if ContinuousClock.now >= deadline { return .timedOut }
             let count = Darwin.read(fd, &chunk, chunk.count)
-            if count > 0 { return Data(chunk[..<count]) }
-            if count == 0 { return nil }
+            if count > 0 { return .data(Data(chunk[..<count])) }
+            if count == 0 { return .eofOrError }
             if errno == EINTR { continue }
             if errno == EAGAIN || errno == EWOULDBLOCK {
                 var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
                 let slice = pollSliceMs(until: deadline)
-                if slice <= 0 { return nil }
+                if slice <= 0 { return .timedOut }
                 let ready = Darwin.poll(&pfd, 1, slice)
-                if ready < 0 && errno != EINTR { return nil }
+                if ready < 0 && errno != EINTR { return .eofOrError }
                 continue
             }
-            return nil
+            return .eofOrError
+        }
+    }
+
+    /// Reads the next `\n`-delimited line without discarding buffered partial bytes on `.cancelled`
+    /// so a caller can drain the rest of the reply after task cancellation without desynchronizing
+    /// the child's stdout framing.
+    func readLineDetailed(limit: Int, deadline: ContinuousClock.Instant, cancel: CancelFlag?) -> ReadLineOutcome {
+        var scanned = pending.startIndex
+        while true {
+            if let newline = pending[scanned...].firstIndex(of: 0x0A) {
+                let lineLength = pending.distance(from: pending.startIndex, to: newline)
+                guard lineLength <= limit else {
+                    scrubData(&pending)
+                    pending = Data()
+                    return .oversized
+                }
+                let line = Data(pending[pending.startIndex..<newline])
+                pending.removeSubrange(pending.startIndex...newline)
+                if pending.isEmpty { pending = Data() }
+                return .line(line)
+            }
+            scanned = pending.endIndex
+            guard pending.count <= limit else {
+                scrubData(&pending)
+                pending = Data()
+                return .oversized
+            }
+            switch readChunkDetailed(deadline: deadline, cancel: cancel) {
+            case .data(let chunk):
+                pending.append(chunk)
+            case .cancelled:
+                return .cancelled
+            case .timedOut:
+                scrubData(&pending)
+                pending = Data()
+                return .timedOut
+            case .eofOrError:
+                scrubData(&pending)
+                pending = Data()
+                return .eofOrError
+            }
         }
     }
 
     /// The next line the child prints, without its newline. Nil when the child closes its stdout
     /// first, times out, is cancelled, or when the line runs past `limit`.
     package func readLine(limit: Int, deadline: ContinuousClock.Instant, cancel: CancelFlag) -> Data? {
-        var scanned = 0
-        while true {
-            if let newline = pending[scanned...].firstIndex(of: 0x0A) {
-                guard newline <= limit else {
-                    scrubData(&pending)
-                    pending = Data()
-                    return nil
-                }
-                let line = Data(pending[..<newline])
-                pending.removeSubrange(...newline)
-                if pending.isEmpty { pending = Data() }
-                return line
-            }
-            scanned = pending.count
-            guard scanned <= limit, let chunk = readChunk(deadline: deadline, cancel: cancel) else {
-                scrubData(&pending)
-                pending = Data()
-                return nil
-            }
-            pending.append(chunk)
+        switch readLineDetailed(limit: limit, deadline: deadline, cancel: cancel) {
+        case .line(let data):
+            return data
+        case .cancelled:
+            scrubData(&pending)
+            pending = Data()
+            return nil
+        case .timedOut, .oversized, .eofOrError:
+            return nil
         }
     }
 
@@ -697,19 +857,5 @@ package final class Child {
 
     private func waitForExit(upToMs: Int) {
         _ = exited.wait(timeout: .now() + .milliseconds(upToMs))
-    }
-}
-
-private func scrubBytes(_ bytes: inout [UInt8]) {
-    bytes.withUnsafeMutableBytes { raw in
-        guard let base = raw.baseAddress, raw.count > 0 else { return }
-        _ = Darwin.memset_s(base, raw.count, 0, raw.count)
-    }
-}
-
-private func scrubData(_ data: inout Data) {
-    data.withUnsafeMutableBytes { raw in
-        guard let base = raw.baseAddress, raw.count > 0 else { return }
-        _ = Darwin.memset_s(base, raw.count, 0, raw.count)
     }
 }

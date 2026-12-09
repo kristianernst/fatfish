@@ -230,44 +230,6 @@ struct IconButton: View {
     }
 }
 
-/// An icon button that shows itself on hover or keyboard focus, or when its row says so. It is
-/// always laid out, so revealing it never moves a neighbour; only its opacity changes.
-struct IconAction: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @FocusState private var focused: Bool
-    @State private var hovered = false
-    let symbol: String
-    let title: String
-    var shortcut: String?
-    /// The row is hovered or selected.
-    var revealed: Bool
-    let action: () -> Void
-
-    init(symbol: String, title: String, shortcut: String? = nil, revealed: Bool = false, action: @escaping () -> Void) {
-        self.symbol = symbol
-        self.title = title
-        self.shortcut = shortcut
-        self.revealed = revealed
-        self.action = action
-    }
-
-    var body: some View {
-        let shown = revealed || hovered || focused
-        Button(action: action) {
-            Label(title, systemImage: symbol).labelStyle(.iconOnly)
-        }
-        .buttonStyle(IconButtonStyle())
-        .focused($focused)
-        .opacity(shown ? 1 : 0)
-        .animation(reduceMotion ? nil : Motion.quick, value: shown)
-        .frame(width: Metric.iconButton, height: Metric.iconButton)
-        .contentShape(.rect)
-        .onHover { hovered = $0 }
-        .accessibilityLabel(title)
-        .help(shortcut.map { "\(title) (\($0))" } ?? title)
-    }
-}
-
 /// A group's header, Linear style: small, quiet, and a heading to VoiceOver.
 struct SectionLabel: View {
     @Environment(\.colorScheme) private var scheme

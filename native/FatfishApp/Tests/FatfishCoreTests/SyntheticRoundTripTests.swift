@@ -48,7 +48,7 @@ private func tree(app: String, _ text: String...) -> Data {
         _ = try await client.status()
         _ = try await client.moments()
         _ = try await client.search("lens")
-        #expect(await client.image(of: "i3") == nil)
+        await #expect(throws: FatfishError.refused(code: "image_not_found")) { _ = try await client.image(of: "i3") }
         #expect(await client.note("A note").isStored)
         try await client.setSource(.codex, .enable)
         #expect(await recorder.rpcLines == 5)
@@ -143,7 +143,9 @@ private func tree(app: String, _ text: String...) -> Data {
     }
 
     @Test func theSyntheticJournalKeepsNoPicturesOnDisk() async {
-        #expect(await FatfishClient(backend: SyntheticBackend()).image(of: "i3") == nil)
+        await #expect(throws: FatfishError.refused(code: "image_not_found")) {
+            _ = try await FatfishClient(backend: SyntheticBackend()).image(of: "i3")
+        }
     }
 
     @Test func theSyntheticDataCoversWhatThePlatesShow() {

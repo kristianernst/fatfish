@@ -357,7 +357,7 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         await #expect(throws: FatfishError.usage) { _ = try await client.text(of: "") }
         await #expect(throws: FatfishError.usage) { _ = try await client.text(of: "--all") }
         await #expect(throws: FatfishError.usage) { _ = try await client.forget(.item("-bad")) }
-        #expect(await client.image(of: "--flag") == nil)
+        await #expect(throws: FatfishError.usage) { _ = try await client.image(of: "--flag") }
         #expect(await backend.rpcCalls == 1)
         #expect(await backend.runs.isEmpty)
     }
@@ -406,7 +406,7 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         #expect(await backend.runs.isEmpty)
     }
 
-    @Test func imageUsesWarmRpcAndValidatesPath() async {
+    @Test func imageUsesWarmRpcAndValidatesPathAndDistinguishesErrors() async throws {
         actor WarmImageBackend: FatfishBackend {
             private(set) var rpcCommands: [String] = []
             private(set) var runs: [[String]] = []
@@ -431,6 +431,8 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
                             .utf8)
                 case "noimg":
                     return Data(#"{"id":\#(id),"ok":false,"code":"image_not_found","retryable":false}"#.utf8)
+                case "busy1":
+                    return Data(#"{"id":\#(id),"ok":false,"code":"journal_writer_already_open","retryable":true}"#.utf8)
                 default:
                     return Data(#"{"id":\#(id),"ok":false,"code":"not_found","retryable":false}"#.utf8)
                 }
@@ -442,11 +444,27 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
         }
         let backend = WarmImageBackend()
         let client = FatfishClient(backend: backend)
-        #expect(await client.image(of: "ok1")?.path == "/tmp/views/ok1.webp")
-        #expect(await client.image(of: "unsafe1") == nil)
-        #expect(await client.image(of: "noimg") == nil)
-        #expect(await client.image(of: "missing") == nil)
-        #expect(await backend.rpcCommands == ["show_image", "show_image", "show_image", "show_image"])
+        #expect(try await client.image(of: "ok1").path == "/tmp/views/ok1.webp")
+        await #expect(throws: FatfishError.unreadable) { _ = try await client.image(of: "unsafe1") }
+        await #expect(throws: FatfishError.refused(code: "image_not_found")) { _ = try await client.image(of: "noimg") }
+        await #expect(throws: FatfishError.notFound) { _ = try await client.image(of: "missing") }
+        await #expect(throws: FatfishError.busy) { _ = try await client.image(of: "busy1") }
+        #expect(await backend.rpcCommands == ["show_image", "show_image", "show_image", "show_image", "show_image"])
         #expect(await backend.runs.isEmpty)
+
+        // A pre-cancelled task throws `.busy` without issuing an RPC.
+        let cancelled = Task { try await client.image(of: "ok1") }
+        cancelled.cancel()
+        await #expect(throws: FatfishError.busy) { _ = try await cancelled.value }
+    }
+
+    @Test func isSafeAbsolutePathRejectsRelativeNullAndTraversal() {
+        #expect(FatfishClient.isSafeAbsolutePath("/tmp/views/ok1.webp"))
+        #expect(FatfishClient.isSafeAbsolutePath("/Users/example/.local/bin/fatfish"))
+        #expect(!FatfishClient.isSafeAbsolutePath(""))
+        #expect(!FatfishClient.isSafeAbsolutePath("relative/path.png"))
+        #expect(!FatfishClient.isSafeAbsolutePath("/tmp/../etc/passwd"))
+        #expect(!FatfishClient.isSafeAbsolutePath("/tmp/views/.."))
+        #expect(!FatfishClient.isSafeAbsolutePath("/tmp/views/bad\0.png"))
     }
 }

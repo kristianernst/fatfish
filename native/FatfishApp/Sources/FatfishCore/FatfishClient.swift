@@ -75,12 +75,13 @@ public actor FatfishClient {
     }
 
     /// Has fatfish write the item's picture to an owner-only file over warm RPC, and says where it is.
-    /// Nil when the item has no picture, the path is unsafe, or this fatfish keeps none.
-    public func image(of id: String) async -> URL? {
-        guard Self.isValidID(id) else { return nil }
-        guard let rawPath = (try? await send(.showImage(id: id), as: ShownImage.self))?.imagePath,
-            Self.isSafeAbsolutePath(rawPath)
-        else { return nil }
+    /// Throws `.notFound` or `.refused(code: "image_not_found")` when no picture exists, `.busy` on
+    /// cancellation or journal contention, `.usage` on invalid IDs, and `.unreadable` on unsafe paths.
+    public func image(of id: String) async throws(FatfishError) -> URL {
+        guard Self.isValidID(id) else { throw .usage }
+        guard !Task.isCancelled else { throw .busy }
+        let rawPath = try await send(.showImage(id: id), as: ShownImage.self).imagePath
+        guard Self.isSafeAbsolutePath(rawPath) else { throw .unreadable }
         return URL(fileURLWithPath: rawPath)
     }
 
@@ -192,7 +193,8 @@ public actor FatfishClient {
         !id.isEmpty && !id.hasPrefix("-") && !id.contains("\0")
     }
 
-    private static func isSafeAbsolutePath(_ path: String) -> Bool {
+    /// Rejects relative paths, NUL bytes, and `..` segments.
+    public static func isSafeAbsolutePath(_ path: String) -> Bool {
         guard path.hasPrefix("/"), !path.contains("\0") else { return false }
         return !path.split(separator: "/").contains("..")
     }
