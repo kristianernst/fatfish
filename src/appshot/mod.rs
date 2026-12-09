@@ -17,7 +17,7 @@ pub use redact::{
     check_window_exclusion_with_app, contains_secret_anywhere, is_browser, is_browser_bundle,
     is_excluded_app_name, is_excluded_bundle, push_bounded_mask, redact_rgba_buffer,
 };
-pub use ring::{DEFAULT_IMAGE_RING_BYTES, RingEntry, retention_utility, select_evictions};
+pub use ring::{DEFAULT_IMAGE_RING_BYTES, RingEntry, select_evictions};
 pub use webp::{
     MAX_ORIGINAL_PIXELS, MAX_PNG_BYTES, MAX_STORED_LONG_EDGE, MAX_WEBP_BYTES, WebpError, WebpInfo,
     downscale_rgba_if_needed, encode_stripped_png, validate_webp,

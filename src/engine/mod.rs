@@ -8,6 +8,7 @@ mod ingest;
 mod keyfile;
 mod lens;
 mod moments;
+mod secret;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -15,21 +16,22 @@ mod views;
 
 pub use consent::{Ask, Consent, Hold, Set};
 pub(crate) use ingest::Item;
-pub use ingest::{Ingested, Issue, Line, Reject, looks_secret};
+pub use ingest::{Ingested, Issue, Line, Reject};
 pub use keyfile::read_key_bytes;
 use keyfile::{
     KeyPublish, key_dir_private, read_key, reap_stale_init_dirs, reap_stale_key_temps, write_key,
 };
 pub use lens::Window;
 pub use moments::{Moment, group_moments_with_images};
+pub use secret::looks_secret;
 pub use status::{Continuity, Gap, Health, Source, State};
-pub(crate) use views::exclude_from_backup_path;
+pub(crate) use views::exclude_from_backup as exclude_from_backup_path;
 pub use views::{BACKUP_EXCLUDE_VALUE, BACKUP_EXCLUDE_XATTR};
 use views::{cleanup_forgotten_onboard_views, exclude_from_backup, surface_one_hop_onboard_briefs};
 
-use std::fs::{self, DirBuilder};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -37,6 +39,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::appshot::{APPSHOT_TEXT_PROJECTION, PreparedAppshot};
 use crate::clock::{MonotonicClock, WallClock};
@@ -401,9 +404,13 @@ impl Engine {
                 return Err(err);
             }
         }
+        let published_key_id = regular_file_identity(&paths.key);
         exclude_from_backup(&paths.key);
-        if let Err(err) = fs::rename(&staging, &paths.journal) {
+        if let Err(err) = publish_staged_journal(&staging, &paths.journal) {
             let _ = fs::remove_dir_all(&staging);
+            if let Some(expected_id) = published_key_id {
+                rollback_published_key(&paths.key, expected_id, &key);
+            }
             return Err(Error::with_detail("internal", Some(err.to_string())));
         }
         let _ = fs::File::open(journal_parent).and_then(|d| d.sync_all());
@@ -835,12 +842,52 @@ impl Engine {
             &workspace,
             &src,
             Feeder::Window,
-            appshot.reference.as_deref(),
+            line.item.reference(),
         )? {
             Ok(id) => id,
             Err(dup) => return Ok(AppshotStore::Status(dup)),
         };
 
+        let submission =
+            self.build_appshot_submission(workspace.clone(), src, sub_id, appshot, &line.item)?;
+        let outcome = if fallback_text {
+            self.journal.store(submission)
+        } else {
+            self.journal.store_without_image_fallback(submission)
+        };
+        match outcome {
+            Outcome::Committed { observation_id, .. } => {
+                let retained_image = self
+                    .journal
+                    .item(&workspace, &observation_id)?
+                    .is_some_and(|r| r.image_availability == "retained");
+                Ok(if retained_image {
+                    AppshotStore::Paired(observation_id)
+                } else {
+                    AppshotStore::TextOnlyFallback(observation_id)
+                })
+            }
+            Outcome::Superseded { observation_id } => {
+                Ok(AppshotStore::Status(Status::Dup(Some(observation_id))))
+            }
+            Outcome::WriteFailed => Err(storage_write_error(&mut self.journal)),
+            Outcome::Rejected(GapReason::StorageBlocked) => Ok(AppshotStore::Status(
+                Status::Rejected(Reject::from("storage_quota_exceeded")),
+            )),
+            Outcome::Rejected(_) => Ok(AppshotStore::Status(Status::Rejected(Reject::from(
+                "invalid_image",
+            )))),
+        }
+    }
+
+    fn build_appshot_submission(
+        &mut self,
+        workspace: WorkspaceId,
+        src: SourceId,
+        sub_id: SubmissionId,
+        appshot: &PreparedAppshot,
+        item: &Item,
+    ) -> Result<JournalSubmission, Error> {
         let mono_start = self.monotonic.monotonic_ns();
         let mono_end = mono_start.saturating_add(1);
         let wall_start_ns = self.journal.wall_now_ns();
@@ -849,13 +896,12 @@ impl Engine {
         let wall_end = wall_utc(wall_end_ns);
         let capture_group = random_uuid().map_err(|_| Error::of("internal"))?;
 
-        let text_bytes = approved_text(&appshot.text);
         let text_payload = self.journal.prepare_payload(
             &workspace,
             Modality::Text,
             TEXT_ENCODING,
             APPSHOT_TEXT_PROJECTION,
-            text_bytes,
+            approved_text(&appshot.text),
         );
         let image_payload = self.journal.prepare_payload(
             &workspace,
@@ -886,8 +932,6 @@ impl Engine {
                 "limits_reached": []
             })
         };
-        let item = Item::new(appshot.reference.as_deref(), Some(&appshot.locator))
-            .map_err(|_| Error::of("internal"))?;
         let mut metadata = json!({
             "schema_version": 1,
             "device_id": SYNTHETIC_DEVICE,
@@ -967,9 +1011,9 @@ impl Engine {
         if let Some(item_json) = item.json() {
             metadata["item"] = item_json;
         }
-        let submission = JournalSubmission {
+        Ok(JournalSubmission {
             id: sub_id,
-            workspace: workspace.clone(),
+            workspace,
             source: src,
             device: DeviceId::parse(SYNTHETIC_DEVICE).expect("fixed device"),
             boot: BootId::parse(SYNTHETIC_BOOT).expect("fixed boot"),
@@ -984,35 +1028,7 @@ impl Engine {
                 tiled_dhash: appshot.tiled_dhash.map(|h| h.to_bytes()),
                 pinned: appshot.pinned,
             }),
-        };
-        let outcome = if fallback_text {
-            self.journal.store(submission)
-        } else {
-            self.journal.store_without_image_fallback(submission)
-        };
-        match outcome {
-            Outcome::Committed { observation_id, .. } => {
-                let retained_image = self
-                    .journal
-                    .item(&workspace, &observation_id)?
-                    .is_some_and(|r| r.image_availability == "retained");
-                Ok(if retained_image {
-                    AppshotStore::Paired(observation_id)
-                } else {
-                    AppshotStore::TextOnlyFallback(observation_id)
-                })
-            }
-            Outcome::Superseded { observation_id } => {
-                Ok(AppshotStore::Status(Status::Dup(Some(observation_id))))
-            }
-            Outcome::WriteFailed => Err(storage_write_error(&mut self.journal)),
-            Outcome::Rejected(GapReason::StorageBlocked) => Ok(AppshotStore::Status(
-                Status::Rejected(Reject::from("storage_quota_exceeded")),
-            )),
-            Outcome::Rejected(_) => Ok(AppshotStore::Status(Status::Rejected(Reject::from(
-                "invalid_image",
-            )))),
-        }
+        })
     }
 
     fn book(&self) -> Result<consent::Book, Error> {
@@ -1112,19 +1128,52 @@ pub trait Reads {
         now: OffsetDateTime,
         offset: &dyn Fn(i64) -> time::UtcOffset,
     ) -> Result<Vec<Moment>, Error> {
-        let filter = filter_with_max_limit(self.journal(), query, 100)?;
-        let fetch_limit = query.limit.saturating_mul(8).clamp(80, 400);
-        let records = self
-            .journal()
-            .recent_for_moments(&agents(), &filter, fetch_limit)?;
-        let mut pairs = Vec::with_capacity(records.len());
-        for record in &records {
-            let has_image = record.image_availability == "retained";
-            pairs.push((hit(record, query.snippet_bytes)?, has_image));
+        let mut fetched = fetch_recent_moments(self.journal(), query, now, offset)?;
+        for (h, _) in &mut fetched.pairs {
+            scrub_hit(h);
         }
-        let mut grouped = moments::group_moments_with_images(&pairs, now, offset);
-        grouped.truncate(query.limit);
-        Ok(grouped)
+        Ok(fetched.moments)
+    }
+
+    /// Clusters recent items into calm Moments and returns the deduplicated `Hit`s
+    /// referenced by the surviving moments in wire order (moment order, then each
+    /// moment's `item_ids` order) from a single journal read pass.
+    fn recent_moments_with_items(
+        &self,
+        query: &Query,
+        now: OffsetDateTime,
+        offset: &dyn Fn(i64) -> time::UtcOffset,
+    ) -> Result<(Vec<Moment>, Vec<Hit>), Error> {
+        let fetched = fetch_recent_moments(self.journal(), query, now, offset)?;
+        let grouped = fetched.moments;
+        let mut hits: Vec<Option<Hit>> = fetched.pairs.into_iter().map(|(h, _)| Some(h)).collect();
+        let chosen: Vec<usize> = {
+            let mut index_by_id: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::with_capacity(hits.len());
+            for (idx, slot) in hits.iter().enumerate() {
+                if let Some(h) = slot {
+                    index_by_id.entry(h.id.as_str()).or_insert(idx);
+                }
+            }
+            let total_refs = grouped.iter().map(|m| m.item_ids.len()).sum();
+            let mut chosen = Vec::with_capacity(total_refs);
+            for moment in &grouped {
+                for id in &moment.item_ids {
+                    if let Some(idx) = index_by_id.remove(id.as_str()) {
+                        chosen.push(idx);
+                    }
+                }
+            }
+            chosen
+        };
+        let items: Vec<Hit> = chosen
+            .into_iter()
+            .filter_map(|idx| hits[idx].take())
+            .collect();
+        for h in hits.iter_mut().flatten() {
+            scrub_hit(h);
+        }
+        Ok((grouped, items))
     }
 
     /// One item by its id, its whole text as the snippet; `not_found` when no
@@ -1497,6 +1546,48 @@ fn regular_file_identity(path: &Path) -> Option<FileIdentity> {
     })
 }
 
+/// Unlinks a newly published key after `fs::rename(staging, journal)` failed, only after
+/// verifying the path still refers to the exact same regular-file inode and 32-byte key we
+/// just published.
+fn rollback_published_key(path: &Path, expected_id: FileIdentity, expected_key: &[u8; 32]) {
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    if !meta.is_file()
+        || meta.len() != 32
+        || meta.dev() != expected_id.dev
+        || meta.ino() != expected_id.ino
+    {
+        return;
+    }
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    if file.read_exact(bytes.as_mut()).is_err() || bytes.as_ref() != expected_key {
+        return;
+    }
+    drop(file);
+    if regular_file_identity(path) == Some(expected_id)
+        && fs::remove_file(path).is_ok()
+        && let Some(dir) = path.parent()
+    {
+        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+}
+
+fn publish_staged_journal(staging: &Path, journal: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(hook) = init_rename_fault::take() {
+        return hook(staging, journal);
+    }
+    fs::rename(staging, journal)
+}
+
 fn lock_shared_waiting(
     journal: &Journal,
     wait: Duration,
@@ -1737,6 +1828,50 @@ fn fields(record: &Record) -> Option<context::Item<'_>> {
     })
 }
 
+struct FetchedMoments {
+    moments: Vec<Moment>,
+    pairs: Vec<(Hit, bool)>,
+}
+
+fn fetch_recent_moments(
+    journal: &Journal,
+    query: &Query,
+    now: OffsetDateTime,
+    offset: &dyn Fn(i64) -> time::UtcOffset,
+) -> Result<FetchedMoments, Error> {
+    let filter = filter_with_max_limit(journal, query, 100)?;
+    let fetch_limit = query.limit.saturating_mul(8).clamp(80, 400);
+    let records = journal.recent_for_moments(&agents(), &filter, fetch_limit)?;
+    let mut pairs = Vec::with_capacity(records.len());
+    for record in &records {
+        let has_image = record.image_availability == "retained";
+        match hit(record, query.snippet_bytes) {
+            Ok(h) => pairs.push((h, has_image)),
+            Err(err) => {
+                for (h, _) in &mut pairs {
+                    scrub_hit(h);
+                }
+                return Err(err);
+            }
+        }
+    }
+    let mut moments = moments::group_moments_with_images(&pairs, now, offset);
+    moments.truncate(query.limit);
+    Ok(FetchedMoments { moments, pairs })
+}
+
+fn scrub_hit(hit: &mut Hit) {
+    hit.id.zeroize();
+    if let Some(r) = &mut hit.reference {
+        r.zeroize();
+    }
+    if let Some(l) = &mut hit.locator {
+        l.zeroize();
+    }
+    hit.at.zeroize();
+    hit.snippet.zeroize();
+}
+
 fn hits(records: Vec<Record>, query: &Query) -> Result<Vec<Hit>, Error> {
     records
         .iter()
@@ -1763,5 +1898,25 @@ fn hit(record: &Record, snippet_bytes: usize) -> Result<Hit, Error> {
             image: (record.image_availability == "retained").then_some(true),
         }),
         _ => Err(Error::of("internal")),
+    }
+}
+
+#[cfg(test)]
+mod init_rename_fault {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn FnOnce(&Path, &Path) -> std::io::Result<()>>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    pub(super) fn inject(hook: impl FnOnce(&Path, &Path) -> std::io::Result<()> + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn take() -> Option<Hook> {
+        HOOK.with(|slot| slot.borrow_mut().take())
     }
 }

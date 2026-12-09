@@ -15,6 +15,15 @@ fi
 dest=$1
 base=https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/daa72c51243991dfcaf9f9137d2c573d8f7790c0
 mkdir -p "$dest/onnx"
+current_part=""
+cleanup() {
+    if [ -n "$current_part" ]; then
+        rm -f "$current_part"
+    fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 check_sha256() {
     if command -v sha256sum >/dev/null 2>&1; then
@@ -27,9 +36,11 @@ check_sha256() {
 fetch() {
     name=$1
     pin=$2
-    curl -fsSL -o "$dest/$name.part" "$base/$name"
-    check_sha256 "$pin" "$dest/$name.part"
-    mv "$dest/$name.part" "$dest/$name"
+    current_part="$dest/$name.part"
+    curl -fsSL --proto '=https' -o "$current_part" "$base/$name"
+    check_sha256 "$pin" "$current_part"
+    mv "$current_part" "$dest/$name"
+    current_part=""
 }
 
 fetch tokenizer.json 4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4

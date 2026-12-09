@@ -7,18 +7,13 @@ use std::path::{Path, PathBuf};
 
 use atspi::{Role, State, StateSet};
 
-pub const BUS_REFUSED: &str = "Refusing a bus address that is not a local unix socket.";
+use fatfish_walker::session_bus_address_from;
+pub use fatfish_walker::{BUS_REFUSED, unix_only};
 
 pub const A11Y: &str = "\
 Accessibility is off on this machine.
 Turn it on, then run fatfish capture-window again.
   gsettings set org.gnome.desktop.interface toolkit-accessibility true";
-
-/// Every address in a D-Bus address list must be a `unix:` transport.
-pub fn unix_only(addr: &str) -> bool {
-    let addr = addr.trim();
-    !addr.is_empty() && addr.split(';').all(|one| one.trim().starts_with("unix:"))
-}
 
 /// A Wayland session. XWayland's `_NET_ACTIVE_WINDOW` knows only X11
 /// windows, so there the X11 focus can name a window that is not in front.
@@ -28,20 +23,15 @@ pub fn wayland() -> bool {
 }
 
 pub fn session_bus_address() -> Result<String, String> {
-    let raw = match std::env::var("DBUS_SESSION_BUS_ADDRESS") {
-        Ok(addr) => addr,
-        Err(_) => {
-            let run =
-                std::env::var_os("XDG_RUNTIME_DIR").ok_or("No session bus on this machine.")?;
-            fs::read_to_string(PathBuf::from(run).join("bus"))
-                .map_err(|_| "No session bus on this machine.".to_string())?
-        }
+    let env_addr = match std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
+        Some(val) => match val.into_string() {
+            Ok(s) => Some(s),
+            Err(_) => return Err(BUS_REFUSED.into()),
+        },
+        None => None,
     };
-    let addr = raw.trim().to_string();
-    if !unix_only(&addr) {
-        return Err(BUS_REFUSED.into());
-    }
-    Ok(addr)
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    session_bus_address_from(env_addr.as_deref(), runtime_dir.as_deref())
 }
 
 pub struct Mapped {
@@ -343,13 +333,34 @@ mod tests {
     #[test]
     fn unix_addresses_only() {
         assert!(unix_only("unix:path=/tmp/bus"));
+        assert!(unix_only(
+            "unix:path=/run/user/1000/bus,guid=0123456789abcdef"
+        ));
         assert!(unix_only("unix:abstract=/bus"));
         assert!(unix_only(" unix:path=/a ; unix:path=/b "));
         assert!(!unix_only(""));
+        assert!(!unix_only("unix:"));
+        assert!(!unix_only("unix:foo=bar"));
+        assert!(!unix_only("unix:path="));
+        assert!(!unix_only("unix:path=/tmp/bus\0extra"));
+        assert!(!unix_only("unix:path=/tmp/bus\nsecond"));
         assert!(!unix_only("tcp:host=127.0.0.1,port=1"));
         assert!(!unix_only("nonce-tcp:host=127.0.0.1,port=1"));
+        assert!(!unix_only("unixexec:path=/bin/sh,argv1=-c,argv2=id"));
         assert!(!unix_only("unix:path=/a;tcp:host=127.0.0.1,port=1"));
         assert!(!unix_only("systemd:/run/dbus"));
+        assert_eq!(
+            session_bus_address_from(None, Some(Path::new("/run/user/1000"))),
+            Ok("unix:path=/run/user/1000/bus".to_string())
+        );
+        assert_eq!(
+            session_bus_address_from(None, Some(Path::new("relative/dir"))),
+            Err(BUS_REFUSED.to_string())
+        );
+        assert_eq!(
+            session_bus_address_from(None, Some(Path::new("/run/user/a,b"))),
+            Err(BUS_REFUSED.to_string())
+        );
     }
 
     #[test]
