@@ -245,12 +245,18 @@ struct SourcesGroup: View {
         VStack(alignment: .leading, spacing: 0) {
             GroupedCard(spacing: 2) {
                 ForEach(Self.workspaceFeeders, id: \.self) { feeder in
-                    if feeder == .window {
+                    if feeder == .note {
+                        VStack(alignment: .leading, spacing: 0) {
+                            SourceRow(source: model.source(feeder))
+                            NoteVoiceDictationRow()
+                        }
+                        .padding(.bottom, 2)
+                    } else if feeder == .window {
                         VStack(alignment: .leading, spacing: 0) {
                             SourceRow(source: model.source(feeder))
                             WindowPicturesRow(source: model.source(.window))
                         }
-                        .padding(.bottom, 4)
+                        .padding(.bottom, 2)
                     } else {
                         SourceRow(source: model.source(feeder))
                     }
@@ -258,7 +264,7 @@ struct SourcesGroup: View {
             }
             if !agentFeeders.isEmpty {
                 SectionLabel(text: "Agents", inset: 14)
-                    .padding(.top, 12)
+                    .padding(.top, 10)
                     .padding(.bottom, 5)
                 GroupedCard(spacing: 2) {
                     ForEach(agentFeeders, id: \.self) { feeder in
@@ -517,7 +523,7 @@ struct PermissionsGroup: View {
                     name: "Screen Recording", detail: "Window pictures, /onboard", symbol: "display",
                     allowed: model.permissions.screenRecording, permission: .screenRecording)
                 PermissionRow(
-                    name: "Microphone", detail: "Dictation in /onboard", symbol: "mic",
+                    name: "Microphone", detail: "Dictation in /onboard, New Note", symbol: "mic",
                     allowed: model.permissions.microphone, permission: .microphone)
             }
             if !model.isSynthetic && PermissionProbe.isAdHocSigned && !model.permissions.allCaptureAllowed {
@@ -668,6 +674,28 @@ struct SourceRow: View {
         case .failed: "Stopped"
         case .off: ""
         case .live, .idle, .enabled: source.lastActiveAt.map(model.clock.ago) ?? ""
+        }
+    }
+}
+
+/// Off-by-default on-device dictation toggle for New Note. Toggling this never requests
+/// microphone or speech recognition permissions; macOS asks only when the person explicitly
+/// clicks the microphone button inside New Note.
+struct NoteVoiceDictationRow: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        SettingRow(
+            name: "Voice dictation in New Note",
+            detail: "Turn speech into words on this Mac. Audio is never saved.",
+            symbol: "mic",
+            help: "Show a microphone button in New Note for on-device dictation",
+            indent: subIndent,
+            compact: true
+        ) {
+            Toggle("Voice dictation in New Note", isOn: $model.voiceNotesEnabled)
+                .toggleStyle(SwitchToggleStyle())
         }
     }
 }
