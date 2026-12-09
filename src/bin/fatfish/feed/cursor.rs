@@ -1,17 +1,20 @@
 //! `fatfish feed-cursor`: Cursor CLI transcript feeder.
 
+use std::borrow::Cow;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use fatfish::engine::looks_secret;
+use fatfish::engine::Line;
 use fatfish::ids::Feeder;
-use serde_json::Value;
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use time::{
     Date, Month, OffsetDateTime, Time, UtcOffset, Weekday, format_description::well_known::Rfc3339,
 };
+use zeroize::Zeroizing;
 
-use super::{DAYS, MAX_TEXT, SkipCounts, clean, cut, home, ingest_line, rfc3339};
+use super::{DAYS, MAX_TEXT, OptStr, SkipCounts, clean, cut, home, utc_second};
 use crate::{Cli, Fail};
 
 /// Harness-injected `<user_query>` prefixes (CursorDump parser.rs INJECTED_QUERY_PREFIXES,
@@ -24,12 +27,12 @@ const CURSOR_INJECTED_QUERY_PREFIXES: &[&str] = &[
     "Briefly inform the user about the task result",
 ];
 
-/// Inner text of the first `<tag>…</tag>` pair, if any.
-fn cursor_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = text.find(&open)? + open.len();
-    let end = text[start..].find(&close)? + start;
+/// Inner text of the first `<timestamp>…</timestamp>` pair, if any.
+fn cursor_timestamp_tag(text: &str) -> Option<&str> {
+    const OPEN: &str = "<timestamp>";
+    const CLOSE: &str = "</timestamp>";
+    let start = text.find(OPEN)? + OPEN.len();
+    let end = text[start..].find(CLOSE)? + start;
     let inner = text[start..end].trim();
     (!inner.is_empty()).then_some(inner)
 }
@@ -152,11 +155,11 @@ fn cursor_tagged_time(text: &str) -> Option<OffsetDateTime> {
         Some(i) => &text[..i],
         None => text,
     };
-    cursor_parse_harness_time(cursor_tag(prefix, "timestamp")?)
+    cursor_parse_harness_time(cursor_timestamp_tag(prefix)?)
 }
 
 /// Join every `<user_query>…</user_query>` body (CursorDump extract_user_query).
-fn cursor_user_query(text: &str) -> Option<String> {
+fn cursor_user_query(text: &str) -> Option<Cow<'_, str>> {
     let mut queries = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("<user_query>") {
@@ -164,21 +167,21 @@ fn cursor_user_query(text: &str) -> Option<String> {
         if let Some(end) = after.find("</user_query>") {
             let q = after[..end].trim();
             if !q.is_empty() {
-                queries.push(q.to_owned());
+                queries.push(q);
             }
             rest = &after[end + "</user_query>".len()..];
         } else {
             let q = after.trim();
             if !q.is_empty() {
-                queries.push(q.to_owned());
+                queries.push(q);
             }
             break;
         }
     }
-    if queries.is_empty() {
-        None
-    } else {
-        Some(queries.join("\n\n"))
+    match queries.as_slice() {
+        [] => None,
+        [one] => Some(Cow::Borrowed(*one)),
+        many => Some(Cow::Owned(many.join("\n\n"))),
     }
 }
 
@@ -195,66 +198,489 @@ struct CursorPrompt {
     own_at: Option<OffsetDateTime>,
 }
 
-/// Typed prompt from one Cursor JSONL record, or None to skip quietly.
-/// Err means unknown shape to count. Strip injected context before secret/empty.
-/// The `<timestamp>` prefix is never part of the stored text (only `<user_query>` is kept).
-fn cursor_prompt(entry: &Value) -> Result<Option<CursorPrompt>, ()> {
-    // Control records: {"type":"turn_ended",…} — quiet skip (CursorDump).
-    if entry.get("type").and_then(Value::as_str) == Some("turn_ended") {
-        return Ok(None);
-    }
-    let Some(role) = entry.get("role").and_then(Value::as_str) else {
-        return Err(());
-    };
-    match role {
-        "user" => {}
-        "assistant" => return Ok(None),
-        _ => return Err(()),
-    }
-    let Some(content) = entry.get("message").and_then(|m| m.get("content")) else {
-        return Err(());
-    };
-    let mut texts = Vec::new();
-    match content {
-        Value::Array(parts) => {
-            for part in parts {
-                let Some(ptype) = part.get("type").and_then(Value::as_str) else {
-                    return Err(());
-                };
-                match ptype {
-                    "text" => {
-                        let Some(text) = part.get("text").and_then(Value::as_str) else {
-                            return Err(());
-                        };
-                        texts.push(text);
-                    }
-                    // tool_use and other attachments: drop quietly for user rows.
-                    "tool_use" => continue,
-                    _ => continue,
-                }
+enum CursorRole {
+    MissingOrNonStr,
+    User,
+    Assistant,
+    Unknown,
+}
+
+enum TimestampField<'de> {
+    Absent,
+    Str(Cow<'de, str>),
+    InvalidType,
+}
+
+impl<'de> Deserialize<'de> for TimestampField<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TsVisitor;
+        impl<'de> Visitor<'de> for TsVisitor {
+            type Value = TimestampField<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("timestamp value")
+            }
+
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(TimestampField::Str(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(TimestampField::Str(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(TimestampField::Str(Cow::Owned(v)))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(TimestampField::InvalidType)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(TimestampField::InvalidType)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(TimestampField::InvalidType)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(TimestampField::InvalidType)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TimestampField::InvalidType)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TimestampField::InvalidType)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(TimestampField::InvalidType)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(TimestampField::InvalidType)
             }
         }
-        Value::String(s) => texts.push(s.as_str()),
-        _ => return Err(()),
+        deserializer.deserialize_any(TsVisitor)
     }
-    let joined = texts.join("\n");
+}
+
+enum CursorPart<'de> {
+    Invalid,
+    Ignore,
+    Text(Cow<'de, str>),
+}
+
+impl<'de> Deserialize<'de> for CursorPart<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum PartField {
+            Type,
+            Text,
+            Other,
+        }
+        impl<'de> Deserialize<'de> for PartField {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl Visitor<'_> for V {
+                    type Value = PartField;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("cursor part field")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(match v {
+                            "type" => PartField::Type,
+                            "text" => PartField::Text,
+                            _ => PartField::Other,
+                        })
+                    }
+                }
+                d.deserialize_identifier(V)
+            }
+        }
+
+        struct PartVisitor;
+        impl<'de> Visitor<'de> for PartVisitor {
+            type Value = CursorPart<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("cursor content part")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                // None = unseen, Some(None) = non-string, Some(Some(true)) = "text",
+                // Some(Some(false)) = other string type (tool_use / attachment, quiet drop).
+                let mut kind: Option<Option<bool>> = None;
+                let mut text: Option<Cow<'de, str>> = None;
+                while let Some(key) = map.next_key::<PartField>()? {
+                    match key {
+                        PartField::Type => match map.next_value::<OptStr<'de>>()?.0 {
+                            Some(s) if s == "text" => kind = Some(Some(true)),
+                            Some(_) => {
+                                kind = Some(Some(false));
+                                text = None;
+                            }
+                            None => {
+                                kind = Some(None);
+                                text = None;
+                            }
+                        },
+                        PartField::Text => {
+                            if matches!(kind, Some(None) | Some(Some(false))) {
+                                map.next_value::<IgnoredAny>()?;
+                            } else {
+                                text = map.next_value::<OptStr<'de>>()?.0;
+                            }
+                        }
+                        PartField::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                match kind {
+                    Some(Some(true)) => match text {
+                        Some(text) => Ok(CursorPart::Text(text)),
+                        None => Ok(CursorPart::Invalid),
+                    },
+                    Some(Some(false)) => Ok(CursorPart::Ignore),
+                    _ => Ok(CursorPart::Invalid),
+                }
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CursorPart::Invalid)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CursorPart::Invalid)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CursorPart::Invalid)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CursorPart::Invalid)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(CursorPart::Invalid)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CursorPart::Invalid)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CursorPart::Invalid)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(CursorPart::Invalid)
+            }
+        }
+        deserializer.deserialize_any(PartVisitor)
+    }
+}
+
+enum CursorContent<'de> {
+    InvalidShape,
+    Str(Cow<'de, str>),
+    Texts(Vec<Cow<'de, str>>),
+}
+
+impl<'de> Deserialize<'de> for CursorContent<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentVisitor;
+        impl<'de> Visitor<'de> for ContentVisitor {
+            type Value = CursorContent<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("cursor message content")
+            }
+
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(CursorContent::Str(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(CursorContent::Str(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(CursorContent::Str(Cow::Owned(v)))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut texts = Vec::new();
+                while let Some(part) = seq.next_element::<CursorPart<'de>>()? {
+                    match part {
+                        CursorPart::Ignore => {}
+                        CursorPart::Text(text) => texts.push(text),
+                        CursorPart::Invalid => {
+                            while seq.next_element::<IgnoredAny>()?.is_some() {}
+                            return Ok(CursorContent::InvalidShape);
+                        }
+                    }
+                }
+                Ok(CursorContent::Texts(texts))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CursorContent::InvalidShape)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CursorContent::InvalidShape)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CursorContent::InvalidShape)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CursorContent::InvalidShape)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CursorContent::InvalidShape)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CursorContent::InvalidShape)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(CursorContent::InvalidShape)
+            }
+        }
+        deserializer.deserialize_any(ContentVisitor)
+    }
+}
+
+struct CursorMessage<'de>(CursorContent<'de>);
+
+impl<'de> Deserialize<'de> for CursorMessage<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum MsgField {
+            Content,
+            Other,
+        }
+        impl<'de> Deserialize<'de> for MsgField {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl Visitor<'_> for V {
+                    type Value = MsgField;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("cursor message field")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(if v == "content" {
+                            MsgField::Content
+                        } else {
+                            MsgField::Other
+                        })
+                    }
+                }
+                d.deserialize_identifier(V)
+            }
+        }
+
+        struct MsgVisitor;
+        impl<'de> Visitor<'de> for MsgVisitor {
+            type Value = CursorMessage<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("cursor message object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut content = CursorContent::InvalidShape;
+                while let Some(key) = map.next_key::<MsgField>()? {
+                    match key {
+                        MsgField::Content => content = map.next_value::<CursorContent<'de>>()?,
+                        MsgField::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CursorMessage(content))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CursorMessage(CursorContent::InvalidShape))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CursorMessage(CursorContent::InvalidShape))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CursorMessage(CursorContent::InvalidShape))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CursorMessage(CursorContent::InvalidShape))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(CursorMessage(CursorContent::InvalidShape))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CursorMessage(CursorContent::InvalidShape))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CursorMessage(CursorContent::InvalidShape))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(CursorMessage(CursorContent::InvalidShape))
+            }
+        }
+        deserializer.deserialize_any(MsgVisitor)
+    }
+}
+
+struct CursorLine<'de> {
+    is_turn_ended: bool,
+    role: CursorRole,
+    timestamp: TimestampField<'de>,
+    content: CursorContent<'de>,
+}
+
+impl<'de> Deserialize<'de> for CursorLine<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum LineField {
+            Type,
+            Role,
+            Timestamp,
+            Message,
+            Other,
+        }
+        impl<'de> Deserialize<'de> for LineField {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl Visitor<'_> for V {
+                    type Value = LineField;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("cursor line field")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(match v {
+                            "type" => LineField::Type,
+                            "role" => LineField::Role,
+                            "timestamp" => LineField::Timestamp,
+                            "message" => LineField::Message,
+                            _ => LineField::Other,
+                        })
+                    }
+                }
+                d.deserialize_identifier(V)
+            }
+        }
+
+        struct LineVisitor;
+        impl<'de> Visitor<'de> for LineVisitor {
+            type Value = CursorLine<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("cursor record object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut is_turn_ended = false;
+                let mut role = CursorRole::MissingOrNonStr;
+                let mut timestamp = TimestampField::Absent;
+                let mut content = CursorContent::InvalidShape;
+                while let Some(key) = map.next_key::<LineField>()? {
+                    let skip_body = is_turn_ended
+                        || matches!(role, CursorRole::Assistant | CursorRole::Unknown);
+                    match key {
+                        LineField::Type => {
+                            if map.next_value::<OptStr<'de>>()?.0.as_deref() == Some("turn_ended") {
+                                is_turn_ended = true;
+                                content = CursorContent::InvalidShape;
+                            }
+                        }
+                        LineField::Role => {
+                            if is_turn_ended {
+                                map.next_value::<IgnoredAny>()?;
+                            } else {
+                                role = match map.next_value::<OptStr<'de>>()?.0.as_deref() {
+                                    Some("user") => CursorRole::User,
+                                    Some("assistant") => {
+                                        content = CursorContent::InvalidShape;
+                                        CursorRole::Assistant
+                                    }
+                                    Some(_) => {
+                                        content = CursorContent::InvalidShape;
+                                        CursorRole::Unknown
+                                    }
+                                    None => CursorRole::MissingOrNonStr,
+                                };
+                            }
+                        }
+                        LineField::Timestamp => {
+                            if skip_body {
+                                map.next_value::<IgnoredAny>()?;
+                            } else {
+                                timestamp = map.next_value::<TimestampField<'de>>()?;
+                            }
+                        }
+                        LineField::Message => {
+                            if skip_body {
+                                map.next_value::<IgnoredAny>()?;
+                            } else {
+                                content = map.next_value::<CursorMessage<'de>>()?.0;
+                            }
+                        }
+                        LineField::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CursorLine {
+                    is_turn_ended,
+                    role,
+                    timestamp,
+                    content,
+                })
+            }
+        }
+        deserializer.deserialize_map(LineVisitor)
+    }
+}
+
+enum CursorPromptOutcome {
+    Prompt(CursorPrompt),
+    SkipQuiet,
+    UnknownRole,
+    UnknownShape,
+}
+
+/// Typed prompt from one Cursor JSONL record, or quiet skip / exact skip bucket.
+/// Strip injected context before secret/empty. The `<timestamp>` prefix is never
+/// part of the stored text (only `<user_query>` is kept).
+fn cursor_prompt(entry: &CursorLine<'_>) -> CursorPromptOutcome {
+    // Control records: {"type":"turn_ended",…} — quiet skip (CursorDump).
+    if entry.is_turn_ended {
+        return CursorPromptOutcome::SkipQuiet;
+    }
+    match entry.role {
+        CursorRole::User => {}
+        CursorRole::Assistant => return CursorPromptOutcome::SkipQuiet,
+        CursorRole::Unknown => return CursorPromptOutcome::UnknownRole,
+        CursorRole::MissingOrNonStr => return CursorPromptOutcome::UnknownShape,
+    }
+    let joined: Cow<'_, str> = match &entry.content {
+        CursorContent::InvalidShape => return CursorPromptOutcome::UnknownShape,
+        CursorContent::Str(s) => Cow::Borrowed(s.as_ref()),
+        CursorContent::Texts(texts) => match texts.as_slice() {
+            [] => Cow::Borrowed(""),
+            [one] => Cow::Borrowed(one.as_ref()),
+            many => Cow::Owned(many.join("\n")),
+        },
+    };
     // Tag parse before stripping to user_query; malformed tags fall back (not an error).
     let tagged = cursor_tagged_time(&joined);
     // Strip to <user_query> before secret/empty (no tag => harness context only).
     let Some(query) = cursor_user_query(&joined) else {
-        return Ok(None);
+        return CursorPromptOutcome::SkipQuiet;
     };
     if cursor_injected_query(&query) {
-        return Ok(None);
+        return CursorPromptOutcome::SkipQuiet;
     }
     let text = query.trim();
     if text.is_empty() {
-        return Ok(None);
+        return CursorPromptOutcome::SkipQuiet;
     }
-    Ok(Some(CursorPrompt {
+    CursorPromptOutcome::Prompt(CursorPrompt {
         text: clean(cut(text, MAX_TEXT)),
         own_at: tagged,
-    }))
+    })
 }
 
 /// Ingest lines for one Cursor agent-transcript JSONL.
@@ -283,7 +709,7 @@ fn cursor_lines(
     file_mtime: OffsetDateTime,
     file_birth: Option<OffsetDateTime>,
     now: OffsetDateTime,
-) -> (Vec<String>, usize, SkipCounts) {
+) -> (Vec<Line>, usize, SkipCounts) {
     let since = now - time::Duration::days(DAYS);
     let (mut secret, mut skip) = (0, SkipCounts::default());
     let mut prompts: Vec<(CursorPrompt, bool)> = Vec::new();
@@ -291,16 +717,16 @@ fn cursor_lines(
         if raw.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
-        let Ok(entry) = serde_json::from_slice::<Value>(raw) else {
+        let Ok(entry) = serde_json::from_slice::<CursorLine<'_>>(raw) else {
             skip.unknown_shape += 1;
             continue;
         };
         match cursor_prompt(&entry) {
-            Ok(Some(mut prompt)) => {
+            CursorPromptOutcome::Prompt(mut prompt) => {
                 let mut bad_time = false;
-                match entry.get("timestamp") {
-                    None => {}
-                    Some(Value::String(s)) => match OffsetDateTime::parse(s, &Rfc3339) {
+                match &entry.timestamp {
+                    TimestampField::Absent => {}
+                    TimestampField::Str(s) => match OffsetDateTime::parse(s, &Rfc3339) {
                         Ok(at) => {
                             if prompt.own_at.is_none() {
                                 prompt.own_at = Some(at);
@@ -308,16 +734,13 @@ fn cursor_lines(
                         }
                         Err(_) => bad_time = true,
                     },
-                    Some(_) => bad_time = true,
+                    TimestampField::InvalidType => bad_time = true,
                 }
                 prompts.push((prompt, bad_time));
             }
-            Ok(None) => continue,
-            Err(()) => match entry.get("role").and_then(Value::as_str) {
-                Some("user") | None => skip.unknown_shape += 1,
-                Some("assistant") => skip.unknown_shape += 1,
-                Some(_) => skip.unknown_role += 1,
-            },
+            CursorPromptOutcome::SkipQuiet => continue,
+            CursorPromptOutcome::UnknownRole => skip.unknown_role += 1,
+            CursorPromptOutcome::UnknownShape => skip.unknown_shape += 1,
         }
     }
 
@@ -333,6 +756,7 @@ fn cursor_lines(
     let mut lines = Vec::new();
     let mut prompt_n: u64 = 0;
     let mut last_parsed: Option<OffsetDateTime> = None;
+    let locator = (!locator.is_empty()).then_some(locator);
     for (prompt, bad_time) in prompts {
         prompt_n += 1;
         if bad_time {
@@ -356,19 +780,19 @@ fn cursor_lines(
         if at <= since || at > now {
             continue;
         }
-        if looks_secret(&prompt.text) {
-            secret += 1;
-            continue;
-        }
         let raw_ref = format!("{session_id}:{prompt_n}");
-        let captured = rfc3339(at.to_offset(UtcOffset::UTC));
-        lines.push(ingest_line(
-            "cursor",
-            &prompt.text,
-            cut(&raw_ref, 200),
+        let captured = utc_second(at);
+        match Line::with_captured(
+            Feeder::Cursor,
+            Zeroizing::new(prompt.text),
+            Some(cut(&raw_ref, 200)),
             locator,
-            Some(&captured),
-        ));
+            Some(captured),
+        ) {
+            Ok(line) => lines.push(line),
+            Err(reject) if reject.code == "secret_detected" => secret += 1,
+            Err(_) => {}
+        }
     }
     (lines, secret, skip)
 }
@@ -512,7 +936,8 @@ impl Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feed::test_support::{HOME_ENV, now, texts};
+    use crate::feed::rfc3339;
+    use crate::feed::test_support::{HOME_ENV, captured_rfc3339, now, refs, texts};
 
     fn cursor_user_line(query: &str) -> String {
         let text = format!("<user_query>{query}</user_query>");
@@ -549,16 +974,17 @@ mod tests {
         );
         assert_eq!(secret, 1);
         assert_eq!(skip.total(), 0, "{skip:?}");
-        let first: Value = serde_json::from_str(&lines[0]).unwrap();
-        assert_eq!(first["feeder"], "cursor");
-        assert_eq!(first["ref"], format!("{session}:1"));
-        assert_eq!(first["locator"], "widgets");
-        assert_eq!(first["captured"], "2026-10-14T09:00:00Z");
-        assert!(!first["text"].as_str().unwrap().contains("<timestamp>"));
-        assert!(!first["text"].as_str().unwrap().contains("Wednesday"));
+        assert_eq!(lines[0].feeder(), Feeder::Cursor);
+        assert_eq!(lines[0].reference(), Some(format!("{session}:1").as_str()));
+        assert_eq!(lines[0].locator(), Some("widgets"));
+        assert_eq!(
+            rfc3339(lines[0].captured().unwrap()),
+            "2026-10-14T09:00:00Z"
+        );
+        assert!(!lines[0].text().contains("<timestamp>"));
+        assert!(!lines[0].text().contains("Wednesday"));
         for line in &lines {
-            let v: Value = serde_json::from_str(line).unwrap();
-            let r = v["ref"].as_str().unwrap();
+            let r = line.reference().unwrap();
             assert!(!r.contains("Fix"), "{r}");
             assert!(!r.contains("flaky"), "{r}");
             assert!(!r.contains("PR"), "{r}");
@@ -618,17 +1044,6 @@ mod tests {
         .join("\n");
         let (a, _, _) = cursor_lines(first.as_bytes(), session, "app", now(), None, now());
         let (b, _, _) = cursor_lines(resumed.as_bytes(), session, "app", now(), None, now());
-        let refs = |lines: &[String]| -> Vec<String> {
-            lines
-                .iter()
-                .map(|l| {
-                    serde_json::from_str::<Value>(l).unwrap()["ref"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect()
-        };
         assert_eq!(refs(&a), [format!("{session}:1"), format!("{session}:2")]);
         assert_eq!(
             refs(&b),
@@ -781,21 +1196,12 @@ mod tests {
         let (lines, secret, skip) = cursor_lines(file.as_bytes(), session, "p", now(), None, now());
         assert_eq!(texts(&lines), ["first", "second"]);
         assert_eq!((secret, skip.total()), (0, 0));
-        let times: Vec<_> = lines
-            .iter()
-            .map(|l| {
-                serde_json::from_str::<Value>(l).unwrap()["captured"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
-        assert_eq!(times, ["2026-10-14T10:00:00Z", "2026-10-14T10:00:00Z"]);
+        assert_eq!(
+            captured_rfc3339(&lines),
+            ["2026-10-14T10:00:00Z", "2026-10-14T10:00:00Z"]
+        );
         for line in &lines {
-            let text = serde_json::from_str::<Value>(line).unwrap()["text"]
-                .as_str()
-                .unwrap()
-                .to_owned();
+            let text = line.text();
             assert!(!text.contains("timestamp"), "{text}");
             assert!(!text.contains("not a real"), "{text}");
         }
@@ -821,17 +1227,8 @@ mod tests {
             texts(&lines),
             ["early", "mid", "after-mid", "late", "after-late"]
         );
-        let times: Vec<_> = lines
-            .iter()
-            .map(|l| {
-                serde_json::from_str::<Value>(l).unwrap()["captured"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
         assert_eq!(
-            times,
+            captured_rfc3339(&lines),
             [
                 "2026-10-14T09:00:00Z",
                 "2026-10-14T09:00:00Z",
@@ -840,17 +1237,8 @@ mod tests {
                 "2026-10-14T11:00:00Z",
             ]
         );
-        let refs: Vec<_> = lines
-            .iter()
-            .map(|l| {
-                serde_json::from_str::<Value>(l).unwrap()["ref"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
         assert_eq!(
-            refs,
+            refs(&lines),
             [
                 format!("{session}:1"),
                 format!("{session}:2"),
@@ -898,10 +1286,7 @@ mod tests {
         assert_eq!(secret, 0);
         assert_eq!(skip.total(), 0);
         assert_eq!(texts(&lines), std::slice::from_ref(&query));
-        let captured = serde_json::from_str::<Value>(&lines[0]).unwrap()["captured"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let captured = rfc3339(lines[0].captured().unwrap());
         assert_eq!(
             captured, "2026-10-14T12:00:00Z",
             "must use mtime, not quoted tag"
@@ -918,10 +1303,7 @@ mod tests {
             cursor_lines(with_prefix.as_bytes(), session, "p", mtime, None, now());
         assert_eq!(skip.total(), 0);
         assert_eq!(texts(&lines), [query]);
-        let captured = serde_json::from_str::<Value>(&lines[0]).unwrap()["captured"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let captured = rfc3339(lines[0].captured().unwrap());
         assert_eq!(captured, "2026-10-14T10:00:00Z");
         assert!(texts(&lines)[0].contains(quoted));
     }
@@ -942,27 +1324,15 @@ mod tests {
         assert_eq!(secret, 0);
         assert_eq!(texts(&lines), ["tagged", "after"], "{lines:?}");
         assert_eq!(skip.old_session, 1, "{skip:?}");
-        let times: Vec<_> = lines
-            .iter()
-            .map(|l| {
-                serde_json::from_str::<Value>(l).unwrap()["captured"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
-        assert_eq!(times, ["2026-10-14T09:00:00Z", "2026-10-14T09:00:00Z"]);
+        assert_eq!(
+            captured_rfc3339(&lines),
+            ["2026-10-14T09:00:00Z", "2026-10-14T09:00:00Z"]
+        );
         // Refs still count the skipped leading prompt.
-        let refs: Vec<_> = lines
-            .iter()
-            .map(|l| {
-                serde_json::from_str::<Value>(l).unwrap()["ref"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
-        assert_eq!(refs, [format!("{session}:2"), format!("{session}:3")]);
+        assert_eq!(
+            refs(&lines),
+            [format!("{session}:2"), format!("{session}:3")]
+        );
 
         // Young birth: leading run kept with first-parsed carry.
         let young = OffsetDateTime::parse("2026-10-10T00:00:00Z", &Rfc3339).unwrap();
@@ -970,22 +1340,89 @@ mod tests {
             cursor_lines(file.as_bytes(), session, "p", now(), Some(young), now());
         assert_eq!(skip.old_session, 0, "{skip:?}");
         assert_eq!(texts(&lines), ["early", "tagged", "after"]);
-        let times: Vec<_> = lines
-            .iter()
-            .map(|l| {
-                serde_json::from_str::<Value>(l).unwrap()["captured"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
         assert_eq!(
-            times,
+            captured_rfc3339(&lines),
             [
                 "2026-10-14T09:00:00Z",
                 "2026-10-14T09:00:00Z",
                 "2026-10-14T09:00:00Z",
             ]
+        );
+    }
+
+    #[test]
+    fn streaming_parser_handles_giant_assistant_tool_use_and_exact_skip_counts() {
+        let session = "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd";
+        let blob = "z".repeat(300 * 1024);
+        let file = [
+            // Prompt 1 with harness timestamp.
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Wednesday, Oct 14, 2026, 9:00 AM (UTC+0)</timestamp>\n<user_query>first cursor prompt</user_query>"}]}}"#.to_owned(),
+            // Giant 300 KiB assistant line (role before message).
+            format!(
+                r#"{{"role":"assistant","message":{{"content":[{{"type":"text","text":"{blob}"}},{{"type":"tool_use","name":"Read","input":{{"blob":"{blob}"}}}}]}}}}"#
+            ),
+            // Giant 300 KiB assistant line (message before role).
+            format!(
+                r#"{{"message":{{"content":[{{"type":"text","text":"{blob}"}},{{"type":"tool_use","name":"Shell","input":{{"blob":"{blob}"}}}}]}},"role":"assistant"}}"#
+            ),
+            // Giant turn_ended control record — quiet skip.
+            format!(r#"{{"type":"turn_ended","status":"success","trace":"{blob}"}}"#),
+            // User prompt with giant tool_use attachment alongside real text (prompt 2).
+            format!(
+                r#"{{"role":"user","message":{{"content":[{{"type":"tool_use","name":"Attach","input":{{"blob":"{blob}"}}}},{{"type":"text","text":"<user_query>with tool attachment</user_query>"}}]}}}}"#
+            ),
+            // 1x unknown_role
+            r#"{"role":"system","message":{"content":[{"type":"text","text":"x"}]}}"#.to_owned(),
+            // 3x unknown_shape: non-object, bad content, bad part
+            "[1,2,3]".to_owned(),
+            r#"{"role":"user","message":{"content":false}}"#.to_owned(),
+            r#"{"role":"user","message":{"content":[{"type":"text"}]}}"#.to_owned(),
+            // 2x bad_timestamp: null timestamp (prompt 3) and invalid string timestamp (prompt 4)
+            r#"{"timestamp":null,"role":"user","message":{"content":[{"type":"text","text":"<user_query>null ts</user_query>"}]}}"#.to_owned(),
+            r#"{"timestamp":"nope","role":"user","message":{"content":[{"type":"text","text":"<user_query>bad ts</user_query>"}]}}"#.to_owned(),
+            // 1x secret (prompt 5)
+            cursor_user_line("use sk-ant-abc123"),
+            // Final prompt (prompt 6)
+            cursor_user_line("final cursor prompt"),
+        ]
+        .join("\n");
+        let (lines, secret, skip) =
+            cursor_lines(file.as_bytes(), session, "widgets", now(), None, now());
+        assert_eq!(
+            texts(&lines),
+            [
+                "first cursor prompt",
+                "with tool attachment",
+                "final cursor prompt",
+            ]
+        );
+        assert_eq!(
+            refs(&lines),
+            [
+                format!("{session}:1"),
+                format!("{session}:2"),
+                format!("{session}:6"),
+            ]
+        );
+        assert_eq!(
+            captured_rfc3339(&lines),
+            [
+                "2026-10-14T09:00:00Z",
+                "2026-10-14T09:00:00Z",
+                "2026-10-14T09:00:00Z",
+            ]
+        );
+        assert_eq!(secret, 1);
+        assert_eq!(
+            skip,
+            SkipCounts {
+                unknown_outer: 0,
+                unknown_payload: 0,
+                unknown_role: 1,
+                unknown_shape: 3,
+                bad_timestamp: 2,
+                old_session: 0,
+            }
         );
     }
 }

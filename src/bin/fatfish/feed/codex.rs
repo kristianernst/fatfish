@@ -1,15 +1,18 @@
 //! `fatfish feed-codex`: Codex CLI rollout feeder.
 
+use std::borrow::Cow;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use fatfish::engine::looks_secret;
+use fatfish::engine::Line;
 use fatfish::ids::Feeder;
-use serde_json::Value;
-use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use zeroize::Zeroizing;
 
-use super::{DAYS, MAX_TEXT, SkipCounts, clean, cut, home, ingest_line, rfc3339};
+use super::{DAYS, MAX_TEXT, NonNull, OptStr, SkipCounts, clean, cut, home, utc_second};
 use crate::{Cli, Fail};
 
 /// Known Codex rollout outer `type` values. Anything else is an unknown shape.
@@ -60,66 +63,491 @@ fn strip_codex_prefix(text: &str) -> &str {
     }
 }
 
-/// User prompt text from one Codex response_item payload, or None to skip
-/// quietly (injected / empty / non-user). Err means unknown shape to count.
-fn codex_prompt(payload: &Value) -> Result<Option<String>, ()> {
-    let Some(kind) = payload.get("type").and_then(Value::as_str) else {
-        return Err(());
+enum OuterKind {
+    Missing,
+    InvalidType,
+    ResponseItem,
+    KnownOther,
+    Unknown,
+}
+
+enum PayloadKind {
+    MissingOrNonStr,
+    Message,
+    KnownSkip,
+    Unknown,
+}
+
+enum RoleKind {
+    MissingOrNonStr,
+    User,
+    KnownSkip,
+    Unknown,
+}
+
+enum CodexPart<'de> {
+    Invalid,
+    Ignore,
+    InputText(Cow<'de, str>),
+}
+
+impl<'de> Deserialize<'de> for CodexPart<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum PartField {
+            Type,
+            Text,
+            Other,
+        }
+        impl<'de> Deserialize<'de> for PartField {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl Visitor<'_> for V {
+                    type Value = PartField;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("content part field")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(match v {
+                            "type" => PartField::Type,
+                            "text" => PartField::Text,
+                            _ => PartField::Other,
+                        })
+                    }
+                }
+                d.deserialize_identifier(V)
+            }
+        }
+
+        struct PartVisitor;
+        impl<'de> Visitor<'de> for PartVisitor {
+            type Value = CodexPart<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("content part object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                // None = unseen, Some(None) = non-string, Some(Some(true)) = input_text,
+                // Some(Some(false)) = other string type (quiet drop).
+                let mut kind: Option<Option<bool>> = None;
+                let mut text: Option<Cow<'de, str>> = None;
+                while let Some(key) = map.next_key::<PartField>()? {
+                    match key {
+                        PartField::Type => match map.next_value::<OptStr<'de>>()?.0 {
+                            Some(s) if s == "input_text" => kind = Some(Some(true)),
+                            Some(_) => {
+                                kind = Some(Some(false));
+                                text = None;
+                            }
+                            None => {
+                                kind = Some(None);
+                                text = None;
+                            }
+                        },
+                        PartField::Text => {
+                            if matches!(kind, Some(None) | Some(Some(false))) {
+                                map.next_value::<IgnoredAny>()?;
+                            } else {
+                                text = map.next_value::<OptStr<'de>>()?.0;
+                            }
+                        }
+                        PartField::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                match kind {
+                    Some(Some(true)) => match text {
+                        Some(text) => Ok(CodexPart::InputText(text)),
+                        None => Ok(CodexPart::Invalid),
+                    },
+                    Some(Some(false)) => Ok(CodexPart::Ignore),
+                    _ => Ok(CodexPart::Invalid),
+                }
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CodexPart::Invalid)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CodexPart::Invalid)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CodexPart::Invalid)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CodexPart::Invalid)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(CodexPart::Invalid)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CodexPart::Invalid)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CodexPart::Invalid)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(CodexPart::Invalid)
+            }
+        }
+        deserializer.deserialize_any(PartVisitor)
+    }
+}
+
+enum CodexContent<'de> {
+    Missing,
+    InvalidShape,
+    Texts(Vec<Cow<'de, str>>),
+}
+
+impl<'de> Deserialize<'de> for CodexContent<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentVisitor;
+        impl<'de> Visitor<'de> for ContentVisitor {
+            type Value = CodexContent<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("message content array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut texts = Vec::new();
+                while let Some(part) = seq.next_element::<CodexPart<'de>>()? {
+                    match part {
+                        CodexPart::Ignore => {}
+                        CodexPart::Invalid => {
+                            while seq.next_element::<IgnoredAny>()?.is_some() {}
+                            return Ok(CodexContent::InvalidShape);
+                        }
+                        CodexPart::InputText(text) => {
+                            if injected_context(&text) {
+                                continue;
+                            }
+                            match text {
+                                Cow::Borrowed(s) => {
+                                    let stripped = strip_codex_prefix(s);
+                                    if !stripped.is_empty() {
+                                        texts.push(Cow::Borrowed(stripped));
+                                    }
+                                }
+                                Cow::Owned(s) => {
+                                    let stripped = strip_codex_prefix(&s);
+                                    if !stripped.is_empty() {
+                                        texts.push(Cow::Owned(stripped.to_owned()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(CodexContent::Texts(texts))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CodexContent::InvalidShape)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CodexContent::InvalidShape)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CodexContent::InvalidShape)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CodexContent::InvalidShape)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(CodexContent::InvalidShape)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CodexContent::InvalidShape)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CodexContent::InvalidShape)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(CodexContent::InvalidShape)
+            }
+        }
+        deserializer.deserialize_any(ContentVisitor)
+    }
+}
+
+enum CodexPayload<'de> {
+    NotObject,
+    Object {
+        kind: PayloadKind,
+        role: RoleKind,
+        content: CodexContent<'de>,
+    },
+}
+
+impl<'de> Deserialize<'de> for CodexPayload<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum PayloadField {
+            Type,
+            Role,
+            Content,
+            Other,
+        }
+        impl<'de> Deserialize<'de> for PayloadField {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl Visitor<'_> for V {
+                    type Value = PayloadField;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("payload field")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(match v {
+                            "type" => PayloadField::Type,
+                            "role" => PayloadField::Role,
+                            "content" => PayloadField::Content,
+                            _ => PayloadField::Other,
+                        })
+                    }
+                }
+                d.deserialize_identifier(V)
+            }
+        }
+
+        struct PayloadVisitor;
+        impl<'de> Visitor<'de> for PayloadVisitor {
+            type Value = CodexPayload<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("response_item payload")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut kind = PayloadKind::MissingOrNonStr;
+                let mut role = RoleKind::MissingOrNonStr;
+                let mut content = CodexContent::Missing;
+                while let Some(key) = map.next_key::<PayloadField>()? {
+                    let skip_rest = matches!(kind, PayloadKind::KnownSkip | PayloadKind::Unknown);
+                    match key {
+                        PayloadField::Type => {
+                            kind = match map.next_value::<OptStr<'de>>()?.0.as_deref() {
+                                Some("message") => PayloadKind::Message,
+                                Some(
+                                    "reasoning"
+                                    | "function_call"
+                                    | "function_call_output"
+                                    | "custom_tool_call"
+                                    | "custom_tool_call_output"
+                                    | "agent_message"
+                                    | "web_search_call"
+                                    | "image_generation_call"
+                                    | "local_shell_call"
+                                    | "local_shell_call_output"
+                                    | "compaction",
+                                ) => PayloadKind::KnownSkip,
+                                Some(_) => PayloadKind::Unknown,
+                                None => PayloadKind::MissingOrNonStr,
+                            };
+                        }
+                        PayloadField::Role => {
+                            if skip_rest {
+                                map.next_value::<IgnoredAny>()?;
+                            } else {
+                                role = match map.next_value::<OptStr<'de>>()?.0.as_deref() {
+                                    Some("user") => RoleKind::User,
+                                    Some("assistant" | "developer" | "system" | "tool") => {
+                                        RoleKind::KnownSkip
+                                    }
+                                    Some(_) => RoleKind::Unknown,
+                                    None => RoleKind::MissingOrNonStr,
+                                };
+                            }
+                        }
+                        PayloadField::Content => {
+                            if skip_rest || matches!(role, RoleKind::KnownSkip | RoleKind::Unknown)
+                            {
+                                map.next_value::<IgnoredAny>()?;
+                            } else {
+                                content = map.next_value::<CodexContent<'de>>()?;
+                            }
+                        }
+                        PayloadField::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CodexPayload::Object {
+                    kind,
+                    role,
+                    content,
+                })
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CodexPayload::NotObject)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CodexPayload::NotObject)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CodexPayload::NotObject)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CodexPayload::NotObject)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(CodexPayload::NotObject)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CodexPayload::NotObject)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CodexPayload::NotObject)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(CodexPayload::NotObject)
+            }
+        }
+        deserializer.deserialize_any(PayloadVisitor)
+    }
+}
+
+struct CodexLine<'de> {
+    outer: OuterKind,
+    payload: Option<CodexPayload<'de>>,
+    timestamp: Option<Cow<'de, str>>,
+}
+
+impl<'de> Deserialize<'de> for CodexLine<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum OuterField {
+            Type,
+            Payload,
+            Timestamp,
+            Other,
+        }
+        impl<'de> Deserialize<'de> for OuterField {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl Visitor<'_> for V {
+                    type Value = OuterField;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("rollout field")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(match v {
+                            "type" => OuterField::Type,
+                            "payload" => OuterField::Payload,
+                            "timestamp" => OuterField::Timestamp,
+                            _ => OuterField::Other,
+                        })
+                    }
+                }
+                d.deserialize_identifier(V)
+            }
+        }
+
+        struct OuterVisitor;
+        impl<'de> Visitor<'de> for OuterVisitor {
+            type Value = CodexLine<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("rollout record object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut outer = OuterKind::Missing;
+                let mut payload = None;
+                let mut timestamp = None;
+                while let Some(key) = map.next_key::<OuterField>()? {
+                    let skip_non_response = matches!(
+                        outer,
+                        OuterKind::KnownOther | OuterKind::Unknown | OuterKind::InvalidType
+                    );
+                    match key {
+                        OuterField::Type => {
+                            outer = match map.next_value::<OptStr<'de>>()?.0.as_deref() {
+                                Some("response_item") => OuterKind::ResponseItem,
+                                Some(s) if CODEX_OUTER.contains(&s) => OuterKind::KnownOther,
+                                Some(_) => OuterKind::Unknown,
+                                None => OuterKind::InvalidType,
+                            };
+                        }
+                        OuterField::Payload => {
+                            if skip_non_response {
+                                map.next_value::<IgnoredAny>()?;
+                            } else {
+                                payload = Some(map.next_value::<CodexPayload<'de>>()?);
+                            }
+                        }
+                        OuterField::Timestamp => {
+                            if skip_non_response {
+                                map.next_value::<IgnoredAny>()?;
+                            } else {
+                                timestamp = map.next_value::<OptStr<'de>>()?.0;
+                            }
+                        }
+                        OuterField::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CodexLine {
+                    outer,
+                    payload,
+                    timestamp,
+                })
+            }
+        }
+        deserializer.deserialize_map(OuterVisitor)
+    }
+}
+
+enum CodexPromptOutcome {
+    Prompt(String),
+    SkipQuiet,
+    UnknownPayload,
+    UnknownRole,
+    UnknownShape,
+}
+
+/// Classify a `response_item` payload into a user prompt, quiet skip, or exact
+/// `SkipCounts` bucket without allocating a DOM tree.
+fn codex_prompt(payload: CodexPayload<'_>) -> CodexPromptOutcome {
+    let CodexPayload::Object {
+        kind,
+        role,
+        content,
+    } = payload
+    else {
+        return CodexPromptOutcome::UnknownShape;
     };
     match kind {
-        "message" => {}
-        // Known non-prompt response_item kinds: skip quietly.
-        "reasoning"
-        | "function_call"
-        | "function_call_output"
-        | "custom_tool_call"
-        | "custom_tool_call_output"
-        | "agent_message"
-        | "web_search_call"
-        | "image_generation_call"
-        | "local_shell_call"
-        | "local_shell_call_output"
-        | "compaction" => return Ok(None),
-        _ => return Err(()),
+        PayloadKind::Message => {}
+        PayloadKind::KnownSkip => return CodexPromptOutcome::SkipQuiet,
+        PayloadKind::Unknown => return CodexPromptOutcome::UnknownPayload,
+        PayloadKind::MissingOrNonStr => return CodexPromptOutcome::UnknownShape,
     }
-    let Some(role) = payload.get("role").and_then(Value::as_str) else {
-        return Err(());
-    };
     match role {
-        "user" => {}
-        "assistant" | "developer" | "system" | "tool" => return Ok(None),
-        _ => return Err(()),
+        RoleKind::User => {}
+        RoleKind::KnownSkip => return CodexPromptOutcome::SkipQuiet,
+        RoleKind::Unknown => return CodexPromptOutcome::UnknownRole,
+        RoleKind::MissingOrNonStr => return CodexPromptOutcome::UnknownShape,
     }
-    let Some(Value::Array(parts)) = payload.get("content") else {
-        return Err(());
+    let CodexContent::Texts(texts) = content else {
+        return CodexPromptOutcome::UnknownShape;
     };
-    let mut texts = Vec::new();
-    for part in parts {
-        let Some(ptype) = part.get("type").and_then(Value::as_str) else {
-            return Err(());
-        };
-        // Only input_text is a typed prompt part; images and other attachments drop.
-        if ptype != "input_text" {
-            continue;
-        }
-        let Some(text) = part.get("text").and_then(Value::as_str) else {
-            return Err(());
-        };
-        if injected_context(text) {
-            continue;
-        }
-        let text = strip_codex_prefix(text);
-        if !text.is_empty() {
-            texts.push(text);
-        }
-    }
-    let text = texts.join("\n");
-    let text = text.trim();
+    let joined: Cow<'_, str> = match texts.as_slice() {
+        [] => return CodexPromptOutcome::SkipQuiet,
+        [one] => Cow::Borrowed(one.as_ref()),
+        many => Cow::Owned(many.join("\n")),
+    };
+    let text = joined.trim();
     // Strip injected context before the empty check (and before secret skip).
     if text.is_empty() {
-        return Ok(None);
+        return CodexPromptOutcome::SkipQuiet;
     }
-    Ok(Some(clean(cut(text, MAX_TEXT))))
+    CodexPromptOutcome::Prompt(clean(cut(text, MAX_TEXT)))
 }
 
 /// Ingest lines for one Codex rollout. `thread_id` is SessionMeta.id, stable
@@ -142,54 +570,56 @@ fn codex_lines(
     thread_id: &str,
     locator: &str,
     now: OffsetDateTime,
-) -> (Vec<String>, usize, SkipCounts) {
+) -> (Vec<Line>, usize, SkipCounts) {
     let since = now - time::Duration::days(DAYS);
     let (mut lines, mut secret, mut skip) = (Vec::new(), 0, SkipCounts::default());
     let mut prompt_n: u64 = 0;
+    let locator = (!locator.is_empty()).then_some(locator);
     for raw in bytes.split(|b| *b == b'\n') {
         if raw.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
-        let Ok(entry) = serde_json::from_slice::<Value>(raw) else {
+        let Ok(entry) = serde_json::from_slice::<CodexLine<'_>>(raw) else {
             skip.unknown_shape += 1;
             continue;
         };
-        let Some(outer) = entry.get("type").and_then(Value::as_str) else {
-            skip.unknown_shape += 1;
-            continue;
-        };
-        if !CODEX_OUTER.contains(&outer) {
-            skip.unknown_outer += 1;
-            continue;
+        match entry.outer {
+            OuterKind::ResponseItem => {}
+            OuterKind::KnownOther => continue,
+            OuterKind::Unknown => {
+                skip.unknown_outer += 1;
+                continue;
+            }
+            OuterKind::Missing | OuterKind::InvalidType => {
+                skip.unknown_shape += 1;
+                continue;
+            }
         }
-        if outer != "response_item" {
-            continue;
-        }
-        let Some(payload) = entry.get("payload") else {
+        let Some(payload) = entry.payload else {
             skip.unknown_shape += 1;
             continue;
         };
         let text = match codex_prompt(payload) {
-            Ok(Some(text)) => text,
-            Ok(None) => continue,
-            Err(()) => {
-                // Distinguish unknown payload type vs role when we can.
-                match payload.get("type").and_then(Value::as_str) {
-                    Some("message") => match payload.get("role").and_then(Value::as_str) {
-                        Some("user") | None => skip.unknown_shape += 1,
-                        Some(_) => skip.unknown_role += 1,
-                    },
-                    Some(_) => skip.unknown_payload += 1,
-                    None => skip.unknown_shape += 1,
-                }
+            CodexPromptOutcome::Prompt(text) => text,
+            CodexPromptOutcome::SkipQuiet => continue,
+            CodexPromptOutcome::UnknownPayload => {
+                skip.unknown_payload += 1;
+                continue;
+            }
+            CodexPromptOutcome::UnknownRole => {
+                skip.unknown_role += 1;
+                continue;
+            }
+            CodexPromptOutcome::UnknownShape => {
+                skip.unknown_shape += 1;
                 continue;
             }
         };
         // Advance before time/secret filters so refs stay fixed as prompts age out.
         prompt_n += 1;
         let Some(at) = entry
-            .get("timestamp")
-            .and_then(Value::as_str)
+            .timestamp
+            .as_deref()
             .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
         else {
             skip.bad_timestamp += 1;
@@ -198,19 +628,19 @@ fn codex_lines(
         if at <= since || at > now {
             continue;
         }
-        if looks_secret(&text) {
-            secret += 1;
-            continue;
-        }
         let raw_ref = format!("{thread_id}:{prompt_n}");
-        let captured = rfc3339(at.to_offset(UtcOffset::UTC));
-        lines.push(ingest_line(
-            "codex",
-            &text,
-            cut(&raw_ref, 200),
+        let captured = utc_second(at);
+        match Line::with_captured(
+            Feeder::Codex,
+            Zeroizing::new(text),
+            Some(cut(&raw_ref, 200)),
             locator,
-            Some(&captured),
-        ));
+            Some(captured),
+        ) {
+            Ok(line) => lines.push(line),
+            Err(reject) if reject.code == "secret_detected" => secret += 1,
+            Err(_) => {}
+        }
     }
     (lines, secret, skip)
 }
@@ -227,32 +657,218 @@ fn codex_sessions_dir() -> Option<PathBuf> {
     Some(codex_home()?.join("sessions"))
 }
 
+struct CodexMetaPayload<'de> {
+    id_present: bool,
+    id: Option<Cow<'de, str>>,
+    session_id: Option<Cow<'de, str>>,
+    is_sub: bool,
+    cwd: Option<Cow<'de, str>>,
+}
+
+impl<'de> Deserialize<'de> for CodexMetaPayload<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum MetaPayloadField {
+            Id,
+            SessionId,
+            ParentThreadId,
+            Cwd,
+            Other,
+        }
+        impl<'de> Deserialize<'de> for MetaPayloadField {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl Visitor<'_> for V {
+                    type Value = MetaPayloadField;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("session_meta payload field")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(match v {
+                            "id" => MetaPayloadField::Id,
+                            "session_id" => MetaPayloadField::SessionId,
+                            "parent_thread_id" => MetaPayloadField::ParentThreadId,
+                            "cwd" => MetaPayloadField::Cwd,
+                            _ => MetaPayloadField::Other,
+                        })
+                    }
+                }
+                d.deserialize_identifier(V)
+            }
+        }
+
+        struct MetaPayloadVisitor;
+        impl<'de> Visitor<'de> for MetaPayloadVisitor {
+            type Value = CodexMetaPayload<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("session_meta payload object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = CodexMetaPayload {
+                    id_present: false,
+                    id: None,
+                    session_id: None,
+                    is_sub: false,
+                    cwd: None,
+                };
+                while let Some(key) = map.next_key::<MetaPayloadField>()? {
+                    match key {
+                        MetaPayloadField::Id => {
+                            out.id_present = true;
+                            out.id = map.next_value::<OptStr<'de>>()?.0;
+                        }
+                        MetaPayloadField::SessionId => {
+                            out.session_id = map.next_value::<OptStr<'de>>()?.0;
+                        }
+                        MetaPayloadField::ParentThreadId => {
+                            out.is_sub = map.next_value::<NonNull>()?.0;
+                        }
+                        MetaPayloadField::Cwd => {
+                            out.cwd = map.next_value::<OptStr<'de>>()?.0;
+                        }
+                        MetaPayloadField::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CodexMetaPayload {
+                    id_present: false,
+                    id: None,
+                    session_id: None,
+                    is_sub: false,
+                    cwd: None,
+                })
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                self.visit_bool(false)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                self.visit_bool(false)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                self.visit_bool(false)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                self.visit_bool(false)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                self.visit_bool(false)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                self.visit_bool(false)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                self.visit_bool(false)
+            }
+        }
+        deserializer.deserialize_any(MetaPayloadVisitor)
+    }
+}
+
+struct CodexMetaLine<'de> {
+    is_session_meta: bool,
+    payload: Option<CodexMetaPayload<'de>>,
+}
+
+impl<'de> Deserialize<'de> for CodexMetaLine<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum MetaLineField {
+            Type,
+            Payload,
+            Other,
+        }
+        impl<'de> Deserialize<'de> for MetaLineField {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl Visitor<'_> for V {
+                    type Value = MetaLineField;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("rollout line field")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(match v {
+                            "type" => MetaLineField::Type,
+                            "payload" => MetaLineField::Payload,
+                            _ => MetaLineField::Other,
+                        })
+                    }
+                }
+                d.deserialize_identifier(V)
+            }
+        }
+
+        struct MetaLineVisitor;
+        impl<'de> Visitor<'de> for MetaLineVisitor {
+            type Value = CodexMetaLine<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("rollout line object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut is_session_meta: Option<bool> = None;
+                let mut payload = None;
+                while let Some(key) = map.next_key::<MetaLineField>()? {
+                    match key {
+                        MetaLineField::Type => {
+                            let is_meta = map.next_value::<OptStr<'de>>()?.0.as_deref()
+                                == Some("session_meta");
+                            is_session_meta = Some(is_meta);
+                            if !is_meta {
+                                payload = None;
+                            }
+                        }
+                        MetaLineField::Payload => {
+                            if is_session_meta == Some(false) {
+                                map.next_value::<IgnoredAny>()?;
+                            } else {
+                                payload = Some(map.next_value::<CodexMetaPayload<'de>>()?);
+                            }
+                        }
+                        MetaLineField::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CodexMetaLine {
+                    is_session_meta: is_session_meta == Some(true),
+                    payload,
+                })
+            }
+        }
+        deserializer.deserialize_map(MetaLineVisitor)
+    }
+}
+
 /// Read session_meta from a rollout: thread id, optional parent_thread_id, cwd.
 fn codex_meta(bytes: &[u8]) -> Option<(String, bool, String)> {
     for raw in bytes.split(|b| *b == b'\n') {
-        let Ok(entry) = serde_json::from_slice::<Value>(raw) else {
+        let Ok(entry) = serde_json::from_slice::<CodexMetaLine<'_>>(raw) else {
             continue;
         };
-        if entry.get("type").and_then(Value::as_str) != Some("session_meta") {
+        if !entry.is_session_meta {
             continue;
         }
-        let payload = entry.get("payload")?;
-        let id = payload
-            .get("id")
-            .or_else(|| payload.get("session_id"))
-            .and_then(Value::as_str)?;
-        let sub = payload
-            .get("parent_thread_id")
-            .map(|v| !v.is_null())
-            .unwrap_or(false);
+        let payload = entry.payload?;
+        let id = if payload.id_present {
+            payload.id?
+        } else {
+            payload.session_id?
+        };
         let locator = payload
-            .get("cwd")
-            .and_then(Value::as_str)
+            .cwd
+            .as_deref()
             .and_then(|cwd| Path::new(cwd).file_name()?.to_str())
             .map(clean)
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "codex".into());
-        return Some((id.to_owned(), sub, locator));
+        return Some((id.into_owned(), payload.is_sub, locator));
     }
     None
 }
@@ -348,7 +964,8 @@ impl Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feed::test_support::{HOME_ENV, now, texts};
+    use crate::feed::rfc3339;
+    use crate::feed::test_support::{HOME_ENV, now, refs, texts};
 
     fn codex_user(text: &str) -> String {
         format!(
@@ -398,15 +1015,16 @@ mod tests {
         );
         assert_eq!(secret, 1);
         assert_eq!(skip.total(), 0);
-        let first: Value = serde_json::from_str(&lines[0]).unwrap();
-        assert_eq!(first["feeder"], "codex");
-        assert_eq!(first["ref"], format!("{thread}:1"));
-        assert_eq!(first["locator"], "widgets");
-        assert_eq!(first["captured"], "2026-10-14T09:00:00Z");
+        assert_eq!(lines[0].feeder(), Feeder::Codex);
+        assert_eq!(lines[0].reference(), Some(format!("{thread}:1").as_str()));
+        assert_eq!(lines[0].locator(), Some("widgets"));
+        assert_eq!(
+            rfc3339(lines[0].captured().unwrap()),
+            "2026-10-14T09:00:00Z"
+        );
         // Ref never holds prompt text.
         for line in &lines {
-            let v: Value = serde_json::from_str(line).unwrap();
-            let r = v["ref"].as_str().unwrap();
+            let r = line.reference().unwrap();
             assert!(!r.contains("Fix"), "{r}");
             assert!(!r.contains("Ship"), "{r}");
             assert!(!r.contains("flaky"), "{r}");
@@ -468,17 +1086,6 @@ mod tests {
         .join("\n");
         let (a, _, _) = codex_lines(first.as_bytes(), thread, "app", now());
         let (b, _, _) = codex_lines(resumed.as_bytes(), thread, "app", now());
-        let refs = |lines: &[String]| -> Vec<String> {
-            lines
-                .iter()
-                .map(|l| {
-                    serde_json::from_str::<Value>(l).unwrap()["ref"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect()
-        };
         assert_eq!(refs(&a), [format!("{thread}:1"), format!("{thread}:2")]);
         assert_eq!(
             refs(&b),
@@ -591,9 +1198,8 @@ mod tests {
         let (lines, secret, skip) = codex_lines(file.as_bytes(), thread, "codex", now());
         assert_eq!(texts(&lines), ["preview prompt"]);
         assert_eq!((secret, skip.total()), (0, 0));
-        let first: Value = serde_json::from_str(&lines[0]).unwrap();
-        assert_eq!(first["ref"], format!("{thread}:1"));
-        assert!(!first["ref"].as_str().unwrap().contains("preview"));
+        assert_eq!(lines[0].reference(), Some(format!("{thread}:1").as_str()));
+        assert!(!lines[0].reference().unwrap().contains("preview"));
     }
 
     #[test]
@@ -695,5 +1301,67 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&tmp);
         let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn streaming_parser_handles_giant_tool_outputs_and_exact_skip_counts() {
+        let thread = "abababab-abab-4bab-8bab-abababababab";
+        let blob = "y".repeat(300 * 1024);
+        let file = [
+            codex_meta_line(thread, None, "/home/k/src/widgets"),
+            codex_user(r#""first real prompt""#),
+            // Giant 300 KiB function_call_output — quiet skip.
+            format!(
+                r#"{{"timestamp":"2026-10-14T09:01:00Z","type":"response_item","payload":{{"type":"function_call_output","call_id":"c1","output":"{blob}"}}}}"#
+            ),
+            // Giant 300 KiB reasoning — quiet skip.
+            format!(
+                r#"{{"timestamp":"2026-10-14T09:01:10Z","type":"response_item","payload":{{"type":"reasoning","encrypted_content":"{blob}","summary":[{{"type":"summary_text","text":"{blob}"}}]}}}}"#
+            ),
+            // Giant 300 KiB assistant message (and reversed key order content-before-role) — quiet skip.
+            format!(
+                r#"{{"timestamp":"2026-10-14T09:01:20Z","type":"response_item","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"{blob}"}}]}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"2026-10-14T09:01:25Z","type":"response_item","payload":{{"content":[{{"type":"output_text","text":"{blob}"}}],"role":"assistant","type":"message"}}}}"#
+            ),
+            // Giant 300 KiB event_msg — quiet skip.
+            format!(
+                r#"{{"timestamp":"2026-10-14T09:01:30Z","type":"event_msg","payload":{{"type":"agent_reasoning","blob":"{blob}"}}}}"#
+            ),
+            // Exact SkipCounts cases:
+            // 1x unknown_outer
+            r#"{"timestamp":"2026-10-14T09:02:00Z","type":"future_outer","payload":{"x":1}}"#.to_owned(),
+            // 1x unknown_payload
+            r#"{"timestamp":"2026-10-14T09:02:01Z","type":"response_item","payload":{"type":"future_payload"}}"#.to_owned(),
+            // 1x unknown_role (even when content precedes role with non-array shape!)
+            r#"{"timestamp":"2026-10-14T09:02:02Z","type":"response_item","payload":{"content":"bad","role":"alien","type":"message"}}"#.to_owned(),
+            // 3x unknown_shape: bad content, missing part text, invalid JSON
+            r#"{"timestamp":"2026-10-14T09:02:03Z","type":"response_item","payload":{"type":"message","role":"user","content":123}}"#.to_owned(),
+            r#"{"timestamp":"2026-10-14T09:02:04Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text"}]}}"#.to_owned(),
+            "{broken-json".to_owned(),
+            // 1x bad_timestamp (still advances prompt_n to 2!)
+            r#"{"timestamp":"bad","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"bad ts prompt"}]}}"#.to_owned(),
+            // 1x secret (advances prompt_n to 3!)
+            codex_user(r#""token sk-ant-abc123""#),
+            // Final prompt (prompt_n = 4)
+            codex_user(r#""second real prompt""#),
+        ]
+        .join("\n");
+        let (lines, secret, skip) = codex_lines(file.as_bytes(), thread, "widgets", now());
+        assert_eq!(texts(&lines), ["first real prompt", "second real prompt"]);
+        assert_eq!(refs(&lines), [format!("{thread}:1"), format!("{thread}:4")]);
+        assert_eq!(secret, 1);
+        assert_eq!(
+            skip,
+            SkipCounts {
+                unknown_outer: 1,
+                unknown_payload: 1,
+                unknown_role: 1,
+                unknown_shape: 3,
+                bad_timestamp: 1,
+                old_session: 0,
+            }
+        );
     }
 }

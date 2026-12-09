@@ -9,35 +9,51 @@ mod codex;
 mod cursor;
 mod shell;
 
+use std::borrow::Cow;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish::clock::MonotonicClock;
-use fatfish::engine::{Engine, Status};
+use fatfish::engine::{Engine, Line, Status};
 use fatfish::ids::Feeder;
-use serde::Serialize;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 use crate::{Cli, Fail};
 
 const DAYS: i64 = 30;
-/// Lines per ingest call: 100 texts of at most 32 KiB stay under its 8 MiB cap.
-const CHUNK: usize = 100;
+/// Lines per ingest call: up to 500 lines and 7 MiB stay safely under the engine's
+/// 500-line / 8 MiB batch cap while minimizing transaction and consent overhead.
+const MAX_CHUNK_LINES: usize = 500;
+const MAX_CHUNK_BYTES: usize = 7 * 1024 * 1024;
 const MAX_TEXT: usize = 32 * 1024;
 
+fn utc_second(at: OffsetDateTime) -> OffsetDateTime {
+    let utc = at.to_offset(UtcOffset::UTC);
+    utc.replace_nanosecond(0).unwrap_or(utc)
+}
+
 fn rfc3339(at: OffsetDateTime) -> String {
-    at.replace_nanosecond(0)
-        .ok()
-        .and_then(|at| at.format(&Rfc3339).ok())
-        .unwrap_or_default()
+    utc_second(at).format(&Rfc3339).unwrap_or_default()
 }
 
 /// Drop C0 controls but tab and newline, as feed-git does for a message.
 fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || *c == '\t' || *c == '\n')
-        .collect()
+    if text
+        .bytes()
+        .all(|b| (0x20..=0x7e).contains(&b) || b == b'\t' || b == b'\n')
+    {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if !c.is_control() || c == '\t' || c == '\n' {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn cut(text: &str, max: usize) -> &str {
@@ -52,33 +68,181 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-fn ingest_line(
-    feeder: &str,
-    text: &str,
-    reference: &str,
-    locator: &str,
-    captured: Option<&str>,
-) -> String {
-    #[derive(Serialize)]
-    struct IngestLine<'a> {
-        v: u8,
-        feeder: &'a str,
-        text: &'a str,
-        #[serde(rename = "ref")]
-        reference: &'a str,
-        locator: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        captured: Option<&'a str>,
+/// Deserializes a JSON string as `Some(Cow<'de, str>)` (borrowing directly from
+/// the input slice when unescaped) and skips any other JSON value (`null`, bool,
+/// number, array, object) as `None` with zero heap allocations.
+struct OptStr<'de>(Option<Cow<'de, str>>);
+
+impl<'de> Deserialize<'de> for OptStr<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OptStrVisitor;
+        impl<'de> Visitor<'de> for OptStrVisitor {
+            type Value = OptStr<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Borrowed(v))))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v.to_owned()))))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v))))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+        }
+        deserializer.deserialize_any(OptStrVisitor)
     }
-    serde_json::to_string(&IngestLine {
-        v: 1,
-        feeder,
-        text,
-        reference,
-        locator,
-        captured,
-    })
-    .unwrap_or_default()
+}
+
+/// Deserializes a JSON boolean and skips any non-boolean JSON value as `false`
+/// with zero heap allocations (matching `Value::as_bool().unwrap_or(false)`).
+struct OptBool(bool);
+
+impl<'de> Deserialize<'de> for OptBool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OptBoolVisitor;
+        impl<'de> Visitor<'de> for OptBoolVisitor {
+            type Value = OptBool;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(OptBool(v))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptBool(false))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptBool(false))
+            }
+        }
+        deserializer.deserialize_any(OptBoolVisitor)
+    }
+}
+
+/// Deserializes JSON `null` as `false` and skips any non-null JSON value as `true`
+/// with zero heap allocations (matching `!value.is_null()`).
+struct NonNull(bool);
+
+impl<'de> Deserialize<'de> for NonNull {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NonNullVisitor;
+        impl<'de> Visitor<'de> for NonNullVisitor {
+            type Value = NonNull;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(NonNull(false))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(NonNull(false))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(NonNull(true))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(NonNull(true))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(NonNull(true))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(NonNull(true))
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(NonNull(true))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(NonNull(true))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(NonNull(true))
+            }
+        }
+        deserializer.deserialize_any(NonNullVisitor)
+    }
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -179,7 +343,7 @@ impl Cli {
         not_found: &str,
         wait: Duration,
         resolve_root: impl FnOnce(Option<&str>) -> Option<PathBuf>,
-        collect: impl FnOnce(&Path, OffsetDateTime) -> (Vec<String>, usize, SkipCounts),
+        collect: impl FnOnce(&Path, OffsetDateTime) -> (Vec<Line>, usize, SkipCounts),
     ) -> Result<u8, Fail> {
         let arg = match self.args.words.as_slice() {
             [] => None,
@@ -199,18 +363,26 @@ impl Cli {
         };
         let (lines, secret, skip) = collect(&root, OffsetDateTime::now_utc());
         skip.report();
-        self.feed(&lines, secret, "prompt", wait)
+        self.feed(lines, secret, "prompt", wait)
     }
 
     /// Chunks of 100 through one engine. Exit 1 when a line was rejected; an
-    /// engine error stops the run with its exit.
+    /// engine error stops the run with its exit. When `lines` is empty, skips the
+    /// second `Engine::open` entirely.
     fn feed(
         &self,
-        lines: &[String],
+        lines: Vec<Line>,
         secret: usize,
         what: &str,
         wait: Duration,
     ) -> Result<u8, Fail> {
+        if lines.is_empty() {
+            if secret > 0 {
+                let s = if secret == 1 { "" } else { "s" };
+                eprintln!("Skipped {secret} {what}{s} that may hold a secret.");
+            }
+            return self.report(&[]);
+        }
         let paths = self.paths.as_ref().expect("feed paths");
         let mut engine = match Engine::open(paths, Rc::new(MonotonicClock::default()), wait) {
             Ok(engine) => engine,
@@ -220,9 +392,26 @@ impl Cli {
             let s = if secret == 1 { "" } else { "s" };
             eprintln!("Skipped {secret} {what}{s} that may hold a secret.");
         }
-        let mut statuses = Vec::new();
-        for chunk in lines.chunks(CHUNK) {
-            match engine.ingest(chunk.join("\n").as_bytes()) {
+        let mut statuses = Vec::with_capacity(lines.len());
+        let mut iter = lines.into_iter().peekable();
+        while iter.peek().is_some() {
+            let mut chunk = Vec::with_capacity(MAX_CHUNK_LINES.min(iter.len()));
+            let mut chunk_bytes = 0usize;
+            while let Some(next) = iter.peek() {
+                let est = next.text().len()
+                    + next.reference().map_or(0, str::len)
+                    + next.locator().map_or(0, str::len)
+                    + 64;
+                if !chunk.is_empty()
+                    && (chunk.len() >= MAX_CHUNK_LINES
+                        || chunk_bytes.saturating_add(est) > MAX_CHUNK_BYTES)
+                {
+                    break;
+                }
+                chunk_bytes = chunk_bytes.saturating_add(est);
+                chunk.push(iter.next().expect("peeked"));
+            }
+            match engine.ingest_lines(chunk) {
                 Ok(more) => statuses.extend(more),
                 Err(error) => return Ok(self.fail(Fail::Engine(error))),
             }
@@ -233,8 +422,10 @@ impl Cli {
 
 #[cfg(test)]
 mod test_support {
-    use serde_json::Value;
+    use fatfish::engine::Line;
     use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+    use super::rfc3339;
 
     /// Tests that point `HOME` elsewhere hold this: it is one variable for the whole
     /// process, and tests run in parallel.
@@ -244,15 +435,60 @@ mod test_support {
         OffsetDateTime::parse("2026-10-14T12:00:00Z", &Rfc3339).unwrap()
     }
 
-    pub(super) fn texts(lines: &[String]) -> Vec<String> {
+    pub(super) fn texts(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(|l| l.text().to_owned()).collect()
+    }
+
+    pub(super) fn refs(lines: &[Line]) -> Vec<String> {
         lines
             .iter()
-            .map(|l| {
-                serde_json::from_str::<Value>(l).unwrap()["text"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
+            .map(|l| l.reference().unwrap().to_owned())
             .collect()
+    }
+
+    pub(super) fn captured_rfc3339(lines: &[Line]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|l| rfc3339(l.captured().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn feed_skips_second_engine_open_when_lines_are_empty() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        use fatfish::clock::ManualClock;
+        use fatfish::engine::{Engine, Paths};
+
+        use crate::{Args, Cli};
+
+        let dir =
+            std::env::temp_dir().join(format!("fatfish-feed-empty-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::under(&dir).unwrap();
+        let clock = Rc::new(ManualClock::new(0));
+        Engine::init(&paths, clock.clone(), Duration::ZERO).unwrap();
+
+        // Hold the exclusive writer lock: if `Cli::feed` tried to call `Engine::open`
+        // for an empty batch, it would fail with exit 3 (`journal_writer_already_open`).
+        let _held = Engine::open(&paths, clock, Duration::ZERO).unwrap();
+        let args = Args::parse(&["feed-transcripts".into(), "--json".into()])
+            .ok()
+            .unwrap();
+        let cli = Cli {
+            args,
+            json: true,
+            paths: Some(Paths::under(&dir).unwrap()),
+            stored: Cell::new(0),
+        };
+        assert_eq!(
+            cli.feed(Vec::new(), 2, "prompt", Duration::ZERO).ok(),
+            Some(0)
+        );
+
+        drop(_held);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
