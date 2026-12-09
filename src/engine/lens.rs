@@ -37,6 +37,14 @@ const CONTROLS: [&str; 8] = [
     "AXIncrementor",
     "AXDisclosureTriangle",
 ];
+/// Non-content landmark subtrees dropped when reading without sidebars.
+const SKIP_LANDMARKS: [&str; 5] = [
+    "AXLandmarkNavigation",
+    "AXLandmarkBanner",
+    "AXLandmarkContentInfo",
+    "AXLandmarkComplementary",
+    "AXLandmarkSearch",
+];
 
 /// Which part of a window is content, by the kind of app it is.
 #[derive(Clone, Copy)]
@@ -75,10 +83,17 @@ const APPS: [(Kind, &[&str]); 9] = [
         &[
             "com.google.Chrome",
             "com.apple.Safari",
+            "com.apple.SafariTechnologyPreview",
             "company.thebrowser.Browser",
+            "company.thebrowser.dia",
             "com.microsoft.edgemac",
             "com.brave.Browser",
             "org.mozilla.firefox",
+            "org.mozilla.firefoxdeveloperedition",
+            "org.mozilla.nightly",
+            "com.duckduckgo.macos.browser",
+            "app.zen-browser.zen",
+            "com.kagi.kagimacos",
             "google-chrome",
             "google-chrome-stable",
             "chromium",
@@ -97,6 +112,8 @@ const APPS: [(Kind, &[&str]); 9] = [
             "com.googlecode.iterm2",
             "dev.warp.Warp-Stable",
             "com.github.wez.wezterm",
+            "net.kovidgoyal.kitty",
+            "org.alacritty",
             "org.gnome.Terminal",
             "gnome-terminal",
             "org.gnome.Console",
@@ -115,12 +132,16 @@ const APPS: [(Kind, &[&str]); 9] = [
         Kind::Editor,
         &[
             "com.microsoft.VSCode",
+            "com.microsoft.VSCodeInsiders",
             "com.todesktop.230313mzl4w4u92", // Cursor
             "com.exafunction.windsurf",
+            "com.google.antigravity",
             "com.vscodium",
             "dev.kiro.desktop",
             "com.apple.dt.Xcode",
             "dev.zed.Zed",
+            "dev.zed.Zed-Preview",
+            "dev.zed.Zed-Nightly",
             "com.sublimetext.4",
             "code",
             "code-oss",
@@ -170,6 +191,8 @@ const APPS: [(Kind, &[&str]); 9] = [
             "com.apple.MobileSMS",
             "net.whatsapp.WhatsApp",
             "ru.keepcoder.Telegram",
+            "org.whispersystems.signal-desktop",
+            "im.riot.app",
             "slack",
             "com.slack.Slack",
             "discord",
@@ -187,6 +210,8 @@ const APPS: [(Kind, &[&str]); 9] = [
             "com.openai.codex", // ChatGPT, its Codex build
             "com.openai.chat",
             "ai.perplexity.mac",
+            "com.t3tools.t3code",
+            "com.conductor.app",
         ],
     ),
     (
@@ -194,6 +219,8 @@ const APPS: [(Kind, &[&str]); 9] = [
         &[
             "com.apple.mail",
             "com.microsoft.Outlook",
+            "com.superhuman.electron",
+            "com.mimestream.Mimestream",
             "thunderbird",
             "org.mozilla.Thunderbird",
             "org.gnome.Evolution",
@@ -205,11 +232,16 @@ const APPS: [(Kind, &[&str]); 9] = [
 ];
 
 /// Coding agents a terminal's title can name, by their command, and what to call them.
-const AGENTS: [(&str, &str); 4] = [
+const AGENTS: [(&str, &str); 9] = [
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("gemini", "Gemini CLI"),
     ("aider", "Aider"),
+    ("opencode", "OpenCode"),
+    ("cursor-agent", "Cursor Agent"),
+    ("copilot", "Copilot"),
+    ("goose", "Goose"),
+    ("amp", "Amp"),
 ];
 
 /// Fence names for file extensions an agent knows better by their language's name.
@@ -414,17 +446,45 @@ fn text(capture: &Capture) -> Result<String, Reject> {
     }
 }
 
+fn is_token_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '_' | '.')
+}
+
+/// True when `needle` appears in `haystack` bounded on both sides by start/end or
+/// non-token characters, avoiding substring hits like `"claude-docs"` or `"amplitudes"`.
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    haystack.match_indices(needle).any(|(start, _)| {
+        let end = start + needle.len();
+        let left_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_token_char(c));
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_token_char(c));
+        left_ok && right_ok
+    })
+}
+
+fn matches_agent(lower: &str, command: &str, name: &str) -> bool {
+    contains_token(lower, command) || contains_token(lower, &name.to_ascii_lowercase())
+}
+
 /// A terminal's head: its title's parts, led by the coding agent the title names, so
 /// "fatfish — claude — 80×24" is "Claude Code — fatfish".
 fn terminal(title: &str, parts: &[&str]) -> String {
     let lower = title.to_lowercase();
-    match AGENTS.iter().find(|(command, _)| lower.contains(command)) {
-        Some((command, name)) => std::iter::once(*name)
+    match AGENTS
+        .iter()
+        .find(|&&(command, name)| matches_agent(&lower, command, name))
+    {
+        Some(&(command, name)) => std::iter::once(name)
             .chain(
                 parts
                     .iter()
                     .copied()
-                    .filter(|p| !p.to_lowercase().contains(command)),
+                    .filter(|p| !matches_agent(&p.to_lowercase(), command, name)),
             )
             .collect::<Vec<_>>()
             .join(" — "),
@@ -446,6 +506,20 @@ fn turns(body: &str, head: &str) -> String {
     out.trim_end().to_owned()
 }
 
+/// Inside a web area, prefer its largest `AXLandmarkMain` subtree when it holds at
+/// least 60% of the web area's text mass, dropping surrounding site chrome cleanly.
+fn main_landmark(nodes: &[Node], web_area: usize) -> Option<usize> {
+    let total = mass(nodes, web_area);
+    if total == 0 {
+        return None;
+    }
+    let end = web_area + subtree(nodes, web_area).len();
+    let best = (web_area + 1..end)
+        .filter(|&j| nodes[j].subrole == "AXLandmarkMain")
+        .max_by_key(|&j| mass(nodes, j))?;
+    (mass(nodes, best).saturating_mul(5) >= total.saturating_mul(3)).then_some(best)
+}
+
 /// A browser's page, or any other app's window read like one.
 fn page(capture: &Capture) -> Result<String, Reject> {
     let nodes = &capture.nodes;
@@ -462,7 +536,7 @@ fn page(capture: &Capture) -> Result<String, Reject> {
                 "" => address(nodes),
                 url => url,
             };
-            (title, url, i)
+            (title, url, main_landmark(nodes, i).unwrap_or(i))
         }
         None => (untitled(&window.title, &capture.app), "", 0),
     };
@@ -720,7 +794,7 @@ fn render(nodes: &[Node], root: usize, sidebars: bool) -> String {
         let whole = match role {
             _ if CHROME.contains(&role) => true,
             "AXOutline" if !sidebars => true,
-            _ if !sidebars && node.subrole == "AXLandmarkNavigation" => true,
+            _ if !sidebars && SKIP_LANDMARKS.contains(&node.subrole.as_str()) => true,
             "AXSplitGroup" if !sidebars => match last_pane(nodes, i) {
                 Some(last) => {
                     i = last;

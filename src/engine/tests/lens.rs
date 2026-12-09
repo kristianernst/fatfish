@@ -949,3 +949,244 @@ fn an_unlisted_app_reads_like_a_page() {
     );
     assert_eq!(w.text, "Privacy & Security\nWi-Fi\nAllow applications from");
 }
+
+/// Every modern macOS bundle ID resolves to its intended archetype cleanly.
+#[test]
+fn modern_bundle_ids_resolve_to_their_archetypes() {
+    let probe = |bundle: &str| {
+        tree(
+            "App",
+            bundle,
+            r#"
+            {"depth":0,"role":"AXWindow","title":"notes.rs - work - claude"},
+             {"depth":1,"role":"AXOutline"},
+              {"depth":2,"role":"AXStaticText","value":"Sidebar item"},
+             {"depth":1,"role":"AXHeading","title":"Subject line"},
+             {"depth":1,"role":"AXHeading","title":"You said:"},
+             {"depth":1,"role":"AXStaticText","value":"Before the text area."},
+             {"depth":1,"role":"AXTextArea","value":"fn main() {}\n"}
+            "#,
+        )
+        .text
+    };
+    let page = probe("com.google.Chrome");
+    let groups: [(&str, &[&str]); 6] = [
+        (
+            "com.anthropic.claudefordesktop",
+            &["com.t3tools.t3code", "com.conductor.app"],
+        ),
+        (
+            "com.microsoft.VSCode",
+            &[
+                "com.google.antigravity",
+                "dev.zed.Zed-Preview",
+                "dev.zed.Zed-Nightly",
+                "com.microsoft.VSCodeInsiders",
+            ],
+        ),
+        (
+            "com.google.Chrome",
+            &[
+                "company.thebrowser.dia",
+                "com.duckduckgo.macos.browser",
+                "org.mozilla.firefoxdeveloperedition",
+                "org.mozilla.nightly",
+                "com.apple.SafariTechnologyPreview",
+                "app.zen-browser.zen",
+                "com.kagi.kagimacos",
+            ],
+        ),
+        (
+            "com.apple.Terminal",
+            &["net.kovidgoyal.kitty", "org.alacritty"],
+        ),
+        (
+            "com.tinyspeck.slackmacgap",
+            &["org.whispersystems.signal-desktop", "im.riot.app"],
+        ),
+        (
+            "com.apple.mail",
+            &["com.superhuman.electron", "com.mimestream.Mimestream"],
+        ),
+    ];
+    for (reference, ids) in groups {
+        let expected = probe(reference);
+        assert!(
+            reference == "com.google.Chrome" || expected != page,
+            "{reference} must be distinguishable from Kind::Page"
+        );
+        for &id in ids {
+            assert_eq!(probe(id), expected, "{id} should match {reference}");
+        }
+    }
+}
+
+/// A web page with an `AXLandmarkMain` holding >= 60% of the web area's text mass
+/// keeps only `<main>` under the web area's title and URL, dropping surrounding chrome.
+/// Below 60%, it falls back to the full `AXWebArea`.
+#[test]
+fn page_prefers_dominant_main_landmark_at_sixty_percent_threshold() {
+    let make_page = |chrome_len: usize, main_len: usize| {
+        let chrome = "c".repeat(chrome_len);
+        let main = "m".repeat(main_len);
+        window(
+            "Dia",
+            "company.thebrowser.dia",
+            vec![
+                node(0, "AXWindow", json!({"title": "Guide - Dia"})),
+                node(
+                    1,
+                    "AXWebArea",
+                    json!({"title": "Guide", "url": "https://docs.example.test/guide"}),
+                ),
+                node(2, "AXGroup", json!({"subrole": "AXLandmarkBanner"})),
+                node(3, "AXStaticText", json!({"value": chrome})),
+                node(2, "AXGroup", json!({"subrole": "AXLandmarkMain"})),
+                node(3, "AXStaticText", json!({"value": main})),
+            ],
+        )
+        .text
+    };
+
+    // Exact 60% boundary: 60 / (40 + 60) == 0.60 -> prefer AXLandmarkMain.
+    let at_60 = make_page(40, 60);
+    assert_eq!(
+        at_60,
+        format!("Guide\nhttps://docs.example.test/guide\n{}", "m".repeat(60))
+    );
+    assert!(!at_60.contains(&"c".repeat(40)));
+
+    // Strictly below 60%: 59 / (41 + 59) == 0.59 -> fall back to full AXWebArea.
+    let below_60 = make_page(41, 59);
+    assert!(below_60.contains(&"c".repeat(41)));
+    assert!(below_60.contains(&"m".repeat(59)));
+
+    // Multiple AXLandmarkMain nodes: the larger dominant one wins.
+    let two_mains = window(
+        "Google Chrome",
+        "com.google.Chrome",
+        vec![
+            node(0, "AXWindow", json!({"title": "Article - Google Chrome"})),
+            node(
+                1,
+                "AXWebArea",
+                json!({"title": "Article", "url": "https://news.example.test/1"}),
+            ),
+            node(2, "AXGroup", json!({"subrole": "AXLandmarkNavigation"})),
+            node(3, "AXStaticText", json!({"value": "Top nav links"})),
+            node(2, "AXGroup", json!({"subrole": "AXLandmarkMain"})),
+            node(3, "AXStaticText", json!({"value": "Tiny summary"})),
+            node(2, "AXGroup", json!({"subrole": "AXLandmarkMain"})),
+            node(
+                3,
+                "AXStaticText",
+                json!({"value": "Full article body carrying more than sixty percent of all visible page text."}),
+            ),
+        ],
+    );
+    assert_eq!(
+        two_mains.text,
+        "Article\nhttps://news.example.test/1\nFull article body carrying more than sixty percent of all visible page text."
+    );
+}
+
+/// Outside sidebar mode (`!sidebars`), banner, footer, complementary, search, and navigation
+/// landmarks are skipped cleanly.
+#[test]
+fn non_sidebar_modes_skip_non_content_landmarks() {
+    let w = tree(
+        "T3 Code",
+        "com.t3tools.t3code",
+        r#"
+        {"depth":0,"role":"AXWindow","title":"T3 Code"},
+         {"depth":1,"role":"AXWebArea","title":"Lens upgrades - T3 Code"},
+          {"depth":2,"role":"AXGroup","subrole":"AXLandmarkBanner"},
+           {"depth":3,"role":"AXStaticText","value":"Upgrade banner promo"},
+          {"depth":2,"role":"AXGroup","subrole":"AXLandmarkNavigation"},
+           {"depth":3,"role":"AXStaticText","value":"Other thread sidebar"},
+          {"depth":2,"role":"AXGroup","subrole":"AXLandmarkSearch"},
+           {"depth":3,"role":"AXStaticText","value":"Search all threads"},
+          {"depth":2,"role":"AXGroup","subrole":"AXLandmarkComplementary"},
+           {"depth":3,"role":"AXStaticText","value":"Related inspector aside"},
+          {"depth":2,"role":"AXGroup","subrole":"AXLandmarkMain"},
+           {"depth":3,"role":"AXHeading"},
+            {"depth":4,"role":"AXStaticText","value":"You said:"},
+           {"depth":3,"role":"AXStaticText","value":"Tighten landmark filtering."},
+           {"depth":3,"role":"AXHeading"},
+            {"depth":4,"role":"AXStaticText","value":"Assistant said:"},
+           {"depth":3,"role":"AXStaticText","value":"Skipped banner, footer, aside, and search."},
+          {"depth":2,"role":"AXGroup","subrole":"AXLandmarkContentInfo"},
+           {"depth":3,"role":"AXStaticText","value":"Copyright footer notice"}
+        "#,
+    );
+    assert_eq!(
+        w.text,
+        "Lens upgrades\n## You said:\nTighten landmark filtering.\n\n\
+         ## Assistant said:\nSkipped banner, footer, aside, and search."
+    );
+    for noise in [
+        "Upgrade banner promo",
+        "Other thread sidebar",
+        "Search all threads",
+        "Related inspector aside",
+        "Copyright footer notice",
+    ] {
+        assert!(!w.text.contains(noise), "leaked landmark noise: {noise}");
+    }
+}
+
+/// Terminal agent detection matches on word/token boundaries and recognizes modern coding agents
+/// without false positives on repo or file names like `claude-docs` or `amplitudes`.
+#[test]
+fn terminal_matches_coding_agents_on_token_boundaries_only() {
+    let head_for = |title: &str| {
+        window(
+            "Kitty",
+            "net.kovidgoyal.kitty",
+            vec![
+                node(0, "AXWindow", json!({"title": title})),
+                node(1, "AXTextArea", json!({"value": "ready\n"})),
+            ],
+        )
+        .text
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned()
+    };
+
+    for (title, expected_head) in [
+        ("fatfish — claude — 120×40", "Claude Code — fatfish"),
+        ("claude-docs — claude", "Claude Code — claude-docs"),
+        ("fatfish — codex — 80×24", "Codex — fatfish"),
+        ("fatfish — gemini", "Gemini CLI — fatfish"),
+        ("fatfish — aider", "Aider — fatfish"),
+        ("fatfish — opencode — 120×40", "OpenCode — fatfish"),
+        ("/opt/homebrew/bin/opencode", "OpenCode"),
+        ("fatfish — cursor-agent — 120×40", "Cursor Agent — fatfish"),
+        ("✳ Cursor Agent", "Cursor Agent"),
+        ("fatfish — copilot", "Copilot — fatfish"),
+        ("fatfish — goose", "Goose — fatfish"),
+        ("fatfish — amp — 100×30", "Amp — fatfish"),
+    ] {
+        assert_eq!(head_for(title), expected_head, "title={title:?}");
+    }
+
+    // False positives must NOT trigger agent prefixing.
+    for (title, expected_head) in [
+        ("claude-docs — zsh", "claude-docs — zsh"),
+        ("amplitudes — zsh", "amplitudes — zsh"),
+        ("example — zsh", "example — zsh"),
+        ("mongoose — zsh", "mongoose — zsh"),
+        ("my_claude — zsh", "my_claude — zsh"),
+        ("cursor-agent-docs — zsh", "cursor-agent-docs — zsh"),
+        ("vim claude.md", "vim claude.md"),
+        ("vim amp.rs", "vim amp.rs"),
+    ] {
+        assert_eq!(
+            head_for(title),
+            expected_head,
+            "false positive on {title:?}"
+        );
+    }
+}
