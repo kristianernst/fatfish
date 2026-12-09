@@ -9,12 +9,15 @@ pub mod redact;
 pub mod ring;
 pub mod webp;
 
+use std::borrow::Cow;
+
 use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::engine::{Reject, Window, looks_secret};
 
 pub use dhash::TiledDhash;
+pub use ocr::{OcrLine, OcrPayload, OcrStatus, process_ocr_lines};
 pub use redact::{
     ExcludeReason, MAX_OPAQUE_MASKS, REDACT_PADDING_PX, REDACT_RGBA, Rect, check_window_exclusion,
     check_window_exclusion_with_app, contains_secret_anywhere, is_browser, is_browser_bundle,
@@ -131,12 +134,7 @@ where
         return Err(Reject::from(reason.code()));
     }
 
-    let locator = input.app.replace('/', "-");
-    let locator = if locator.trim().is_empty() {
-        "window".to_owned()
-    } else {
-        locator
-    };
+    let locator = normalize_locator(&input.app);
 
     // Layer 2 & 3: Redact raw pixels first, then run OCR callback only on redacted pixels,
     // then validate/encode clean metadata-free WebP or PNG.
@@ -169,11 +167,12 @@ where
             };
             let ocr_from_pixels = ocr_on_redacted.and_then(|f| f(&scaled, sw, sh));
             let dhash = TiledDhash::from_rgba(&scaled, sw, sh).ok();
-            let png = encode_stripped_png(&scaled, sw, sh).map_err(Reject::from)?;
+            let (mime_type, projection_version, image_bytes) =
+                encode_stored(&scaled, sw, sh).map_err(Reject::from)?;
             ProcessedImage {
-                mime_type: "image/png",
-                projection_version: APPSHOT_PNG_PROJECTION,
-                image_bytes: Zeroizing::new(png),
+                mime_type,
+                projection_version,
+                image_bytes,
                 original_width: original_width.max(sw),
                 original_height: original_height.max(sh),
                 stored_width: sw,
@@ -220,56 +219,93 @@ where
                 }
             }
             "image/png" => {
-                let (mut rgba, w, h) = decode_png_rgba(&bytes)?;
-                let orig_w = original_width.max(w);
-                let orig_h = original_height.max(h);
-                check_original_pixels(orig_w, orig_h)?;
-                validate_masks(&opaque_masks, w, h)?;
-                let mut masks = opaque_masks;
-                if !secure_rects.is_empty() {
-                    // Paint declared pre-existing masks too so none can remain unpainted.
-                    if !masks.is_empty() {
-                        masks = paint_exact_masks(&mut rgba, w, h, &masks);
+                // Fast path: when a stripped <=1568px PNG already carries a pre-computed
+                // tiled dHash and needs no pixel redaction, mask verification, or pixel OCR,
+                // validate container structure and chunk allowlist without zlib decompression.
+                let fast_png = if tiled_dhash.is_some()
+                    && secure_rects.is_empty()
+                    && opaque_masks.is_empty()
+                    && ocr_on_redacted.is_none()
+                {
+                    match validate_stripped_png_container(&bytes) {
+                        FastPngOutcome::Ready { width, height } => Some((width, height)),
+                        FastPngOutcome::NeedsDownscale => None,
+                        FastPngOutcome::Invalid => return Err(Reject::from("invalid_image")),
                     }
-                    let newly_masked =
-                        redact_rgba_buffer(&mut rgba, w, h, &secure_rects).map_err(Reject::from)?;
-                    for m in newly_masked {
-                        push_bounded_mask(&mut masks, m);
-                    }
-                }
-                let (mut scaled, sw, sh) =
-                    downscale_rgba_if_needed(rgba, w, h, MAX_STORED_LONG_EDGE)
-                        .map_err(Reject::from)?;
-                if (sw, sh) != (w, h) {
-                    let scaled_rects = scale_rects(&masks, w, h, sw, sh);
-                    masks = paint_exact_masks(&mut scaled, sw, sh, &scaled_rects);
-                } else if secure_rects.is_empty() && !masks.is_empty() {
-                    verify_opaque_masks(&scaled, sw, sh, &masks)?;
-                }
-                validate_masks(&masks, sw, sh)?;
-                let ocr_from_pixels = ocr_on_redacted.and_then(|f| f(&scaled, sw, sh));
-                let dhash = tiled_dhash.or_else(|| TiledDhash::from_rgba(&scaled, sw, sh).ok());
-                let reencoded = if !secure_rects.is_empty() || (sw, sh) != (w, h) {
-                    Zeroizing::new(encode_stripped_png(&scaled, sw, sh).map_err(Reject::from)?)
                 } else {
-                    // Always verify incoming PNG is metadata-free (stripped) and <= MAX_PNG_BYTES.
-                    if bytes.len() > MAX_PNG_BYTES || !is_stripped_png(&bytes) {
-                        return Err(Reject::from("invalid_image"));
-                    }
-                    bytes
+                    None
                 };
-                ProcessedImage {
-                    mime_type: "image/png",
-                    projection_version: APPSHOT_PNG_PROJECTION,
-                    image_bytes: reencoded,
-                    original_width: orig_w,
-                    original_height: orig_h,
-                    stored_width: sw,
-                    stored_height: sh,
-                    pixels_per_unit: sanitize_scale(pixels_per_unit),
-                    opaque_masks: masks,
-                    tiled_dhash: dhash,
-                    computed_ocr: ocr_from_pixels,
+
+                if let Some((w, h)) = fast_png {
+                    let orig_w = original_width.max(w);
+                    let orig_h = original_height.max(h);
+                    check_original_pixels(orig_w, orig_h)?;
+                    ProcessedImage {
+                        mime_type: "image/png",
+                        projection_version: APPSHOT_PNG_PROJECTION,
+                        image_bytes: bytes,
+                        original_width: orig_w,
+                        original_height: orig_h,
+                        stored_width: w,
+                        stored_height: h,
+                        pixels_per_unit: sanitize_scale(pixels_per_unit),
+                        opaque_masks,
+                        tiled_dhash,
+                        computed_ocr: None,
+                    }
+                } else {
+                    let (mut rgba, w, h) = decode_png_rgba(&bytes)?;
+                    let orig_w = original_width.max(w);
+                    let orig_h = original_height.max(h);
+                    check_original_pixels(orig_w, orig_h)?;
+                    validate_masks(&opaque_masks, w, h)?;
+                    let mut masks = opaque_masks;
+                    if !secure_rects.is_empty() {
+                        // Paint declared pre-existing masks too so none can remain unpainted.
+                        if !masks.is_empty() {
+                            masks = paint_exact_masks(&mut rgba, w, h, &masks);
+                        }
+                        let newly_masked = redact_rgba_buffer(&mut rgba, w, h, &secure_rects)
+                            .map_err(Reject::from)?;
+                        for m in newly_masked {
+                            push_bounded_mask(&mut masks, m);
+                        }
+                    }
+                    let (mut scaled, sw, sh) =
+                        downscale_rgba_if_needed(rgba, w, h, MAX_STORED_LONG_EDGE)
+                            .map_err(Reject::from)?;
+                    if (sw, sh) != (w, h) {
+                        let scaled_rects = scale_rects(&masks, w, h, sw, sh);
+                        masks = paint_exact_masks(&mut scaled, sw, sh, &scaled_rects);
+                    } else if secure_rects.is_empty() && !masks.is_empty() {
+                        verify_opaque_masks(&scaled, sw, sh, &masks)?;
+                    }
+                    validate_masks(&masks, sw, sh)?;
+                    let ocr_from_pixels = ocr_on_redacted.and_then(|f| f(&scaled, sw, sh));
+                    let dhash = tiled_dhash.or_else(|| TiledDhash::from_rgba(&scaled, sw, sh).ok());
+                    let (stored_mime, stored_projection, reencoded) =
+                        if !secure_rects.is_empty() || (sw, sh) != (w, h) {
+                            encode_stored(&scaled, sw, sh).map_err(Reject::from)?
+                        } else {
+                            // Always verify incoming PNG is metadata-free (stripped) and <= MAX_PNG_BYTES.
+                            if bytes.len() > MAX_PNG_BYTES || !is_stripped_png(&bytes) {
+                                return Err(Reject::from("invalid_image"));
+                            }
+                            ("image/png", APPSHOT_PNG_PROJECTION, bytes)
+                        };
+                    ProcessedImage {
+                        mime_type: stored_mime,
+                        projection_version: stored_projection,
+                        image_bytes: reencoded,
+                        original_width: orig_w,
+                        original_height: orig_h,
+                        stored_width: sw,
+                        stored_height: sh,
+                        pixels_per_unit: sanitize_scale(pixels_per_unit),
+                        opaque_masks: masks,
+                        tiled_dhash: dhash,
+                        computed_ocr: ocr_from_pixels,
+                    }
                 }
             }
             _ => return Err(Reject::from("invalid_image")),
@@ -350,48 +386,177 @@ pub fn combine_ax_and_ocr(ax_text: &str, ocr_text: Option<&str>) -> String {
     }
 }
 
-/// Parses JSON stdin for `fatfish capture --image`.
-pub fn parse_capture_json(raw: &[u8]) -> Result<AppshotInput, Reject> {
-    let parsed: CaptureJson =
+/// Result of single-pass parsing for `fatfish capture --image`.
+pub enum ParsedCapture {
+    /// Verified OCR succeeded (structured `ocr` with `status == "ok"` or legacy `ocr_text`);
+    /// ready for paired `[text, image]` storage via [`prepare_appshot`].
+    Appshot(Box<AppshotInput>),
+    /// Pixels were dropped before storage because verified on-device OCR was missing or did
+    /// not succeed (`status != "ok"`). AX text passed Layer 1 and Layer 4 and is safe to
+    /// store text-only.
+    TextOnly {
+        locator: String,
+        reference: Option<String>,
+        text: Zeroizing<String>,
+        image_dropped: &'static str,
+    },
+}
+
+/// Typed AX node shared with `engine::lens` so `capture --image` parses JSON once.
+#[derive(Default, Deserialize)]
+pub(crate) struct AxNode {
+    #[serde(default)]
+    pub(crate) depth: usize,
+    #[serde(default)]
+    pub(crate) role: String,
+    #[serde(default)]
+    pub(crate) subrole: String,
+    #[serde(default)]
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) description: String,
+    #[serde(default)]
+    pub(crate) value: String,
+    #[serde(default)]
+    pub(crate) url: String,
+    #[serde(default)]
+    pub(crate) selected: bool,
+    #[serde(default)]
+    pub(crate) focused: bool,
+}
+
+impl Drop for AxNode {
+    fn drop(&mut self) {
+        self.title.zeroize();
+        self.description.zeroize();
+        self.value.zeroize();
+        self.url.zeroize();
+    }
+}
+
+/// Parses JSON stdin for `fatfish capture --image` in a single pass, enforcing Layer 1
+/// exclusions, raw-AX secret scanning, structured Vision OCR secret/quality/bigram-dedup
+/// filtering, and the fail-closed OCR gate (dropping pixels to `TextOnly` whenever verified
+/// OCR is missing or `status != "ok"`).
+pub fn parse_capture_payload(raw: &[u8]) -> Result<ParsedCapture, Reject> {
+    let mut parsed: CaptureJson =
         serde_json::from_slice(raw).map_err(|_| Reject::from("invalid_json"))?;
     if parsed.v != 1 {
         return Err(Reject::from("unsupported_version"));
     }
+
     let window_title = parsed
         .window_title
-        .clone()
+        .as_deref()
+        .filter(|t| !t.is_empty())
         .or_else(|| {
-            parsed
-                .nodes
-                .as_ref()
-                .and_then(|n| n.first())
-                .and_then(|v| v.get("title"))
-                .and_then(|t| t.as_str())
-                .map(str::to_owned)
+            parsed.nodes.as_deref().and_then(|nodes| {
+                nodes
+                    .first()
+                    .filter(|n| !n.title.is_empty())
+                    .or_else(|| {
+                        nodes.iter().find(|n| {
+                            matches!(n.role.as_str(), "AXWindow" | "AXWebArea")
+                                && !n.title.is_empty()
+                        })
+                    })
+                    .map(|n| n.title.as_str())
+            })
         })
-        .unwrap_or_default();
+        .unwrap_or("")
+        .to_owned();
 
-    // Scan raw window title and ALL raw AX node fields BEFORE Window::parse discards
-    // secondary panes, chrome/URLs, controls, or >30 KiB tails so visible secrets never
-    // reach stored screenshot pixels.
-    if looks_secret(&window_title)
-        || parsed
-            .nodes
-            .as_ref()
-            .is_some_and(|nodes| nodes.iter().any(json_value_contains_secret))
+    // Layer 1: pre-capture bundle, app-name & private-window denylist before any text/pixels.
+    if let Some(reason) = check_window_exclusion_with_app(
+        &parsed.bundle,
+        &parsed.app,
+        &window_title,
+        parsed.private_mode,
+    ) {
+        return Err(Reject::from(reason.code()));
+    }
+
+    // Scan raw app, window title, ref, and ALL raw AX node fields BEFORE lens filtering
+    // discards secondary panes, sidebars, chrome/URLs, controls, or >30 KiB tails so visible
+    // secrets never reach stored screenshot pixels or text.
+    if looks_secret(&parsed.app)
+        || looks_secret(&window_title)
+        || parsed.reference.as_deref().is_some_and(looks_secret)
+        || parsed.nodes.as_deref().is_some_and(ax_nodes_contain_secret)
     {
         return Err(Reject::from("secret_detected"));
     }
 
-    let ax_text = if let Some(ax) = parsed.ax_text {
-        ax
-    } else if parsed.nodes.is_some() {
-        Window::parse(raw)?.text
+    let ax_text = if let Some(ax) = parsed.ax_text.as_deref() {
+        if looks_secret(ax) {
+            return Err(Reject::from("secret_detected"));
+        }
+        ax.to_owned()
+    } else if let Some(nodes) = parsed.nodes.as_deref() {
+        Window::from_parts(
+            &parsed.app,
+            &parsed.bundle,
+            &window_title,
+            parsed.private_mode,
+            nodes,
+        )?
+        .text
     } else {
         window_title.clone()
     };
 
-    let mut img = parsed.image.ok_or_else(|| Reject::from("invalid_image"))?;
+    if parsed.image.is_none() {
+        return Err(Reject::from("invalid_image"));
+    }
+
+    // Scan legacy flat `ocr_text` whenever present so a secret there always drops both text & pixels.
+    if let Some(legacy) = parsed.ocr_text.as_deref() {
+        ocr::scan_text_for_secrets(legacy)?;
+    }
+
+    // Fail-closed OCR gate (Security Invariants #1, #3, #4):
+    // - Structured `ocr` with `status == "ok"`: validate wire bounds, scan all lines (plus
+    //   newline/space/no-separator joins), filter junk, and deduplicate against the RAW AX
+    //   corpus (built from raw AX nodes BEFORE lens filtering!).
+    // - Structured `ocr` with `status != "ok"` OR missing `ocr` without non-empty legacy
+    //   `ocr_text`: NEVER store pixels! Drop image and return `TextOnly` with `ocr_required`.
+    let ocr_text = match parsed.ocr.take() {
+        Some(ocr_payload) => {
+            ocr_payload.validate()?;
+            // Even when status != "ok", scan any partial lines so secrets still fail closed.
+            ocr::scan_lines_for_secrets(&ocr_payload.lines)?;
+            if ocr_payload.status != OcrStatus::Ok {
+                return build_text_only_fallback(
+                    &parsed.app,
+                    parsed.reference.take(),
+                    ax_text,
+                    "ocr_required",
+                );
+            }
+            let raw_ax_corpus = build_raw_ax_corpus(
+                &window_title,
+                parsed.nodes.as_deref(),
+                parsed.ax_text.as_deref(),
+            );
+            ocr::process_ocr_lines(&ocr_payload.lines, &raw_ax_corpus)?
+        }
+        None => match parsed.ocr_text.take().filter(|s| !s.trim().is_empty()) {
+            Some(legacy) => Some(Zeroizing::new(legacy)),
+            None => {
+                return build_text_only_fallback(
+                    &parsed.app,
+                    parsed.reference.take(),
+                    ax_text,
+                    "ocr_required",
+                );
+            }
+        },
+    };
+
+    let mut img = parsed
+        .image
+        .take()
+        .ok_or_else(|| Reject::from("invalid_image"))?;
     let bytes = Zeroizing::new(decode_base64(&img.data_base64).ok_or("invalid_image")?);
     let pixels_per_unit = img.pixels_per_unit.unwrap_or(1.0);
     let tiled_dhash = match img.tiled_dhash_base64.as_deref() {
@@ -431,21 +596,114 @@ pub fn parse_capture_json(raw: &[u8]) -> Result<AppshotInput, Reject> {
         _ => return Err(Reject::from("invalid_image")),
     };
 
-    Ok(AppshotInput {
-        app: parsed.app,
-        bundle_id: parsed.bundle,
+    Ok(ParsedCapture::Appshot(Box::new(AppshotInput {
+        app: std::mem::take(&mut parsed.app),
+        bundle_id: std::mem::take(&mut parsed.bundle),
         window_title,
         private_mode: parsed.private_mode,
         ax_text: Zeroizing::new(ax_text),
-        ocr_text: parsed.ocr_text.map(Zeroizing::new),
-        reference: parsed.reference,
+        ocr_text,
+        reference: parsed.reference.take(),
         pinned: parsed.pinned,
         image,
+    })))
+}
+
+/// Parses JSON stdin for `fatfish capture --image`, failing closed with `ocr_required`
+/// when verified on-device OCR is absent or failed.
+pub fn parse_capture_json(raw: &[u8]) -> Result<AppshotInput, Reject> {
+    match parse_capture_payload(raw)? {
+        ParsedCapture::Appshot(input) => Ok(*input),
+        ParsedCapture::TextOnly { image_dropped, .. } => Err(Reject::from(image_dropped)),
+    }
+}
+
+fn normalize_locator(app: &str) -> String {
+    let locator = app.replace('/', "-");
+    if locator.trim().is_empty() {
+        "window".to_owned()
+    } else {
+        locator
+    }
+}
+
+fn build_text_only_fallback(
+    app: &str,
+    reference: Option<String>,
+    ax_text: String,
+    image_dropped: &'static str,
+) -> Result<ParsedCapture, Reject> {
+    let locator = normalize_locator(app);
+    if contains_secret_anywhere(&ax_text, None, reference.as_deref(), Some(&locator)) {
+        return Err(Reject::from("secret_detected"));
+    }
+    let trimmed = ax_text.trim();
+    if trimmed.is_empty() {
+        return Err(Reject::from("empty_text"));
+    }
+    if trimmed.len() > 32 * 1024 {
+        return Err(Reject::from("text_too_large"));
+    }
+    Ok(ParsedCapture::TextOnly {
+        locator,
+        reference,
+        text: Zeroizing::new(trimmed.to_owned()),
+        image_dropped,
     })
 }
 
+fn ax_nodes_contain_secret(nodes: &[AxNode]) -> bool {
+    nodes.iter().any(|node| {
+        (node.subrole == "AXSecureTextField" && !node.value.is_empty())
+            || looks_secret(&node.title)
+            || looks_secret(&node.description)
+            || looks_secret(&node.value)
+            || looks_secret(&node.url)
+    })
+}
+
+/// Builds the raw AX deduplication corpus from ALL raw AX nodes BEFORE `lens.rs` drops
+/// sidebars, tabs, toolbars, and navigation landmarks (Security Invariant #4).
+fn build_raw_ax_corpus(
+    window_title: &str,
+    nodes: Option<&[AxNode]>,
+    explicit_ax_text: Option<&str>,
+) -> Zeroizing<String> {
+    let mut cap = window_title.len() + explicit_ax_text.map_or(0, str::len) + 16;
+    if let Some(nodes) = nodes {
+        for n in nodes {
+            cap = cap.saturating_add(
+                n.title.len() + n.description.len() + n.value.len() + n.url.len() + 4,
+            );
+        }
+    }
+    let mut out = Zeroizing::new(String::with_capacity(cap.min(4 * 1024 * 1024)));
+    let mut push_piece = |s: &str| {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+        }
+    };
+    push_piece(window_title);
+    if let Some(nodes) = nodes {
+        for node in nodes {
+            push_piece(&node.title);
+            push_piece(&node.description);
+            push_piece(&node.value);
+            push_piece(&node.url);
+        }
+    }
+    if let Some(ax) = explicit_ax_text {
+        push_piece(ax);
+    }
+    out
+}
+
 #[derive(Deserialize)]
-struct CaptureJson {
+struct CaptureJson<'a> {
     v: u8,
     app: String,
     #[serde(default)]
@@ -455,22 +713,40 @@ struct CaptureJson {
     #[serde(default)]
     private_mode: bool,
     #[serde(default)]
-    nodes: Option<Vec<serde_json::Value>>,
+    nodes: Option<Vec<AxNode>>,
     #[serde(default)]
     ax_text: Option<String>,
+    #[serde(default)]
+    ocr: Option<OcrPayload>,
     #[serde(default)]
     ocr_text: Option<String>,
     #[serde(default, rename = "ref")]
     reference: Option<String>,
     #[serde(default)]
     pinned: bool,
-    image: Option<CaptureImageJson>,
+    #[serde(borrow)]
+    image: Option<CaptureImageJson<'a>>,
+}
+
+impl Drop for CaptureJson<'_> {
+    fn drop(&mut self) {
+        if let Some(t) = &mut self.window_title {
+            t.zeroize();
+        }
+        if let Some(ax) = &mut self.ax_text {
+            ax.zeroize();
+        }
+        if let Some(ocr) = &mut self.ocr_text {
+            ocr.zeroize();
+        }
+    }
 }
 
 #[derive(Deserialize)]
-struct CaptureImageJson {
+struct CaptureImageJson<'a> {
     mime_type: String,
-    data_base64: String,
+    #[serde(borrow)]
+    data_base64: Cow<'a, str>,
     #[serde(default)]
     width: Option<u32>,
     #[serde(default)]
@@ -485,13 +761,18 @@ struct CaptureImageJson {
     secure_rects: Vec<Rect>,
     #[serde(default)]
     opaque_masks_in_stored_pixels: Vec<Rect>,
-    #[serde(default)]
-    tiled_dhash_base64: Option<String>,
+    #[serde(default, borrow)]
+    tiled_dhash_base64: Option<Cow<'a, str>>,
 }
 
-impl Drop for CaptureImageJson {
+impl Drop for CaptureImageJson<'_> {
     fn drop(&mut self) {
-        self.data_base64.zeroize();
+        if let Cow::Owned(s) = &mut self.data_base64 {
+            s.zeroize();
+        }
+        if let Some(Cow::Owned(s)) = &mut self.tiled_dhash_base64 {
+            s.zeroize();
+        }
     }
 }
 
@@ -598,13 +879,190 @@ fn verify_opaque_masks(rgba: &[u8], width: u32, height: u32, masks: &[Rect]) -> 
     Ok(())
 }
 
-fn json_value_contains_secret(val: &serde_json::Value) -> bool {
-    match val {
-        serde_json::Value::String(s) => looks_secret(s),
-        serde_json::Value::Array(arr) => arr.iter().any(json_value_contains_secret),
-        serde_json::Value::Object(map) => map.values().any(json_value_contains_secret),
-        _ => false,
+enum FastPngOutcome {
+    Ready { width: u32, height: u32 },
+    NeedsDownscale,
+    Invalid,
+}
+
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
     }
+    !crc
+}
+
+/// Validates PNG signature, `IHDR` dimensions/format/CRC, strict stripped chunk allowlist
+/// (rejecting `eXIf`, `tEXt`, `iTXt`, `zTXt`, `iCCP`, `acTL`, etc.), contiguous `IDAT` with
+/// valid zlib header, and clean `IEND` + CRC without decompressing pixel data.
+fn validate_stripped_png_container(bytes: &[u8]) -> FastPngOutcome {
+    const IEND_CRC32: u32 = 0xAE42_6082;
+    if bytes.len() < 33 || bytes.len() > MAX_PNG_BYTES || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return FastPngOutcome::Invalid;
+    }
+
+    let mut offset = 8usize;
+    let mut dims: Option<(u32, u32)> = None;
+    let mut color_type = 0u8;
+    let mut seen_srgb = false;
+    let mut seen_plte = false;
+    let mut seen_trns = false;
+    let mut seen_idat = false;
+    let mut idat_bytes = 0usize;
+    let mut idat_prefix = [0u8; 2];
+    let mut idat_prefix_len = 0usize;
+
+    while let Some(header) = bytes.get(offset..offset + 8) {
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let Some(data_end) = offset.checked_add(8).and_then(|n| n.checked_add(length)) else {
+            return FastPngOutcome::Invalid;
+        };
+        let Some(chunk_end) = data_end.checked_add(4) else {
+            return FastPngOutcome::Invalid;
+        };
+        if chunk_end > bytes.len() {
+            return FastPngOutcome::Invalid;
+        }
+        let kind = &header[4..8];
+        let data = &bytes[offset + 8..data_end];
+        let crc = u32::from_be_bytes([
+            bytes[data_end],
+            bytes[data_end + 1],
+            bytes[data_end + 2],
+            bytes[data_end + 3],
+        ]);
+
+        match kind {
+            b"IHDR" => {
+                if offset != 8 || dims.is_some() || length != 13 {
+                    return FastPngOutcome::Invalid;
+                }
+                if png_crc32(&bytes[offset + 4..data_end]) != crc {
+                    return FastPngOutcome::Invalid;
+                }
+                let width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                let height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                let bit_depth = data[8];
+                let ct = data[9];
+                let compression = data[10];
+                let filter = data[11];
+                let interlace = data[12];
+                if width == 0
+                    || height == 0
+                    || u64::from(width) * u64::from(height) > MAX_ORIGINAL_PIXELS
+                    || compression != 0
+                    || filter != 0
+                    || interlace > 1
+                {
+                    return FastPngOutcome::Invalid;
+                }
+                let valid_format = matches!(
+                    (ct, bit_depth),
+                    (0, 1 | 2 | 4 | 8 | 16)
+                        | (2, 8 | 16)
+                        | (3, 1 | 2 | 4 | 8)
+                        | (4, 8 | 16)
+                        | (6, 8 | 16)
+                );
+                if !valid_format {
+                    return FastPngOutcome::Invalid;
+                }
+                dims = Some((width, height));
+                color_type = ct;
+            }
+            b"sRGB" => {
+                if dims.is_none()
+                    || seen_srgb
+                    || seen_plte
+                    || seen_idat
+                    || length != 1
+                    || data[0] > 3
+                    || png_crc32(&bytes[offset + 4..data_end]) != crc
+                {
+                    return FastPngOutcome::Invalid;
+                }
+                seen_srgb = true;
+            }
+            b"PLTE" => {
+                if dims.is_none()
+                    || seen_plte
+                    || seen_trns
+                    || seen_idat
+                    || !matches!(color_type, 2 | 3 | 6)
+                    || length == 0
+                    || length > 768
+                    || !length.is_multiple_of(3)
+                {
+                    return FastPngOutcome::Invalid;
+                }
+                seen_plte = true;
+            }
+            b"tRNS" => {
+                if dims.is_none() || seen_trns || seen_idat {
+                    return FastPngOutcome::Invalid;
+                }
+                let valid_len = match color_type {
+                    0 => length == 2,
+                    2 => length == 6,
+                    3 => seen_plte && length > 0 && length <= 256,
+                    _ => false,
+                };
+                if !valid_len {
+                    return FastPngOutcome::Invalid;
+                }
+                seen_trns = true;
+            }
+            b"IDAT" => {
+                if dims.is_none() || (color_type == 3 && !seen_plte) {
+                    return FastPngOutcome::Invalid;
+                }
+                seen_idat = true;
+                idat_bytes = idat_bytes.saturating_add(length);
+                if idat_prefix_len < 2 && !data.is_empty() {
+                    let take = (2 - idat_prefix_len).min(data.len());
+                    idat_prefix[idat_prefix_len..idat_prefix_len + take]
+                        .copy_from_slice(&data[..take]);
+                    idat_prefix_len += take;
+                }
+            }
+            b"IEND" => {
+                let Some((width, height)) = dims else {
+                    return FastPngOutcome::Invalid;
+                };
+                if !seen_idat
+                    || length != 0
+                    || chunk_end != bytes.len()
+                    || crc != IEND_CRC32
+                    || idat_bytes < 6
+                    || idat_prefix_len < 2
+                {
+                    return FastPngOutcome::Invalid;
+                }
+                let cmf = idat_prefix[0];
+                let flg = idat_prefix[1];
+                let zlib_ok = (cmf & 0x0F) == 8
+                    && (cmf >> 4) <= 7
+                    && ((u16::from(cmf) << 8) | u16::from(flg)).is_multiple_of(31);
+                if !zlib_ok {
+                    return FastPngOutcome::Invalid;
+                }
+                return if width <= MAX_STORED_LONG_EDGE && height <= MAX_STORED_LONG_EDGE {
+                    FastPngOutcome::Ready { width, height }
+                } else {
+                    FastPngOutcome::NeedsDownscale
+                };
+            }
+            _ => return FastPngOutcome::Invalid,
+        }
+        offset = chunk_end;
+    }
+
+    FastPngOutcome::Invalid
 }
 
 pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u32, u32), Reject> {
@@ -1105,6 +1563,253 @@ mod tests {
             &[
                 12, 12, 12, 255, 84, 84, 84, 255, 156, 156, 156, 255, 240, 240, 240, 255
             ]
+        );
+    }
+
+    fn make_png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut chunk = Vec::with_capacity(12 + data.len());
+        chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(kind);
+        chunk.extend_from_slice(data);
+        let crc = png_crc32(&chunk[4..]);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        chunk
+    }
+
+    fn inject_png_chunk_before_iend(png: &[u8], kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let iend_len = 12usize;
+        assert!(png.len() > iend_len && &png[png.len() - 8..png.len() - 4] == b"IEND");
+        let mut out = Vec::with_capacity(png.len() + 12 + data.len());
+        out.extend_from_slice(&png[..png.len() - iend_len]);
+        out.extend_from_slice(&make_png_chunk(kind, data));
+        out.extend_from_slice(&png[png.len() - iend_len..]);
+        out
+    }
+
+    #[test]
+    fn fast_png_path_skips_zlib_decode_and_rejects_forbidden_chunks() {
+        assert_eq!(png_crc32(b"IEND"), 0xAE42_6082);
+
+        // Build a structurally valid stripped PNG container whose IDAT starts with a valid
+        // zlib header (0x78, 0x9C) followed by undecodable deflate bytes:
+        // - With tiled_dhash: None -> decode_png_rgba runs and rejects it.
+        // - With tiled_dhash: Some(...) -> fast container path skips decode_png_rgba and succeeds.
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&640u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&400u32.to_be_bytes());
+        ihdr[8] = 8; // 8-bit
+        ihdr[9] = 6; // RGBA
+        let mut synth_png = Vec::new();
+        synth_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        synth_png.extend_from_slice(&make_png_chunk(b"IHDR", &ihdr));
+        synth_png.extend_from_slice(&make_png_chunk(
+            b"IDAT",
+            &[0x78, 0x9C, 0xFF, 0xFF, 0x00, 0x00],
+        ));
+        synth_png.extend_from_slice(&make_png_chunk(b"IEND", &[]));
+
+        let mk_input = |png_bytes: Vec<u8>, dhash: Option<TiledDhash>| AppshotInput {
+            app: "SyntheticCanvas".into(),
+            bundle_id: "dev.synthetic.canvas".into(),
+            window_title: "Canvas".into(),
+            private_mode: false,
+            ax_text: Zeroizing::new("Canvas title".into()),
+            ocr_text: None,
+            reference: None,
+            pinned: false,
+            image: ImageInput::Encoded {
+                mime_type: "image/png".into(),
+                bytes: Zeroizing::new(png_bytes),
+                original_width: 1280,
+                original_height: 800,
+                pixels_per_unit: 2.0,
+                secure_rects: vec![],
+                opaque_masks: vec![],
+                tiled_dhash: dhash,
+            },
+        };
+
+        // Slow path (no tiled_dhash) invokes decode_png_rgba and rejects the corrupt deflate payload.
+        assert_eq!(
+            prepare_appshot(mk_input(synth_png.clone(), None))
+                .err()
+                .unwrap()
+                .code,
+            "invalid_image"
+        );
+        // Fast path (pre-supplied tiled_dhash, no masks/redaction/pixel-OCR) skips decode_png_rgba.
+        let dhash = TiledDhash([0x1234_5678_9ABC_DEF0; 16]);
+        let fast = prepare_appshot(mk_input(synth_png, Some(dhash))).unwrap();
+        assert_eq!((fast.stored_width, fast.stored_height), (640, 400));
+        assert_eq!(fast.tiled_dhash, Some(dhash));
+
+        // Real clean stripped PNG passes fast path, while injected metadata/animation chunks reject.
+        let rgba = vec![100u8; 64 * 48 * 4];
+        let clean_png = encode_stripped_png(&rgba, 64, 48).unwrap();
+        assert!(prepare_appshot(mk_input(clean_png.clone(), Some(dhash))).is_ok());
+
+        for forbidden in [b"eXIf", b"tEXt", b"iTXt", b"zTXt", b"iCCP", b"acTL"] {
+            let dirty = inject_png_chunk_before_iend(&clean_png, forbidden, b"meta-payload");
+            assert_eq!(
+                prepare_appshot(mk_input(dirty, Some(dhash)))
+                    .err()
+                    .unwrap()
+                    .code,
+                "invalid_image",
+                "chunk {:?} must be rejected on fast path",
+                std::str::from_utf8(forbidden)
+            );
+        }
+
+        // Trailing bytes after IEND are rejected on fast path.
+        let mut trailing = clean_png.clone();
+        trailing.extend_from_slice(b"junk");
+        assert_eq!(
+            prepare_appshot(mk_input(trailing, Some(dhash)))
+                .err()
+                .unwrap()
+                .code,
+            "invalid_image"
+        );
+
+        // Corrupt IHDR CRC is rejected on fast path.
+        let mut bad_crc = clean_png;
+        bad_crc[32] ^= 0xFF;
+        assert_eq!(
+            prepare_appshot(mk_input(bad_crc, Some(dhash)))
+                .err()
+                .unwrap()
+                .code,
+            "invalid_image"
+        );
+    }
+
+    #[test]
+    fn fast_png_3_2_mib_prepare_latency_avoids_decode() {
+        use std::time::Instant;
+
+        // Build a synthetic ~3.2 MiB stripped 1568x980 PNG (mixed high-entropy + smooth bands).
+        let (w, h) = (1568u32, 980u32);
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for y in 0..h {
+            let noisy = y < 485;
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                if noisy {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    rgba[off] = (seed >> 56) as u8;
+                    rgba[off + 1] = (seed >> 48) as u8;
+                    rgba[off + 2] = (seed >> 40) as u8;
+                    rgba[off + 3] = 255;
+                } else {
+                    rgba[off] = (x % 256) as u8;
+                    rgba[off + 1] = (y % 256) as u8;
+                    rgba[off + 2] = 200;
+                    rgba[off + 3] = 255;
+                }
+            }
+        }
+        let png_bytes = crate::appshot::webp::encode_stripped_png_rgba(
+            &rgba,
+            w,
+            h,
+            u64::from(MAX_STORED_LONG_EDGE) * u64::from(MAX_STORED_LONG_EDGE),
+            true,
+        )
+        .unwrap();
+        let dhash = TiledDhash::from_rgba(&rgba, w, h).unwrap();
+        assert!(
+            png_bytes.len() > 2_500_000 && png_bytes.len() <= MAX_PNG_BYTES,
+            "expected ~3.2 MiB synthetic PNG, got {} bytes",
+            png_bytes.len()
+        );
+
+        let mk_input = |with_dhash: bool| AppshotInput {
+            app: "SyntheticApp".into(),
+            bundle_id: "dev.synthetic.app".into(),
+            window_title: "Perf Window".into(),
+            private_mode: false,
+            ax_text: Zeroizing::new("Perf Window\nBody content".into()),
+            ocr_text: Some(Zeroizing::new("Canvas label".into())),
+            reference: None,
+            pinned: false,
+            image: ImageInput::Encoded {
+                mime_type: "image/png".into(),
+                bytes: Zeroizing::new(png_bytes.clone()),
+                original_width: w * 2,
+                original_height: h * 2,
+                pixels_per_unit: 2.0,
+                secure_rects: vec![],
+                opaque_masks: vec![],
+                tiled_dhash: with_dhash.then_some(dhash),
+            },
+        };
+
+        let t_slow = Instant::now();
+        let slow = prepare_appshot(mk_input(false)).unwrap();
+        let slow_ms = t_slow.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!((slow.stored_width, slow.stored_height), (w, h));
+
+        let t_fast = Instant::now();
+        let fast = prepare_appshot(mk_input(true)).unwrap();
+        let fast_ms = t_fast.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!((fast.stored_width, fast.stored_height), (w, h));
+        assert_eq!(fast.tiled_dhash, Some(dhash));
+
+        // Also benchmark single-pass JSON parse + base64 decode + fast prepare end-to-end.
+        let json_payload = serde_json::json!({
+            "v": 1,
+            "app": "SyntheticApp",
+            "bundle": "dev.synthetic.app",
+            "window_title": "Perf Window",
+            "nodes": [
+                {"depth": 0, "role": "AXWindow", "title": "Perf Window"},
+                {"depth": 1, "role": "AXStaticText", "value": "Body content"}
+            ],
+            "ocr": {
+                "v": 1,
+                "engine": "vn-text/3",
+                "status": "ok",
+                "lines": [
+                    {"t": "Body content", "c": 1.0},
+                    {"t": "Keep Apple Pay above the card form", "c": 1.0}
+                ]
+            },
+            "image": {
+                "mime_type": "image/png",
+                "data_base64": encode_base64(&png_bytes),
+                "width": w,
+                "height": h,
+                "original_width": w * 2,
+                "original_height": h * 2,
+                "pixels_per_unit": 2.0,
+                "tiled_dhash_base64": encode_base64(&dhash.to_bytes())
+            }
+        })
+        .to_string();
+        let t_e2e = Instant::now();
+        let ParsedCapture::Appshot(parsed_e2e) =
+            parse_capture_payload(json_payload.as_bytes()).unwrap()
+        else {
+            panic!("expected Appshot");
+        };
+        let prep_e2e = prepare_appshot(*parsed_e2e).unwrap();
+        let e2e_ms = t_e2e.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!((prep_e2e.stored_width, prep_e2e.stored_height), (w, h));
+
+        eprintln!(
+            "[appshot png perf] size={} bytes ({:.2} MiB) slow_prepare={slow_ms:.2} ms fast_prepare={fast_ms:.3} ms single_parse_e2e={e2e_ms:.2} ms",
+            png_bytes.len(),
+            png_bytes.len() as f64 / (1024.0 * 1024.0),
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            fast_ms <= 4.0,
+            "fast prepare_appshot on {:.2} MiB PNG took {fast_ms:.2} ms (budget <= 4.0 ms)",
+            png_bytes.len() as f64 / (1024.0 * 1024.0),
         );
     }
 }

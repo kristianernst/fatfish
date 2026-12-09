@@ -13,6 +13,7 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use super::{Line, Reject, looks_secret};
+use crate::appshot::AxNode as Node;
 use crate::appshot::redact::check_window_exclusion_with_app;
 use crate::ids::Feeder;
 
@@ -269,18 +270,12 @@ struct Capture {
     nodes: Vec<Node>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Node {
-    depth: usize,
-    role: String,
-    subrole: String,
-    title: String,
-    description: String,
-    value: String,
-    url: String,
-    selected: bool,
-    focused: bool,
+struct CaptureRef<'a> {
+    app: &'a str,
+    bundle: &'a str,
+    window_title: &'a str,
+    private_mode: bool,
+    nodes: &'a [Node],
 }
 
 /// What one capture would store: the app's name as the locator, and the text.
@@ -297,11 +292,36 @@ impl Window {
         if capture.v != 1 {
             return Err("unsupported_version".into());
         }
-        let window_title = capture_window_title(&capture);
-        if let Some(reason) = check_window_exclusion_with_app(
-            &capture.bundle,
+        Self::from_parts(
             &capture.app,
+            &capture.bundle,
+            &capture.window_title,
+            capture.private_mode,
+            &capture.nodes,
+        )
+    }
+
+    /// Renders a window capture directly from already-parsed fields and AX nodes,
+    /// avoiding a second JSON parse when callers already deserialized the capture payload.
+    pub(crate) fn from_parts(
+        app: &str,
+        bundle: &str,
+        window_title: &str,
+        private_mode: bool,
+        nodes: &[Node],
+    ) -> Result<Self, Reject> {
+        let capture = CaptureRef {
+            app,
+            bundle,
             window_title,
+            private_mode,
+            nodes,
+        };
+        let resolved_title = capture_window_title(&capture);
+        if let Some(reason) = check_window_exclusion_with_app(
+            capture.bundle,
+            capture.app,
+            resolved_title,
             capture.private_mode,
         ) {
             return Err(Reject::from(reason.code()));
@@ -329,9 +349,9 @@ impl Window {
     }
 }
 
-fn capture_window_title(capture: &Capture) -> &str {
+fn capture_window_title<'a>(capture: &'a CaptureRef<'a>) -> &'a str {
     if !capture.window_title.is_empty() {
-        return capture.window_title.as_str();
+        return capture.window_title;
     }
     if let Some(first) = capture.nodes.first()
         && !first.title.is_empty()
@@ -347,8 +367,8 @@ fn capture_window_title(capture: &Capture) -> &str {
 
 /// Scans every raw capture field before lens filtering or truncation, and rejects
 /// any `AXSecureTextField` node carrying a non-empty value.
-fn capture_has_raw_secret(capture: &Capture) -> bool {
-    if looks_secret(&capture.app) || looks_secret(&capture.window_title) {
+fn capture_has_raw_secret(capture: &CaptureRef<'_>) -> bool {
+    if looks_secret(capture.app) || looks_secret(capture.window_title) {
         return true;
     }
     capture.nodes.iter().any(|node| {
@@ -381,16 +401,16 @@ fn largest(nodes: &[Node], role: &str) -> Option<usize> {
         .max_by_key(|&i| mass(nodes, i))
 }
 
-fn text(capture: &Capture) -> Result<String, Reject> {
-    let nodes = &capture.nodes;
+fn text(capture: &CaptureRef<'_>) -> Result<String, Reject> {
+    let nodes = capture.nodes;
     let Some(window) = nodes.first() else {
         return Ok(String::new());
     };
     let kind = APPS
         .iter()
-        .find(|(_, ids)| ids.contains(&capture.bundle.as_str()))
+        .find(|(_, ids)| ids.contains(&capture.bundle))
         .map_or(Kind::Page, |&(kind, _)| kind);
-    let named = parts(&window.title, &capture.app);
+    let named = parts(&window.title, capture.app);
     let title = named.join(" — ");
     let title = title.as_str();
     match kind {
@@ -422,7 +442,7 @@ fn text(capture: &Capture) -> Result<String, Reject> {
         Kind::Agent => {
             let body = render(nodes, 0, false);
             let page = largest(nodes, "AXWebArea")
-                .map(|i| parts(&nodes[i].title, &capture.app).join(" — "))
+                .map(|i| parts(&nodes[i].title, capture.app).join(" — "))
                 .unwrap_or_default();
             let heading = body
                 .lines()
@@ -521,8 +541,8 @@ fn main_landmark(nodes: &[Node], web_area: usize) -> Option<usize> {
 }
 
 /// A browser's page, or any other app's window read like one.
-fn page(capture: &Capture) -> Result<String, Reject> {
-    let nodes = &capture.nodes;
+fn page(capture: &CaptureRef<'_>) -> Result<String, Reject> {
+    let nodes = capture.nodes;
     let window = &nodes[0];
     // The page: the web area holding the most text (a browser's tab, or a web-view app's body).
     let (title, url, root) = match largest(nodes, "AXWebArea") {
@@ -531,14 +551,14 @@ fn page(capture: &Capture) -> Result<String, Reject> {
             let title = [&page.title, &page.description]
                 .into_iter()
                 .find(|t| !t.trim().is_empty())
-                .map_or_else(|| untitled(&window.title, &capture.app), |t| t.trim());
+                .map_or_else(|| untitled(&window.title, capture.app), |t| t.trim());
             let url = match page.url.trim() {
                 "" => address(nodes),
                 url => url,
             };
             (title, url, main_landmark(nodes, i).unwrap_or(i))
         }
-        None => (untitled(&window.title, &capture.app), "", 0),
+        None => (untitled(&window.title, capture.app), "", 0),
     };
     let head = [title, url];
     fit(&head, &clean(&render(nodes, root, true), &head), start)

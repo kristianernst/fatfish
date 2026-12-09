@@ -456,6 +456,12 @@ fn criterion_d_webp_validator_rejects_bad_containers_and_stores_clean_webp() {
             "bundle": "dev.synthetic.browser",
             "window_title": "Spec",
             "ax_text": format!("Spec window {label}"),
+            "ocr": {
+                "v": 1,
+                "engine": "vn-text/3",
+                "status": "ok",
+                "lines": []
+            },
             "image": {
                 "mime_type": "image/webp",
                 "data_base64": encode_base64(bytes)
@@ -642,6 +648,14 @@ fn criterion_g_consent_context_tag_safe_show_image_and_atomic_forget_expiry() {
         "bundle": "dev.synthetic.design",
         "window_title": "Architecture Canvas",
         "ax_text": "Architecture Canvas\nPaired appshot diagram layout",
+        "ocr": {
+            "v": 1,
+            "engine": "vn-text/3",
+            "status": "ok",
+            "lines": [
+                {"t": "Architecture Canvas", "c": 1.0}
+            ]
+        },
         "image": {
             "mime_type": "image/webp",
             "data_base64": encode_base64(&webp),
@@ -1168,4 +1182,404 @@ fn security_and_edge_regressions() {
         !world_dir.join("views").exists(),
         "must never create views dir through symlinked cache parent"
     );
+}
+
+/// Wave 7A end-to-end integration tests:
+/// 1. Raw-AX bigram dedup prevents sidebars dropped by `lens.rs` from leaking back via OCR,
+///    and emits NO `## Visible screen text` heading when zero OCR lines survive.
+/// 2. Canvas-only fixture (empty AX, text only in OCR) stores filtered OCR lines under
+///    `## Visible screen text`, dropping icon-glyph junk (`"8Z:tL"`, `"D B <>"`) and `< 0.5`.
+/// 3. Secret split across two OCR lines is caught by the no-separator join and drops BOTH
+///    text and pixels (`secret_detected`).
+/// 4. Missing `ocr` or `ocr.status != "ok"` (`"timeout"`, `"failed"`, `"too_large"`) stores
+///    text-only with `"image": false, "image_dropped": "ocr_required"` (0 image bytes stored).
+/// 5. Pre-supplied `tiled_dhash_base64` with stripped PNG skips `decode_png_rgba` and still
+///    rejects PNGs carrying `eXIf` / `tEXt` / `iCCP` chunks.
+#[test]
+fn wave7a_structured_ocr_raw_ax_dedup_fail_closed_gate_and_fast_png() {
+    use fatfish::appshot::{ParsedCapture, encode_stripped_png, parse_capture_payload};
+
+    let home = TempHome::new("w7a-ocr");
+    assert_eq!(home.run(&["init"], "").code, 0);
+    assert_eq!(
+        home.run(&["source", "enable", "window", "--images"], "")
+            .code,
+        0
+    );
+
+    let clean_webp = encode_base64(&synthetic_webp_vp8l(320, 200));
+
+    // 1. Raw AX covers all visible text (including a Slack sidebar dropped by `lens.rs`!):
+    //    stores image with NO `## Visible screen text` section and NEVER leaks sidebar text.
+    let slack_payload = json!({
+        "v": 1,
+        "app": "Slack",
+        "bundle": "com.tinyspeck.slackmacgap",
+        "window_title": "general (Channel) - Acme - Slack",
+        "nodes": [
+            {"depth": 0, "role": "AXWindow", "title": "general (Channel) - Acme - Slack"},
+            {"depth": 1, "role": "AXGroup"},
+            {"depth": 2, "role": "AXWebArea", "title": "general (Channel) - Acme - Slack"},
+            {"depth": 3, "role": "AXOutline", "description": "Channels and direct messages"},
+            {"depth": 4, "role": "AXRow"},
+            {"depth": 5, "role": "AXStaticText", "value": "Quarterly compensation review"},
+            {"depth": 4, "role": "AXRow"},
+            {"depth": 5, "role": "AXStaticText", "value": "Private hiring pipeline"},
+            {"depth": 3, "role": "AXGroup"},
+            {"depth": 4, "role": "AXHeading"},
+            {"depth": 5, "role": "AXStaticText", "value": "general"},
+            {"depth": 4, "role": "AXList"},
+            {"depth": 5, "role": "AXGroup"},
+            {"depth": 6, "role": "AXStaticText", "value": "Ada Lovelace"},
+            {"depth": 6, "role": "AXStaticText", "value": "Ship the lens table today?"}
+        ],
+        "ocr": {
+            "v": 1,
+            "engine": "vn-text/3",
+            "status": "ok",
+            "lines": [
+                {"t": "Quarterly compensation review", "c": 1.0},
+                {"t": "Quarterly compensation rev…", "c": 0.96},
+                {"t": "Private hiring pipeline", "c": 1.0},
+                {"t": "Ship the lens table today?", "c": 1.0},
+                {"t": "8Z:tL", "c": 1.0},
+                {"t": "D B <>", "c": 1.0},
+                {"t": "Blurry ghost artifact", "c": 0.35}
+            ]
+        },
+        "image": {
+            "mime_type": "image/webp",
+            "data_base64": clean_webp,
+            "original_width": 640,
+            "original_height": 400
+        }
+    })
+    .to_string();
+    let cap_slack = home.run(&["capture", "--image"], &slack_payload);
+    assert_eq!(cap_slack.code, 0, "stderr={}", cap_slack.err);
+    let slack_json = cap_slack.first_json();
+    assert_eq!(slack_json["status"], "ok");
+    assert_eq!(slack_json["image"], true);
+    let slack_id = slack_json["id"].as_str().unwrap().to_owned();
+    let shown_slack = home.run(&["show", "--id", &slack_id], "");
+    assert_eq!(shown_slack.code, 0, "stderr={}", shown_slack.err);
+    let slack_text = shown_slack.first_json()["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        slack_text.contains("Ship the lens table today?"),
+        "{slack_text}"
+    );
+    assert!(
+        !slack_text.contains("## Visible screen text"),
+        "expected no OCR section when raw AX covers all text: {slack_text}"
+    );
+    assert!(
+        !slack_text.contains("Quarterly compensation") && !slack_text.contains("Private hiring"),
+        "dropped sidebar must NEVER leak back via OCR: {slack_text}"
+    );
+
+    // 2. Canvas-only fixture (empty AX, text only in OCR) stores filtered OCR lines under
+    //    `## Visible screen text`, dropping icon-glyph junk and low-confidence lines.
+    let canvas_payload = json!({
+        "v": 1,
+        "app": "Figma",
+        "bundle": "com.figma.Desktop",
+        "window_title": "",
+        "nodes": [],
+        "ocr": {
+            "v": 1,
+            "engine": "vn-text/3",
+            "status": "ok",
+            "lines": [
+                {"t": "Keep Apple Pay above the card form", "c": 1.0},
+                {"t": "8Z:tL", "c": 1.0},
+                {"t": "D B <>", "c": 1.0},
+                {"t": "Low confidence noise line", "c": 0.45},
+                {"t": "Primary checkout button", "c": 0.92}
+            ]
+        },
+        "image": {
+            "mime_type": "image/webp",
+            "data_base64": clean_webp,
+            "original_width": 640,
+            "original_height": 400
+        }
+    })
+    .to_string();
+    let cap_canvas = home.run(&["capture", "--image"], &canvas_payload);
+    assert_eq!(cap_canvas.code, 0, "stderr={}", cap_canvas.err);
+    let canvas_json = cap_canvas.first_json();
+    assert_eq!(canvas_json["status"], "ok");
+    assert_eq!(canvas_json["image"], true);
+    let canvas_id = canvas_json["id"].as_str().unwrap().to_owned();
+    let shown_canvas = home.run(&["show", "--id", &canvas_id], "");
+    assert_eq!(shown_canvas.code, 0, "stderr={}", shown_canvas.err);
+    assert_eq!(
+        shown_canvas.first_json()["text"].as_str().unwrap(),
+        "## Visible screen text\nKeep Apple Pay above the card form\nPrimary checkout button"
+    );
+
+    // 3. Secret split across two OCR lines drops BOTH text and pixels (`secret_detected`).
+    let secret_home = TempHome::new("w7a-wrapped-secret");
+    assert_eq!(secret_home.run(&["init"], "").code, 0);
+    assert_eq!(
+        secret_home
+            .run(&["source", "enable", "window", "--images"], "")
+            .code,
+        0
+    );
+    for (label, line1, line2) in [
+        (
+            "prefix-split",
+            "sk-ant-",
+            "api03-AbCdEfGhIjKlMnOpQrStUvWx012345",
+        ),
+        (
+            "token-split",
+            "sk-ant-api03-",
+            "AbCdEfGhIjKlMnOpQrStUvWx0123456789",
+        ),
+        (
+            "openai-length-split",
+            "sk-proj-AbCdEf",
+            "GhIjKlMnOpQrStUvWx0123456789",
+        ),
+    ] {
+        let wrapped_secret = json!({
+            "v": 1,
+            "app": "SyntheticTerm",
+            "bundle": "dev.synthetic.term",
+            "window_title": "Terminal",
+            "ax_text": "Terminal\nBenign shell prompt",
+            "ocr": {
+                "v": 1,
+                "engine": "vn-text/3",
+                "status": "ok",
+                "lines": [
+                    {"t": line1, "c": 0.95},
+                    {"t": line2, "c": 0.95}
+                ]
+            },
+            "image": {
+                "mime_type": "image/webp",
+                "data_base64": clean_webp,
+                "original_width": 640,
+                "original_height": 400
+            }
+        })
+        .to_string();
+        let res = secret_home.run(&["capture", "--image"], &wrapped_secret);
+        assert_eq!(res.code, 1, "{label}: wrapped OCR secret must fail closed");
+        assert_eq!(res.first_json()["code"], "secret_detected", "{label}");
+    }
+    // Even partial OCR lines under `status: "timeout"` carrying a wrapped secret fail closed!
+    let timeout_secret = json!({
+        "v": 1,
+        "app": "SyntheticTerm",
+        "bundle": "dev.synthetic.term",
+        "window_title": "Terminal",
+        "ax_text": "Terminal\nBenign shell prompt",
+        "ocr": {
+            "v": 1,
+            "engine": "vn-text/3",
+            "status": "timeout",
+            "lines": [
+                {"t": "sk-ant-", "c": 0.9},
+                {"t": "api03-AbCdEfGhIjKlMnOpQrStUvWx012345", "c": 0.9}
+            ]
+        },
+        "image": {
+            "mime_type": "image/webp",
+            "data_base64": clean_webp
+        }
+    })
+    .to_string();
+    let res = secret_home.run(&["capture", "--image"], &timeout_secret);
+    assert_eq!(res.code, 1);
+    assert_eq!(res.first_json()["code"], "secret_detected");
+    assert!(
+        secret_home.run(&["recent"], "").out.trim().is_empty(),
+        "zero text or image rows must be stored after secret_detected"
+    );
+
+    // 4. Missing `ocr` (0.2.4 client) and `ocr.status != "ok"` (`timeout`, `failed`, `too_large`)
+    //    store text-only with `"image": false, "image_dropped": "ocr_required"` and 0 image bytes.
+    let missing_ocr = json!({
+        "v": 1,
+        "app": "SyntheticNotes",
+        "bundle": "dev.synthetic.notes",
+        "window_title": "Release checklist",
+        "nodes": [
+            {"depth": 0, "role": "AXWindow", "title": "Release checklist"},
+            {"depth": 1, "role": "AXTextArea", "value": "Legacy client sent image without OCR"}
+        ],
+        "image": {
+            "mime_type": "image/webp",
+            "data_base64": clean_webp,
+            "original_width": 640,
+            "original_height": 400
+        }
+    })
+    .to_string();
+    let cap_missing = home.run(&["capture", "--image"], &missing_ocr);
+    assert_eq!(cap_missing.code, 0, "stderr={}", cap_missing.err);
+    let missing_json = cap_missing.first_json();
+    assert_eq!(missing_json["status"], "ok");
+    assert_eq!(missing_json["image"], false);
+    assert_eq!(missing_json["image_dropped"], "ocr_required");
+    let missing_id = missing_json["id"].as_str().unwrap().to_owned();
+    let missing_text = home.run(&["show", "--id", &missing_id], "");
+    assert!(
+        missing_text.first_json()["text"]
+            .as_str()
+            .unwrap()
+            .contains("Legacy client sent image without OCR")
+    );
+    let missing_img = home.run(&["show", "--id", &missing_id, "--image"], "");
+    assert_eq!(missing_img.code, 1);
+    assert_eq!(missing_img.first_json()["code"], "image_not_found");
+
+    for status in ["timeout", "failed", "too_large"] {
+        let non_ok_ocr = json!({
+            "v": 1,
+            "app": "SyntheticNotes",
+            "bundle": "dev.synthetic.notes",
+            "window_title": format!("OCR {status}"),
+            "ax_text": format!("OCR {status}\nText survives when OCR reports {status}"),
+            "ocr": {
+                "v": 1,
+                "engine": "vn-text/3",
+                "status": status,
+                "lines": []
+            },
+            "image": {
+                "mime_type": "image/webp",
+                "data_base64": clean_webp
+            }
+        })
+        .to_string();
+        let cap = home.run(&["capture", "--image"], &non_ok_ocr);
+        assert_eq!(cap.code, 0, "status={status} stderr={}", cap.err);
+        let j = cap.first_json();
+        assert_eq!(j["status"], "ok", "status={status}");
+        assert_eq!(j["image"], false, "status={status}");
+        assert_eq!(j["image_dropped"], "ocr_required", "status={status}");
+        let id = j["id"].as_str().unwrap();
+        let no_img = home.run(&["show", "--id", id, "--image"], "");
+        assert_eq!(no_img.code, 1, "status={status}");
+        assert_eq!(
+            no_img.first_json()["code"],
+            "image_not_found",
+            "status={status}"
+        );
+    }
+
+    // 5. Pre-supplied `tiled_dhash_base64` with stripped PNG skips `decode_png_rgba` and still
+    //    rejects PNGs carrying `eXIf` / `tEXt` / `iCCP` chunks.
+    let rgba = vec![80u8; 64 * 48 * 4];
+    let stripped_png = encode_stripped_png(&rgba, 64, 48).unwrap();
+    let dhash = TiledDhash::from_rgba(&rgba, 64, 48).unwrap();
+    let dhash_b64 = encode_base64(&dhash.to_bytes());
+
+    let fast_payload = json!({
+        "v": 1,
+        "app": "SyntheticDesign",
+        "bundle": "dev.synthetic.design",
+        "window_title": "Fast Path",
+        "ax_text": "Fast Path\nPre-hashed stripped PNG",
+        "ocr": {
+            "v": 1,
+            "engine": "vn-text/3",
+            "status": "ok",
+            "lines": [{"t": "Fast Path", "c": 1.0}]
+        },
+        "image": {
+            "mime_type": "image/png",
+            "data_base64": encode_base64(&stripped_png),
+            "width": 64,
+            "height": 48,
+            "original_width": 128,
+            "original_height": 96,
+            "pixels_per_unit": 2.0,
+            "tiled_dhash_base64": dhash_b64
+        }
+    })
+    .to_string();
+    let ParsedCapture::Appshot(parsed_fast) =
+        parse_capture_payload(fast_payload.as_bytes()).unwrap()
+    else {
+        panic!("expected Appshot");
+    };
+    let prep_fast = prepare_appshot(*parsed_fast).unwrap();
+    assert_eq!((prep_fast.stored_width, prep_fast.stored_height), (64, 48));
+    assert_eq!(prep_fast.tiled_dhash, Some(dhash));
+
+    let cap_fast = home.run(&["capture", "--image"], &fast_payload);
+    assert_eq!(cap_fast.code, 0, "stderr={}", cap_fast.err);
+    assert_eq!(cap_fast.first_json()["image"], true);
+
+    // Inject eXIf / tEXt / iCCP into the stripped PNG before IEND; fast path must reject all!
+    let png_crc = |data: &[u8]| -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    };
+    for chunk_tag in [b"eXIf", b"tEXt", b"iCCP"] {
+        let meta = b"forbidden-metadata";
+        let mut chunk = Vec::with_capacity(12 + meta.len());
+        chunk.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(chunk_tag);
+        chunk.extend_from_slice(meta);
+        chunk.extend_from_slice(&png_crc(&chunk[4..]).to_be_bytes());
+
+        let mut dirty_png = Vec::with_capacity(stripped_png.len() + chunk.len());
+        dirty_png.extend_from_slice(&stripped_png[..stripped_png.len() - 12]);
+        dirty_png.extend_from_slice(&chunk);
+        dirty_png.extend_from_slice(&stripped_png[stripped_png.len() - 12..]);
+
+        let dirty_payload = json!({
+            "v": 1,
+            "app": "SyntheticDesign",
+            "bundle": "dev.synthetic.design",
+            "window_title": "Dirty PNG",
+            "ax_text": "Dirty PNG\nShould reject metadata chunk",
+            "ocr": {
+                "v": 1,
+                "engine": "vn-text/3",
+                "status": "ok",
+                "lines": []
+            },
+            "image": {
+                "mime_type": "image/png",
+                "data_base64": encode_base64(&dirty_png),
+                "width": 64,
+                "height": 48,
+                "original_width": 64,
+                "original_height": 48,
+                "tiled_dhash_base64": dhash_b64
+            }
+        })
+        .to_string();
+        let res = home.run(&["capture", "--image"], &dirty_payload);
+        assert_eq!(
+            res.code,
+            1,
+            "chunk {:?} must fail",
+            std::str::from_utf8(chunk_tag)
+        );
+        assert_eq!(
+            res.first_json()["code"],
+            "invalid_image",
+            "chunk {:?}",
+            std::str::from_utf8(chunk_tag)
+        );
+    }
 }
