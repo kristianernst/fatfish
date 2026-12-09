@@ -67,6 +67,22 @@ enum Snapshot {
         }
     }
 
+    static func openSyntheticLightbox(
+        model: AppModel,
+        itemID: String,
+        scheme: ColorScheme
+    ) async {
+        let previousAppearance = NSApp?.appearance
+        NSApp?.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        defer { NSApp?.appearance = previousAppearance }
+        guard let item = model.moments.flatMap(\.items).first(where: { $0.id == itemID }) else { return }
+        model.openLightbox(for: item)
+        for _ in 0..<200 {
+            if !model.isLoadingLightbox && model.lightboxText != nil { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     static func write(to directory: URL) async -> Int32 {
         let model = AppModel(options: .current)
         await model.refresh()
@@ -80,7 +96,35 @@ enum Snapshot {
             RenderCase(name: "timeline-light", scheme: .light, view: timeline),
             RenderCase(name: "timeline-dark", scheme: .dark, view: timeline),
             RenderCase(name: "timeline-reduced-transparency", scheme: .light, solid: true, view: timeline),
-            RenderCase(name: "appshot-hud-light", scheme: .light, view: AnyView(HUDPlate())),
+            RenderCase(name: "pictures-dark", scheme: .dark, expectedSize: Metric.window, view: timeline) {
+                model.closeLightbox()
+                model.query = ""
+                model.scope = .pictures
+                await model.refreshTimeline()
+            },
+            RenderCase(name: "pictures-light", scheme: .light, expectedSize: Metric.window, view: timeline) {
+                model.closeLightbox()
+                model.query = ""
+                model.scope = .pictures
+                await model.refreshTimeline()
+            },
+            RenderCase(name: "lightbox-dark", scheme: .dark, expectedSize: Metric.window, view: timeline) {
+                model.query = ""
+                model.scope = .pictures
+                await model.refreshTimeline()
+                await openSyntheticLightbox(model: model, itemID: "i3", scheme: .dark)
+            },
+            RenderCase(name: "lightbox-light", scheme: .light, expectedSize: Metric.window, view: timeline) {
+                model.query = ""
+                model.scope = .pictures
+                await model.refreshTimeline()
+                await openSyntheticLightbox(model: model, itemID: "i3", scheme: .light)
+            },
+            RenderCase(name: "appshot-hud-light", scheme: .light, view: AnyView(HUDPlate())) {
+                model.closeLightbox()
+                model.clearSearch()
+                await model.refreshTimeline()
+            },
             RenderCase(name: "appshot-hud-dark", scheme: .dark, view: AnyView(HUDPlate())),
             RenderCase(name: "settings-light", scheme: .light, view: AnyView(SettingsPlate())) { model.settingsTab = .sources },
             RenderCase(name: "settings-dark", scheme: .dark, view: AnyView(SettingsPlate())) { model.settingsTab = .permissions },

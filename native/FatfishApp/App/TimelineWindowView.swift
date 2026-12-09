@@ -28,6 +28,7 @@ struct TimelineWindowView: View {
             }
             .onChange(of: model.searchRequests) {
                 if !model.showsFirstRunSetup && !(model.isShowingOnboard && model.onboard.isOpen) {
+                    if model.lightboxItem != nil { model.closeLightbox() }
                     searchFocused = true
                 }
             }
@@ -176,12 +177,17 @@ struct TimelineContent: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityHidden(model.inspected != nil)
+        .accessibilityHidden(model.inspected != nil || model.lightboxItem != nil)
         .background { WindowBackdrop(surface: .canvas).ignoresSafeArea() }
         .overlay {
-            if let item = model.inspected { InspectOverlay(item: item).transition(.opacity) }
+            if let item = model.lightboxItem {
+                LightboxView(item: item).transition(.opacity)
+            } else if let item = model.inspected {
+                InspectOverlay(item: item).transition(.opacity)
+            }
         }
         .animation(reduceMotion ? Motion.reduced : Motion.quick, value: model.inspected?.id)
+        .animation(reduceMotion ? Motion.reduced : Motion.quick, value: model.lightboxItem?.id)
         .focusable(interactions: .edit)
         .focused($hasKeyboard)
         .focusEffectDisabled()
@@ -192,9 +198,20 @@ struct TimelineContent: View {
         // A closed sheet or overlay hands the keyboard back, so the arrows work without a click.
         .onChange(of: model.sheet) { _, sheet in if sheet == nil { hasKeyboard = true } }
         .onChange(of: model.inspected) { _, item in if item == nil { hasKeyboard = true } }
+        .onChange(of: model.lightboxItem) { _, item in if item == nil { hasKeyboard = true } }
     }
 
     private func press(_ press: KeyPress) -> KeyPress.Result {
+        // Trap navigation keys while LightboxView is open so arrows/j/k/Tab/Return cannot act
+        // on the background timeline; allow Command shortcuts (⌘F, ⌘G, ⌘C, ⌘+, ⌘−, ⌘0) through.
+        if model.lightboxItem != nil {
+            if press.modifiers.contains(.command) { return .ignored }
+            if press.key == .escape {
+                model.closeLightbox()
+                return .handled
+            }
+            return .handled
+        }
         // Trap navigation keys while InspectOverlay is open so arrows/j/k/Tab/Return cannot act
         // on the background timeline; allow Command shortcuts (e.g. ⌘C) through for text selection.
         if model.inspected != nil {
@@ -220,10 +237,13 @@ struct TimelineContent: View {
         case .return:
             pane = .reading
             if model.itemSelection == nil { model.moveItem(0) }
-        case .space: model.toggleInspect()
+        case .space:
+            openSelectedOrFirstItem()
         case "/": model.focusSearch()
         case .escape:
-            if model.inspected != nil {
+            if model.lightboxItem != nil {
+                model.closeLightbox()
+            } else if model.inspected != nil {
                 model.inspect(nil)
             } else if pane == .reading {
                 pane = .timeline
@@ -236,6 +256,21 @@ struct TimelineContent: View {
         default: return .ignored
         }
         return .handled
+    }
+
+    /// Space opens pictured items in the multimodal Lightbox and non-pictured items in InspectOverlay.
+    private func openSelectedOrFirstItem() {
+        guard let items = model.selected?.items else { return }
+        let target = items.first { $0.id == model.itemSelection }
+            ?? items.first(where: \.hasImage)
+            ?? items.first
+        guard let target else { return }
+        if target.hasImage {
+            model.inspect(nil)
+            model.openLightbox(for: target)
+        } else {
+            model.inspect(target)
+        }
     }
 
     /// As many steps as the focused column has rows: enough to reach either end.
@@ -351,7 +386,7 @@ private struct MomentRow: View {
 
 /// Where a search looks. Shown only while the search field has the cursor, or a filter is on. A
 /// strip of subtle glass; the chosen scope is a selection-grey segment in full ink.
-private struct ScopeBar: View {
+struct ScopeBar: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -360,14 +395,16 @@ private struct ScopeBar: View {
         let palette = AppPalette.of(scheme, contrast: contrast)
         HStack(spacing: 0) {
             GlassEffectContainer {
-                HStack(spacing: 2) {
+                HStack(spacing: 1) {
                     ForEach(SearchScope.allCases) { scope in
                         let chosen = scope == model.scope
                         Button(scope.label) { model.scope = scope }
                             .buttonStyle(.plain)
                             .font(.compactControl)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(chosen ? palette.ink.color : palette.ink2.color)
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 8)
                             .frame(height: Metric.compactControlHeight - 4)
                             .background(chosen ? palette.selection.color : .clear, in: .capsule)
                             .contentShape(.capsule)
@@ -380,7 +417,7 @@ private struct ScopeBar: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, Metric.gutter + 2)
+        .padding(.horizontal, Metric.gutter)
         .padding(.top, 8)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Search in")
@@ -446,7 +483,7 @@ private struct EmptyTimeline: View {
                     .padding(.top, 6)
             }
         } else if model.isFiltered {
-            Button("Clear search") { model.clearSearch() }
+            Button(RPCRequest.words(model.query).isEmpty ? "Show all" : "Clear search") { model.clearSearch() }
                 .buttonStyle(PillButtonStyle())
                 .padding(.top, 6)
         }
@@ -471,12 +508,22 @@ private struct EmptyTimeline: View {
     private var title: String {
         if case .failure(let error) = model.status { return error.sentence }
         if let error = model.timelineError { return error.sentence }
+        if model.scope == .pictures {
+            return RPCRequest.words(model.query).isEmpty ? "No pictures yet" : "No matching pictures"
+        }
         return model.isFiltered ? "No matches" : "Nothing yet"
     }
 
     private var detail: String? {
         if let error = model.timelineError {
             return error == .journalUnavailable ? "Check the folder and key permissions." : nil
+        }
+        if model.scope == .pictures {
+            guard RPCRequest.words(model.query).isEmpty else { return nil }
+            if case .success = model.status {
+                return "Window captures with pictures and image notes appear here."
+            }
+            return nil
         }
         return switch model.status {
         case .failure(.notInstalled): "Install the fatfish CLI:"
