@@ -8,7 +8,7 @@ import Foundation
 nonisolated enum OCRCommand {
     /// Default timeout for cold headless `--ocr-stdin` CLI invocations (interactive window
     /// captures in `WindowCaptureBridge` stay capped at `VisionOCR.defaultTimeout` = 400 ms).
-    static let defaultTimeout: Duration = .seconds(4)
+    static let defaultTimeout: Duration = .seconds(15)
 
     /// Parses an optional `--timeout-ms <positive-int>` CLI override (capped at 120 s), falling
     /// back to `defaultTimeout` when absent or invalid.

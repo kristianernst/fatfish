@@ -181,6 +181,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return (captureRegistered, onboardRegistered)
         }
         model.start()
+        if !LaunchOptions.current.synthetic {
+            VisionOCR.warmUpInBackground()
+        }
         follow()
         if !LaunchOptions.current.background {
             showTimeline()

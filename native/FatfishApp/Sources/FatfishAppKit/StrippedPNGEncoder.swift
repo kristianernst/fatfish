@@ -50,6 +50,12 @@ public struct RedactedBitmap: @unchecked Sendable {
                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
             ) else { return }
 
+            // Flatten any alpha onto solid white before drawing so dark text on transparent PNGs
+            // never collapses to invisible black-on-black during Vision OCR (Security Invariant #1/#2).
+            if let white = CGColor(colorSpace: space, components: [1, 1, 1, 1]) {
+                context.setFillColor(white)
+                context.fill(CGRect(x: 0, y: 0, width: size.width, height: size.height))
+            }
             context.interpolationQuality = (size.width == image.width && size.height == image.height) ? .none : .high
             context.draw(image, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
 

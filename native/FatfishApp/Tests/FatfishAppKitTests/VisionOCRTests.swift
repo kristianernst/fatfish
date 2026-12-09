@@ -3,6 +3,7 @@ import CoreText
 import Foundation
 import ImageIO
 import Testing
+import UniformTypeIdentifiers
 import Vision
 import os
 
@@ -533,6 +534,51 @@ enum VisionTestWarmup {
         let oversizedRun = try runPipe(oversized)
         #expect(oversizedRun.exitCode == 0)
         #expect(oversizedRun.parsed == OCRResult(v: 1, engine: "vn-text/3", status: .tooLarge, lines: []))
+    }
+
+    @Test func transparentPNGCompositesOntoWhiteForOCR() throws {
+        // Draw dark text onto a fully transparent RGBA canvas (alpha = 0 background).
+        let width = 880
+        let height = 220
+        let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+
+        let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 36, nil)
+        let dark = try #require(CGColor(colorSpace: space, components: [0.05, 0.05, 0.05, 1.0]))
+        let attrs: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: dark,
+        ]
+        let attrStr = CFAttributedStringCreate(nil, "Keep Apple Pay visible" as CFString, attrs as CFDictionary)!
+        let ctLine = CTLineCreateWithAttributedString(attrStr)
+        ctx.textPosition = CGPoint(x: 40, y: 90)
+        CTLineDraw(ctLine, ctx)
+
+        let transparentCG = try #require(ctx.makeImage())
+        let rawPNG = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(
+            rawPNG as CFMutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ))
+        CGImageDestinationAddImage(dest, transparentCG, nil)
+        #expect(CGImageDestinationFinalize(dest))
+
+        let outcome = VisionOCR.processPNGData(rawPNG as Data, timeout: .seconds(15))
+        #expect(outcome.exitCode == 0)
+        #expect(outcome.result.status == .ok)
+        let joined = outcome.result.lines.map(\.t).joined(separator: "\n")
+        #expect(joined.contains("Keep Apple Pay visible"), "transparent PNG must composite onto white, got: \(joined)")
     }
 
     @Test func ocrStdinSubprocessEndToEndWhenAppBinaryProvided() throws {

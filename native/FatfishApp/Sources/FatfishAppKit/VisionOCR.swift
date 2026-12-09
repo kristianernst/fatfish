@@ -599,6 +599,34 @@ public enum VisionOCR {
         return .now() + .nanoseconds(clamped)
     }
 
+    /// Runs a one-shot background Vision warm-up on a tiny synthetic opaque bitmap so macOS
+    /// compiles the on-device Neural Engine text model once after app launch (avoiding cold-compile
+    /// timeouts on the first hotkey capture or `--ocr-stdin` call). Never reads user data or disk.
+    public static func warmUpInBackground() {
+        DispatchQueue.global(qos: .utility).async {
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                let ctx = CGContext(
+                    data: nil,
+                    width: 64,
+                    height: 32,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: space,
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                )
+            else { return }
+            if let white = CGColor(colorSpace: space, components: [1, 1, 1, 1]) {
+                ctx.setFillColor(white)
+                ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 32))
+            }
+            guard let cgImage = ctx.makeImage(),
+                let bitmap = RedactedBitmap(cgImage)
+            else { return }
+            defer { bitmap.scrub() }
+            _ = recognize(bitmap: bitmap, timeout: .seconds(120))
+        }
+    }
+
     private static func truncateUTF8(_ text: String, maxBytes: Int) -> String {
         guard maxBytes > 0 else { return "" }
         if text.utf8.count <= maxBytes { return text }
