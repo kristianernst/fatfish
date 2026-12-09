@@ -1072,20 +1072,28 @@ pub(super) fn build_cache_entry(
     stat: &FileStat,
     file: &File,
     result: &CodexStreamResult,
+    prior_flags: u32,
 ) -> CacheEntry {
-    let mut flags = 0u32;
+    let mut flags = prior_flags & FLAG_FUTURE;
     if result.counts.saw_future {
         flags |= FLAG_FUTURE;
     }
     if result.outcome.hit_deadline {
         flags |= FLAG_PARTIAL;
     }
+    let effective_stat = if result.outcome.consumed_offset > stat.size {
+        file.metadata()
+            .map(|m| FileStat::from_meta(&m))
+            .unwrap_or(*stat)
+    } else {
+        *stat
+    };
     let tail_tag = key
         .tail_tag_file(file, result.outcome.consumed_offset)
         .unwrap_or([0u8; 8]);
     CacheEntry {
         path_tag,
-        stat_tag: key.stat_tag(stat),
+        stat_tag: key.stat_tag(&effective_stat),
         offset: result.outcome.consumed_offset,
         counter: result.prompt_counter,
         flags,
@@ -1128,11 +1136,11 @@ impl Cli {
                     let Ok((mut file, open_stat)) = open_regular_nofollow(&path) else {
                         continue;
                     };
-                    let (start_offset, start_counter) = match (cache, key, path_tag) {
-                        (Some(c), Some(k), Some(pt)) => {
-                            c.tail_resume(&pt, &open_stat, &file, k).unwrap_or((0, 0))
-                        }
-                        _ => (0, 0),
+                    let (start_offset, start_counter, prior_flags) = match (cache, key, path_tag) {
+                        (Some(c), Some(k), Some(pt)) => c
+                            .tail_resume(&pt, &open_stat, &file, k)
+                            .unwrap_or((0, 0, 0)),
+                        _ => (0, 0, 0),
                     };
                     let Ok(res) = parse_file(
                         &mut reader,
@@ -1146,7 +1154,14 @@ impl Cli {
                         continue;
                     };
                     if let (Some(k), Some(pt)) = (key, path_tag) {
-                        updates.push(build_cache_entry(k, pt, &open_stat, &file, &res));
+                        updates.push(build_cache_entry(
+                            k,
+                            pt,
+                            &open_stat,
+                            &file,
+                            &res,
+                            prior_flags,
+                        ));
                     }
                     lines.extend(res.lines);
                     counts.add(res.counts);

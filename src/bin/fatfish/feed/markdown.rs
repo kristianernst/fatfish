@@ -141,7 +141,17 @@ fn slugify(title: &str, fallback_index: usize) -> String {
         return format!("section_{fallback_index}");
     }
     // Cap slug length to leave generous room for `md:<16hex>#`, `_pN`, and `-rev` under 200 bytes.
-    cut(&slug, 120).trim_end_matches('-').to_owned()
+    let trimmed = cut(&slug, 120).trim_end_matches('-');
+    // Never let a base slug end in `-<digits>`, which `context::split_revision` and
+    // `resolve_note_revision` reserve for content revisions (`-2`, `-3`, ...).
+    if let Some((head, tail)) = trimmed.rsplit_once('-')
+        && !head.is_empty()
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        return format!("{head}_{tail}");
+    }
+    trimmed.to_owned()
 }
 
 /// Splits `markdown` at `#`, `##`, `###` headings outside fenced code blocks and
@@ -625,5 +635,22 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn numbered_headings_never_collide_with_revision_suffixes() {
+        let md = "## Phase\nFirst phase body\n\n## Phase 2\nSecond phase body\n\n## Step 1 2\nNested numbers\n";
+        let sections = split_sections(md);
+        let slugs: Vec<&str> = sections.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(slugs, ["phase", "phase_2", "step-1_2"]);
+        for slug in slugs {
+            let ends_dash_digits = slug
+                .rsplit_once('-')
+                .is_some_and(|(_, t)| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()));
+            assert!(
+                !ends_dash_digits,
+                "slug {slug:?} must never end in -<digits>"
+            );
+        }
     }
 }

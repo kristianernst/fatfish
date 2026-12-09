@@ -4,6 +4,9 @@
 //! Zero plaintext paths, filenames, timestamps, or owner ids appear anywhere in
 //! the file: all identifiers and stat tuples are keyed HMAC-SHA256 digests under
 //! a purpose-derived subkey (`HMAC(agents.key, "fatfish:feed-stat:v1")`).
+//! Numeric state needed for resumable sync (byte offsets, prompt counters, flags,
+//! parser revisions, `device_sequence`, and `feed_epoch`) is stored as authenticated
+//! binary integers covered by the full-file HMAC-SHA256 trailer.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -401,6 +404,7 @@ impl StatCache {
             return Err(err);
         }
         exclude_from_backup(&dest);
+        reap_stale_cache_temps(dir);
         Ok(CacheFileId::stat(&dest))
     }
 
@@ -420,8 +424,8 @@ impl StatCache {
         })
     }
 
-    /// For tailing feeders (`claude`, `codex`): returns `Some((offset, counter))`
-    /// iff `entry.offset > 0`, `stat.size > entry.offset`, `(entry.flags & FLAG_FUTURE) == 0`,
+    /// For tailing feeders (`claude`, `codex`): returns `Some((offset, counter, prior_flags))`
+    /// iff `entry.offset > 0`, `stat.size > entry.offset`, not a completed future-flagged scan,
     /// and the recomputed 4 KiB tail tag immediately before `entry.offset` matches `entry.tail_tag`.
     pub(super) fn tail_resume(
         &self,
@@ -429,7 +433,7 @@ impl StatCache {
         stat: &FileStat,
         file: &File,
         key: &CacheKey,
-    ) -> Option<(u64, u32)> {
+    ) -> Option<(u64, u32, u32)> {
         let entry = self.entries.get(path_tag)?;
         if entry.offset == 0
             || stat.size <= entry.offset
@@ -439,7 +443,7 @@ impl StatCache {
         }
         let actual = key.tail_tag_file(file, entry.offset).ok()?;
         if actual == entry.tail_tag {
-            Some((entry.offset, entry.counter))
+            Some((entry.offset, entry.counter, entry.flags))
         } else {
             None
         }
@@ -481,6 +485,53 @@ fn random_nonce() -> std::io::Result<[u8; 8]> {
     let mut nonce = [0u8; 8];
     File::open("/dev/urandom")?.read_exact(&mut nonce)?;
     Ok(nonce)
+}
+
+/// Best-effort sweep of orphaned `.feed-stat.<pid>.<hex>` temp files left by a killed process
+/// whose PID is no longer alive. Never touches live PIDs, symlinks, or foreign files.
+fn reap_stale_cache_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let self_pid = libc::pid_t::try_from(std::process::id()).unwrap_or(-1);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(".feed-stat.") else {
+            continue;
+        };
+        let Some((pid_str, nonce)) = rest.split_once('.') else {
+            continue;
+        };
+        if nonce.len() != 16 || u64::from_str_radix(nonce, 16).is_err() {
+            continue;
+        }
+        let Ok(pid) = pid_str.parse::<libc::pid_t>() else {
+            continue;
+        };
+        if pid <= 0 || pid == self_pid {
+            continue;
+        }
+        // SAFETY: signal 0 probes liveness without delivering a signal.
+        let alive = unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if alive {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && meta.uid() == euid
+            && meta.mode() & 0o077 == 0
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 #[cfg(test)]

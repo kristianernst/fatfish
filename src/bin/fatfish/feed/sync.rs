@@ -151,6 +151,9 @@ impl SyncSessionCache {
 struct ReadSnapshot {
     token: SyncToken,
     consented: Vec<Feeder>,
+    /// True when every consented file feeder in `ALL_FILE_FEEDERS` is included in `consented`,
+    /// allowing `retain_tags` to prune removed files from `feed-stat.v1` on a complete sweep.
+    covers_all_consented: bool,
     feed_roots: Vec<String>,
     aider_enabled: bool,
 }
@@ -177,11 +180,23 @@ fn read_snapshot(
             None => ALL_FILE_FEEDERS.to_vec(),
         };
         let mut consented = Vec::with_capacity(candidates.len());
-        for feeder in candidates {
-            if r.source_hold(feeder)?.is_none() {
-                consented.push(feeder);
+        for feeder in &candidates {
+            if r.source_hold(*feeder)?.is_none() {
+                consented.push(*feeder);
             }
         }
+        let covers_all_consented = if requested.is_none() {
+            true
+        } else {
+            let mut all_covered = true;
+            for &f in &ALL_FILE_FEEDERS {
+                if !candidates.contains(&f) && r.source_hold(f)?.is_none() {
+                    all_covered = false;
+                    break;
+                }
+            }
+            all_covered
+        };
         let adapters = if consented.contains(&Feeder::Transcript) {
             r.agent_adapters()?
         } else {
@@ -196,6 +211,7 @@ fn read_snapshot(
         Ok(ReadSnapshot {
             token,
             consented,
+            covers_all_consented,
             feed_roots,
             aider_enabled,
         })
@@ -514,15 +530,15 @@ pub(crate) fn run_sync(
                 let Ok((mut file, open_stat)) = open_regular_nofollow(&path) else {
                     continue;
                 };
-                let start_offset = match (
+                let (start_offset, prior_flags) = match (
                     stat_cache.as_ref(),
                     active_key(use_cache, session.as_deref(), owned_key.as_ref()),
                     path_tag,
                 ) {
                     (Some(c), Some(k), Some(pt)) => c
                         .tail_resume(&pt, &open_stat, &file, k)
-                        .map_or(0, |(off, _)| off),
-                    _ => 0,
+                        .map_or((0, 0), |(off, _, fl)| (off, fl)),
+                    _ => (0, 0),
                 };
                 let reader = match session.as_deref_mut() {
                     Some(sess) => sess.reader_mut(),
@@ -546,7 +562,14 @@ pub(crate) fn run_sync(
                     active_key(use_cache, session.as_deref(), owned_key.as_ref()),
                     path_tag,
                 ) {
-                    cache_updates.push(claude::build_cache_entry(k, pt, &open_stat, &file, &res));
+                    cache_updates.push(claude::build_cache_entry(
+                        k,
+                        pt,
+                        &open_stat,
+                        &file,
+                        &res,
+                        prior_flags,
+                    ));
                 }
                 pending_lines.extend(res.lines);
                 if hit_deadline {
@@ -558,15 +581,15 @@ pub(crate) fn run_sync(
                 let Ok((mut file, open_stat)) = open_regular_nofollow(&path) else {
                     continue;
                 };
-                let (start_offset, start_counter) = match (
+                let (start_offset, start_counter, prior_flags) = match (
                     stat_cache.as_ref(),
                     active_key(use_cache, session.as_deref(), owned_key.as_ref()),
                     path_tag,
                 ) {
-                    (Some(c), Some(k), Some(pt)) => {
-                        c.tail_resume(&pt, &open_stat, &file, k).unwrap_or((0, 0))
-                    }
-                    _ => (0, 0),
+                    (Some(c), Some(k), Some(pt)) => c
+                        .tail_resume(&pt, &open_stat, &file, k)
+                        .unwrap_or((0, 0, 0)),
+                    _ => (0, 0, 0),
                 };
                 let reader = match session.as_deref_mut() {
                     Some(sess) => sess.reader_mut(),
@@ -590,7 +613,14 @@ pub(crate) fn run_sync(
                     active_key(use_cache, session.as_deref(), owned_key.as_ref()),
                     path_tag,
                 ) {
-                    cache_updates.push(codex::build_cache_entry(k, pt, &open_stat, &file, &res));
+                    cache_updates.push(codex::build_cache_entry(
+                        k,
+                        pt,
+                        &open_stat,
+                        &file,
+                        &res,
+                        prior_flags,
+                    ));
                 }
                 pending_lines.extend(res.lines);
                 if hit_deadline {
@@ -737,7 +767,7 @@ pub(crate) fn run_sync(
         for entry in cache_updates {
             cache.upsert(entry);
         }
-        if opts.feeders.is_none() && report.complete {
+        if snap.covers_all_consented && report.complete {
             cache.retain_tags(&live_tags);
         }
         let saved_id = if let Some(sess) = session {

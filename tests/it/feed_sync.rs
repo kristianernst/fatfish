@@ -1275,3 +1275,83 @@ fn rpc_sync_steady_tick_filters_feeders_and_succeeds_with_active_reader() {
         "journal.db must remain completely untouched on steady ticks"
     );
 }
+
+#[test]
+fn markdown_numbered_headings_forget_and_revision_isolation() {
+    let env = SyncEnv::new("md-phases");
+    env.enable(&["notes"]);
+
+    let docs = env.root().join("phases");
+    fs::create_dir_all(&docs).unwrap();
+    let plan = docs.join("plan.md");
+    fs::write(
+        &plan,
+        "## Phase\nInitial phase alpha details\n\n## Phase 2\nSecond phase beta details\n",
+    )
+    .unwrap();
+    let first = env.run(&[
+        "feed-markdown",
+        docs.to_str().unwrap(),
+        "--watch",
+        "--no-cache",
+    ]);
+    assert_eq!(first.code, 0, "{first:?}");
+    let first_rows = first.json();
+    assert_eq!(first_rows.len(), 2, "{first_rows:?}");
+
+    let recent = env.run(&["recent", "--limit", "10"]).json();
+    assert_eq!(recent.len(), 2, "{recent:?}");
+    let phase1 = recent
+        .iter()
+        .find(|r| r["ref"].as_str().unwrap().ends_with("#phase"))
+        .expect("phase 1 note");
+    let phase2 = recent
+        .iter()
+        .find(|r| r["ref"].as_str().unwrap().ends_with("#phase_2"))
+        .expect("phase 2 note");
+    assert_ne!(phase1["id"], phase2["id"]);
+
+    // Forget `## Phase`; re-syncing MUST NOT resurrect `## Phase` as `#phase-3` or touch `## Phase 2`.
+    assert_eq!(
+        env.run(&["forget", "--id", phase1["id"].as_str().unwrap()])
+            .code,
+        0
+    );
+    let after_forget = env.run(&["feed-sync", "--no-cache", "--json"]).first_json();
+    assert_eq!(after_forget["stored"], 0, "{after_forget}");
+    assert_eq!(after_forget["tombstoned"], 1, "{after_forget}");
+    let remaining = env.run(&["recent", "--limit", "10"]).json();
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert!(
+        remaining[0]["ref"].as_str().unwrap().ends_with("#phase_2"),
+        "{remaining:?}"
+    );
+
+    // Edit `## Phase 2`: MUST store `#phase_2-2` and supersede `#phase_2` cleanly in `context`.
+    fs::write(
+        &plan,
+        "## Phase\nInitial phase alpha details\n\n## Phase 2\nUpdated phase gamma details\n",
+    )
+    .unwrap();
+    let after_edit = env.run(&["feed-sync", "--no-cache", "--json"]).first_json();
+    assert_eq!(after_edit["stored"], 1, "{after_edit}");
+    assert_eq!(after_edit["tombstoned"], 1, "{after_edit}");
+
+    let ctx = env.run(&["context", "phase"]);
+    assert_eq!(ctx.code, 0, "{ctx:?}");
+    assert!(
+        ctx.out.contains("Updated phase gamma details"),
+        "{}",
+        ctx.out
+    );
+    assert!(
+        !ctx.out.contains("Second phase beta details"),
+        "superseded Phase 2 revision must be dropped: {}",
+        ctx.out
+    );
+    assert!(
+        !ctx.out.contains("Initial phase alpha details"),
+        "forgotten Phase 1 must never appear: {}",
+        ctx.out
+    );
+}

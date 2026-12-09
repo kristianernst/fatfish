@@ -1110,6 +1110,35 @@ mod ipc {
         }
     }
 
+    /// Maximum wall-clock age a warming worker may stay in `Warming` before we treat it as
+    /// hung, trip the circuit breaker, and fail over instead of returning `Warming` forever.
+    const WARMUP_MAX_AGE: Duration = Duration::from_secs(10);
+
+    fn warmup_tracker() -> &'static Mutex<std::collections::HashMap<PathBuf, Instant>> {
+        static TRACKER: OnceLock<Mutex<std::collections::HashMap<PathBuf, Instant>>> =
+            OnceLock::new();
+        TRACKER.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn clear_warmup(sock_path: &Path) {
+        if let Ok(mut map) = warmup_tracker().lock() {
+            map.remove(sock_path);
+        }
+    }
+
+    fn check_warmup_age(sock_path: &Path, now: Instant) -> bool {
+        let Ok(mut map) = warmup_tracker().lock() else {
+            return true;
+        };
+        let started = *map.entry(sock_path.to_path_buf()).or_insert(now);
+        if now.saturating_duration_since(started) >= WARMUP_MAX_AGE {
+            map.remove(sock_path);
+            false
+        } else {
+            true
+        }
+    }
+
     pub(super) fn connect_or_start_with_status(
         model_dir: &Path,
         timeout: Duration,
@@ -1136,6 +1165,7 @@ mod ipc {
         if worker_lock_held(&run_dir, sock_name) && fs::symlink_metadata(&sock_path).is_ok() {
             match Client::connect(sock_path.clone()) {
                 Ok(client) => {
+                    clear_warmup(&sock_path);
                     global_breaker().record_success(&sock_path);
                     return WorkerConnect::Ready(client);
                 }
@@ -1159,6 +1189,7 @@ mod ipc {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(client) = try_connect_for_model(model_dir) {
+                clear_warmup(&sock_path);
                 if let Some(child) = child.take() {
                     reap_detached(child);
                 }
@@ -1191,11 +1222,14 @@ mod ipc {
                 if let Some(child) = child.take() {
                     reap_detached(child);
                 }
-                return if warming {
-                    WorkerConnect::Warming
-                } else {
-                    WorkerConnect::Unavailable
-                };
+                if warming {
+                    let now = Instant::now();
+                    if check_warmup_age(&sock_path, now) {
+                        return WorkerConnect::Warming;
+                    }
+                    global_breaker().record_failure(&sock_path, now);
+                }
+                return WorkerConnect::Unavailable;
             };
             std::thread::sleep(remaining.min(WORKER_POLL_INTERVAL));
         }

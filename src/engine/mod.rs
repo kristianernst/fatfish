@@ -634,7 +634,17 @@ impl Engine {
                                 self.journal.begin_batch(incoming_bytes)?;
                                 batch = true;
                             }
-                            self.store_prepared(&line, &workspace, src, now_ns, sub_id)
+                            let res = self.store_prepared(&line, &workspace, src, now_ns, sub_id);
+                            if check_tombstones
+                                && matches!(res, Ok(Status::Ok(_)))
+                                && line.feeder == Feeder::Note
+                                && let Some(reference) = line.reference()
+                                && reference.starts_with("md:")
+                            {
+                                let (base, rev) = context::split_revision(reference);
+                                self.journal.record_md_head_in_tx(src, base, rev)?;
+                            }
+                            res
                         }
                         Err(error) if !batch => return Err(error),
                         Err(error) => Err(error),
@@ -1429,6 +1439,8 @@ pub trait Reads {
 
     /// Resolves whether a Markdown note section (`base_ref`, `text`) is unchanged,
     /// tombstoned, or needs a new/bumped revision (`base`, `base-2`, `base-3`, ...).
+    /// Uses the persisted `mdhead` pointer in `schema_meta` so expired earlier revisions
+    /// (`base`, `-2`) never cause a live or forgotten `-3`+ head to wrap back to `base`.
     fn resolve_note_revision(&self, base_ref: &str, text: &str) -> Result<NoteRevision, Error> {
         let journal = self.journal();
         let ws = agents();
@@ -1447,15 +1459,42 @@ pub trait Reads {
             journal.observation_for(&ws, &src, &id).map_err(Error::from)
         };
 
+        let stored_head = journal.md_head(&src, base_ref)?;
+        let start = stored_head.max(1);
+        let start_ref = rev_ref(start);
+
         let (mut latest_rev, mut latest_ref, mut latest_obs) =
-            if let Some(obs_id) = probe_live(base_ref)? {
-                (1u32, base_ref.to_owned(), obs_id)
+            if let Some(obs_id) = probe_live(&start_ref)? {
+                (start, start_ref, obs_id)
+            } else if stored_head > 0 {
+                // Persisted head is not live: if it was explicitly forgotten, keep it tombstoned
+                // rather than falling back to `base` or advancing past the forgotten head.
+                if journal.is_ref_tombstoned(&src, Feeder::Note, &start_ref)? {
+                    return Ok(NoteRevision::Tombstoned(start_ref));
+                }
+                let next_rev = stored_head
+                    .checked_add(1)
+                    .ok_or_else(|| Error::of("internal"))?;
+                let next_ref = rev_ref(next_rev);
+                if let Some(obs_id) = probe_live(&next_ref)? {
+                    (next_rev, next_ref, obs_id)
+                } else if journal.is_ref_tombstoned(&src, Feeder::Note, &next_ref)? {
+                    return Ok(NoteRevision::Tombstoned(next_ref));
+                } else {
+                    // Earlier head naturally expired after 30 days without being forgotten:
+                    // advance monotonically instead of wrapping back to `base`.
+                    return Ok(NoteRevision::New(next_ref));
+                }
             } else {
+                // No persisted head yet (legacy/direct-ingested note): probe `base` and `-2`.
+                if journal.is_ref_tombstoned(&src, Feeder::Note, base_ref)? {
+                    return Ok(NoteRevision::Tombstoned(base_ref.to_owned()));
+                }
                 let rev2 = rev_ref(2);
                 if let Some(obs_id) = probe_live(&rev2)? {
                     (2u32, rev2, obs_id)
-                } else if journal.is_ref_tombstoned(&src, Feeder::Note, base_ref)? {
-                    return Ok(NoteRevision::Tombstoned(base_ref.to_owned()));
+                } else if journal.is_ref_tombstoned(&src, Feeder::Note, &rev2)? {
+                    return Ok(NoteRevision::Tombstoned(rev2));
                 } else {
                     return Ok(NoteRevision::New(base_ref.to_owned()));
                 }

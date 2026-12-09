@@ -816,24 +816,27 @@ fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_th
         }
     }
 
-    // 5. Advance to day 31: the 4 day-0 tombstones (git, note, codex, shell) are logically expired
-    // immediately and physically swept by `expire_if_due`, while the 2 day-10 tombstones survive.
+    // 5. Advance to day 31: timed day-0 tombstones (git, codex) expire immediately and are
+    // physically swept by `expire_if_due`; untimed sources (note, shell) keep non-expiring
+    // tombstones so forgotten commands/Markdown never resurrect; day-10 tombstones survive.
     clock.advance(21 * DAY_NS);
     assert!(
         !j.is_ref_tombstoned(&src_of(Feeder::Git), Feeder::Git, "sha-git-1")
             .unwrap()
     );
     assert!(
-        !j.is_ref_tombstoned(&src_of(Feeder::Note), Feeder::Note, "note-ref-1")
-            .unwrap()
+        j.is_ref_tombstoned(&src_of(Feeder::Note), Feeder::Note, "note-ref-1")
+            .unwrap(),
+        "untimed note tombstones must not expire after 30 days"
     );
     assert!(
         !j.is_ref_tombstoned(&src_of(Feeder::Codex), Feeder::Codex, "codex-ref-1")
             .unwrap()
     );
     assert!(
-        !j.is_ref_tombstoned(&src_of(Feeder::Shell), Feeder::Shell, "shell-ref-1")
-            .unwrap()
+        j.is_ref_tombstoned(&src_of(Feeder::Shell), Feeder::Shell, "shell-ref-1")
+            .unwrap(),
+        "untimed shell tombstones must not expire after 30 days"
     );
     assert!(
         j.is_ref_tombstoned(&src_of(Feeder::Transcript), Feeder::Transcript, "tx-ref-1")
@@ -848,16 +851,24 @@ fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_th
     j.expire_if_due(&now_day31).unwrap();
     assert_eq!(
         tombstone_rows(&j),
-        2,
-        "expire_if_due must physically sweep expired tombstones and keep active ones"
+        4,
+        "expire_if_due must sweep expired timed tombstones while keeping active timed + permanent untimed tombstones"
     );
 
-    // Advance to day 41: remaining 2 tombstones are swept too; feed_epoch stays intact.
+    // Advance to day 41: remaining 2 timed tombstones are swept too; permanent note + shell tombstones and feed_epoch stay intact.
     let epoch_before_sweep = j.sync_token().unwrap().2;
     clock.advance(10 * DAY_NS);
     let now_day41 = wall_utc(clock.wall_ns());
     j.expire_if_due(&now_day41).unwrap();
-    assert_eq!(tombstone_rows(&j), 0);
+    assert_eq!(tombstone_rows(&j), 2);
+    assert!(
+        j.is_ref_tombstoned(&src_of(Feeder::Note), Feeder::Note, "note-ref-1")
+            .unwrap()
+    );
+    assert!(
+        j.is_ref_tombstoned(&src_of(Feeder::Shell), Feeder::Shell, "shell-ref-1")
+            .unwrap()
+    );
     assert_eq!(j.sync_token().unwrap().2, epoch_before_sweep);
     assert_eq!(
         j.db.scalar(

@@ -609,10 +609,13 @@ impl Journal {
             };
             self.check_fault("delete")?;
             transaction(&self.db, || {
-                // Record 30-day keyed tombstones for live feeder items before wiping observations.
+                // Record keyed tombstones for live feeder items before wiping observations.
+                // Untimed sources (`note` from feed-markdown and `shell` from untimed bash/zsh)
+                // never age out of their source files, so their tombstones do not expire.
                 self.db.execute(
                     "INSERT INTO schema_meta(key, value) \
-                     SELECT 'tombstone:' || source_id || ':' || adapter_submission_id, ?1 \
+                     SELECT 'tombstone:' || source_id || ':' || adapter_submission_id, \
+                            CASE WHEN feeder IN ('note','shell') THEN '9999-12-31T23:59:59.000000000Z' ELSE ?1 END \
                      FROM observations \
                      WHERE feeder IN ('shell','transcript','codex','cursor','git','note') \
                        AND expires_at_utc>?2 \
@@ -691,10 +694,12 @@ impl Journal {
                         }
                     }
                 }
-                // Record 30-day keyed tombstones for any forgotten feeder observation before DELETE.
+                // Record keyed tombstones for any forgotten feeder observation before DELETE.
+                // Untimed sources (`note` and `shell`) keep non-expiring tombstones.
                 self.db.execute(
                     "INSERT INTO schema_meta(key, value) \
-                     SELECT 'tombstone:' || o.source_id || ':' || o.adapter_submission_id, ?3 \
+                     SELECT 'tombstone:' || o.source_id || ':' || o.adapter_submission_id, \
+                            CASE WHEN o.feeder IN ('note','shell') THEN '9999-12-31T23:59:59.000000000Z' ELSE ?3 END \
                      FROM (\
                        SELECT o.source_id, o.adapter_submission_id, o.feeder \
                        FROM observations o \
@@ -747,7 +752,8 @@ impl Journal {
                 transaction(&self.db, || {
                     self.db.execute(
                         "INSERT INTO schema_meta(key, value) \
-                         SELECT 'tombstone:' || source_id || ':' || adapter_submission_id, ?2 \
+                         SELECT 'tombstone:' || source_id || ':' || adapter_submission_id, \
+                                CASE WHEN feeder IN ('note','shell') THEN '9999-12-31T23:59:59.000000000Z' ELSE ?2 END \
                          FROM observations \
                          WHERE observation_id IN (SELECT value FROM json_each(?1)) \
                            AND feeder IN ('shell','transcript','codex','cursor','git','note') \

@@ -300,6 +300,7 @@ impl Journal {
         .to_owned();
         let (data_version, schema_version) = db_versions(&db)?;
         let journal = Self::assemble(db, directory, None, key, owner, Some(clock), views_dir);
+        journal.embed.borrow_mut().interactive_cold_cap = true;
         Ok((journal, SharedLockGuard(lock), data_version, schema_version))
     }
 

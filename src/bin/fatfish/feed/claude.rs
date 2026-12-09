@@ -604,20 +604,28 @@ pub(super) fn build_cache_entry(
     stat: &FileStat,
     file: &File,
     result: &ClaudeStreamResult,
+    prior_flags: u32,
 ) -> CacheEntry {
-    let mut flags = 0u32;
+    let mut flags = prior_flags & FLAG_FUTURE;
     if result.counts.saw_future {
         flags |= FLAG_FUTURE;
     }
     if result.outcome.hit_deadline {
         flags |= FLAG_PARTIAL;
     }
+    let effective_stat = if result.outcome.consumed_offset > stat.size {
+        file.metadata()
+            .map(|m| FileStat::from_meta(&m))
+            .unwrap_or(*stat)
+    } else {
+        *stat
+    };
     let tail_tag = key
         .tail_tag_file(file, result.outcome.consumed_offset)
         .unwrap_or([0u8; 8]);
     CacheEntry {
         path_tag,
-        stat_tag: key.stat_tag(stat),
+        stat_tag: key.stat_tag(&effective_stat),
         offset: result.outcome.consumed_offset,
         counter: 0,
         flags,
@@ -652,11 +660,11 @@ impl Cli {
                     let Ok((mut file, open_stat)) = open_regular_nofollow(&path) else {
                         continue;
                     };
-                    let start_offset = match (cache, key, path_tag) {
+                    let (start_offset, prior_flags) = match (cache, key, path_tag) {
                         (Some(c), Some(k), Some(pt)) => c
                             .tail_resume(&pt, &open_stat, &file, k)
-                            .map_or(0, |(off, _)| off),
-                        _ => 0,
+                            .map_or((0, 0), |(off, _, fl)| (off, fl)),
+                        _ => (0, 0),
                     };
                     let Ok(res) = parse_file(
                         &mut reader,
@@ -670,7 +678,14 @@ impl Cli {
                         continue;
                     };
                     if let (Some(k), Some(pt)) = (key, path_tag) {
-                        updates.push(build_cache_entry(k, pt, &open_stat, &file, &res));
+                        updates.push(build_cache_entry(
+                            k,
+                            pt,
+                            &open_stat,
+                            &file,
+                            &res,
+                            prior_flags,
+                        ));
                     }
                     lines.extend(res.lines);
                     counts.add(res.counts);
