@@ -148,7 +148,7 @@ struct MissingTerm {
 /// Attempts bounded lexical typo expansion for a query whose exact FTS5 search
 /// returned zero hits. Returns `Ok(None)` if no term can be safely expanded (or
 /// if an `AND` query has a missing non-expandable term).
-pub(super) fn expand_fts_query(
+pub(in crate::journal) fn expand_fts_query(
     db: &Connection,
     workspace: &str,
     query: &str,
@@ -351,9 +351,24 @@ fn quote_fts_token(term: &str, prefix: bool) -> String {
 }
 
 /// Primary path: prepares `fts5vocab(main, text_search, row)` in `temp`.
-/// Returns `None` on read-only connections (`PRAGMA query_only=ON`) where
+/// Checks `sqlite_temp_master` first (and `PRAGMA query_only` on cold connections)
+/// so repeated 0-hit/typo queries do not execute `CREATE` and flush the prepared-statement
+/// LRU cache. Returns `None` on read-only connections (`PRAGMA query_only=ON`) where
 /// creating temp virtual tables is disallowed, triggering the bounded fallback.
 fn try_init_fts5vocab(db: &Connection) -> Option<bool> {
+    if db
+        .scalar(
+            "SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='_ff_vocab' LIMIT 1",
+            &[],
+        )
+        .ok()
+        .is_some_and(|cell| cell != Cell::Null)
+    {
+        return Some(true);
+    }
+    if db.scalar("PRAGMA query_only", &[]).ok() == Some(Cell::Integer(1)) {
+        return None;
+    }
     db.execute(
         "CREATE VIRTUAL TABLE IF NOT EXISTS temp._ff_vocab USING fts5vocab(main, text_search, row)",
         &[],
@@ -628,7 +643,8 @@ mod tests {
         engine.ingest(batch.as_bytes()).unwrap();
         let ws = WorkspaceId::parse("agents").unwrap();
 
-        // Read-write connection uses fts5vocab directly.
+        // Read-write connection uses fts5vocab directly; repeated calls reuse temp._ff_vocab.
+        assert!(try_init_fts5vocab(engine.journal().db()).is_some());
         assert!(try_init_fts5vocab(engine.journal().db()).is_some());
         let rw_hits = engine
             .journal()

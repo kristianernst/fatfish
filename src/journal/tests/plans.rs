@@ -109,29 +109,33 @@ fn read_record_is_driven_by_the_observation() {
 /// follow in that order; the cut reads the materialized CTE (never re-scanning FTS), and the
 /// feeder filter's json_each subquery is the only other scan.
 fn assert_search_plan(journal: &Journal, since: &str, feeders: &str) {
-    let params = [
-        Param::Text("\"canary\""),
-        Param::Text("personal"),
-        Param::Text(DATE),
-        Param::Text(since),
-        Param::Text(feeders),
-        Param::Integer(20),
-        Param::Integer(79),
-    ];
-    assert_fts_first(journal, SEARCH_SQL, &params);
+    for nth in [79, -1] {
+        let params = [
+            Param::Text("\"canary\""),
+            Param::Text("personal"),
+            Param::Text(DATE),
+            Param::Text(since),
+            Param::Text(feeders),
+            Param::Integer(20),
+            Param::Integer(nth),
+        ];
+        assert_fts_first(journal, SEARCH_SQL, &params);
+    }
 }
 
 /// Context ORs its terms; its join is search's, so the same plan holds.
 fn assert_context_plan(journal: &Journal, since: &str, feeders: &str) {
-    let params = [
-        Param::Text("\"canary\" OR \"footer\""),
-        Param::Text("personal"),
-        Param::Text(DATE),
-        Param::Text(since),
-        Param::Text(feeders),
-        Param::Integer(403),
-    ];
-    assert_fts_first(journal, CONTEXT_SQL, &params);
+    for nth in [403, -1] {
+        let params = [
+            Param::Text("\"canary\" OR \"footer\""),
+            Param::Text("personal"),
+            Param::Text(DATE),
+            Param::Text(since),
+            Param::Text(feeders),
+            Param::Integer(nth),
+        ];
+        assert_fts_first(journal, CONTEXT_SQL, &params);
+    }
 }
 
 /// FTS matches materialize once into `m`; `f` (scan of `m`), `r` (covering index), and `o`
@@ -165,12 +169,22 @@ fn assert_fts_first(journal: &Journal, sql: &str, params: &[Param<'_>]) {
         .filter(|(alias, detail)| alias == "text_search" && detail.contains("VIRTUAL TABLE"))
         .collect();
     assert_eq!(fts_scans.len(), 1, "FTS must be scored once: {all:?}");
+    let eqp_details = details(journal, sql, params);
+    assert!(
+        eqp_details.iter().any(|d| d == "MATERIALIZE m"),
+        "m must be materialized once: {eqp_details:?}"
+    );
+    assert!(
+        eqp_details.iter().any(|d| d == "CO-ROUTINE f"),
+        "f must stream via co-routine without extra materialization: {eqp_details:?}"
+    );
     let extra: Vec<_> = all.iter().filter(|row| !plan.contains(row)).collect();
-    assert!(extra.len() <= 3, "{all:?}");
+    assert!(extra.len() <= 6, "{all:?}");
     for (alias, detail) in &extra {
         assert!(
             alias == "json_each"
                 || alias == "m"
+                || detail == "SCAN CONSTANT ROW"
                 || (alias == "text_search" && detail.contains("VIRTUAL TABLE")),
             "{all:?}"
         );
@@ -181,9 +195,12 @@ fn assert_fts_first(journal: &Journal, sql: &str, params: &[Param<'_>]) {
         .map(|(alias, _)| alias.as_str())
         .collect();
     assert!(
-        scans
-            .iter()
-            .all(|alias| *alias == "json_each" || *alias == "text_search" || *alias == "m"),
+        scans.iter().all(|alias| {
+            *alias == "json_each"
+                || *alias == "text_search"
+                || *alias == "m"
+                || *alias == "CONSTANT"
+        }),
         "{all:?}"
     );
 }

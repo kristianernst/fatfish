@@ -1,5 +1,5 @@
 #[path = "typo.rs"]
-mod typo;
+pub(super) mod typo;
 
 use super::compact::{self, stored};
 use super::evict::{collect_orphans, unlink_views};
@@ -79,8 +79,15 @@ impl Journal {
             return Ok(Vec::new());
         };
         if !should_skip_semantic_query(query)
-            && let Some(ids) =
-                self.try_fuse(workspace, &fts, query, filter, &now, limit as usize)?
+            && let Some(ids) = self.try_fuse(
+                workspace,
+                &fts,
+                query,
+                " AND ",
+                filter,
+                &now,
+                limit as usize,
+            )?
         {
             return self.records_for(workspace, &ids);
         }
@@ -122,8 +129,11 @@ impl Journal {
 
     /// A `ranked_match!` query for `limit` rows: scores matching FTS rows once into a
     /// `MATERIALIZED` CTE, takes the `CUT_PER_ROW * limit`-th best bm25 score from that CTE
-    /// (ties included), and joins only rows at or better than the cut. If filters or expiry
-    /// leave fewer than `limit` rows, retries uncut (`?nth = -1`).
+    /// (ties included), and joins only rows at or better than the cut. When `m` has at most
+    /// `CUT_PER_ROW * limit` rows (sparse or 0-hit queries), no cut sentinel is emitted and
+    /// `ranked` finishes in a single SQL execution. When `m` exceeded the cut and filters or
+    /// expiry leave fewer than `limit` rows, the trailing NULL sentinel triggers one uncut
+    /// retry (`?nth = -1`).
     pub(super) fn ranked(
         &self,
         sql: &str,
@@ -131,16 +141,24 @@ impl Journal {
         limit: i64,
     ) -> Result<Zeroizing<Vec<Vec<Cell>>>, String> {
         let run = |nth: i64| {
+            #[cfg(test)]
+            RANKED_SQL_RUNS.with(|c| c.set(c.get() + 1));
             let mut all = params.to_vec();
             all.push(Param::Integer(nth));
             self.db.query(sql, &all).map(Zeroizing::new)
         };
         let nth = limit.saturating_mul(CUT_PER_ROW) - 1;
-        let rows = run(nth)?;
-        if rows.len() as i64 >= limit {
-            return Ok(rows);
+        let mut rows = run(nth)?;
+        if rows
+            .last()
+            .is_some_and(|row| matches!(row.first(), Some(Cell::Null)))
+        {
+            rows.pop();
+            if (rows.len() as i64) < limit {
+                return run(UNCUT);
+            }
         }
-        run(UNCUT)
+        Ok(rows)
     }
 
     /// One item by its observation id (the primary key), unless it is due to expire.
@@ -260,34 +278,30 @@ impl Journal {
     ) -> Result<(Vec<Record>, bool), String> {
         let (since, feeders) = filter_params(filter)?;
         let now = canonical(&self.now())?;
-        if let Some(terms) = terms {
-            let Some(fts) = keyword_query(terms, " OR ")? else {
-                return Ok((Vec::new(), false));
-            };
-            if !should_skip_semantic_query(terms)
-                && let Some(ids) = self.try_fuse(
-                    workspace,
-                    &fts,
-                    terms,
-                    filter,
-                    &now,
-                    (CONTEXT_ROWS + 1) as usize,
-                )?
-            {
-                let more = ids.len() > CONTEXT_ROWS as usize;
-                let ids = &ids[..ids.len().min(CONTEXT_ROWS as usize)];
-                return Ok((self.records_for(workspace, ids)?, more));
-            }
-        }
         let rows = Zeroizing::new(match terms {
             Some(terms) => {
-                let Some(expr) = keyword_query(terms, " OR ")? else {
+                let Some(fts) = keyword_query(terms, " OR ")? else {
                     return Ok((Vec::new(), false));
                 };
+                if !should_skip_semantic_query(terms)
+                    && let Some(ids) = self.try_fuse(
+                        workspace,
+                        &fts,
+                        terms,
+                        " OR ",
+                        filter,
+                        &now,
+                        (CONTEXT_ROWS + 1) as usize,
+                    )?
+                {
+                    let more = ids.len() > CONTEXT_ROWS as usize;
+                    let ids = &ids[..ids.len().min(CONTEXT_ROWS as usize)];
+                    return Ok((self.records_for(workspace, ids)?, more));
+                }
                 let mut rows = std::mem::take(&mut *self.ranked(
                     CONTEXT_SQL,
                     &[
-                        Param::Text(&expr),
+                        Param::Text(&fts),
                         Param::Text(workspace.as_str()),
                         Param::Text(&now),
                         Param::Text(&since),
@@ -807,9 +821,13 @@ const ITEM_SQL: &str = concat!(
 );
 
 // Scores matching FTS rows once into a MATERIALIZED CTE, finds the `$nth`-th best bm25
-// score from that CTE (ties included), and CROSS JOINs only rows at or better than the cut:
+// score from that CTE (ties included), and joins only rows at or better than the cut:
 // payload_refs_by_payload covers r, and o is a PK lookup carrying denormalized feeder and
-// expires_at_utc (no json_extract). Passing `-1` for `$nth` skips the cut.
+// expires_at_utc (no json_extract). When `m` has more than `$nth + 1` rows and `$nth >= 0`,
+// a trailing NULL sentinel row (`f.payload_id IS NULL`) sorts strictly after all real rows:
+// if `limit` real rows survive, `LIMIT` drops the sentinel; if fewer than `limit` survive
+// (including 0), the sentinel signals `Journal::ranked` to retry uncut (`$nth = -1`). When
+// `m` has `<= $nth + 1` rows, no sentinel is emitted and `Journal::ranked` finishes in one pass.
 // Rank: best bm25 (SQLite's score is lower for a closer match), then newest captured,
 // then device_sequence, then id.
 // ?1 query, ?2 workspace, ?3 now, ?4 since, ?5 feeders. Search passes the limit as ?6.
@@ -818,16 +836,30 @@ macro_rules! ranked_match {
         concat!(
             "WITH m AS MATERIALIZED (SELECT payload_id,bm25(text_search) AS s FROM text_search WHERE text_search MATCH ?1 AND workspace_id=?2) SELECT ",
             stored!(),
-            " FROM m f CROSS JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=?2 AND r.modality='text' CROSS JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE o.workspace_id=?2 AND r.expires_at_utc>?3 AND o.expires_at_utc>?3 AND ",
+            " FROM (SELECT payload_id,s FROM m WHERE ",
+            $nth,
+            "<0 OR s<=COALESCE((SELECT s FROM m ORDER BY s LIMIT 1 OFFSET ",
+            $nth,
+            "),1e308) UNION ALL SELECT NULL,1e308 WHERE ",
+            $nth,
+            ">=0 AND EXISTS(SELECT 1 FROM m LIMIT 1 OFFSET (",
+            $nth,
+            "+1))) f LEFT JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=?2 AND r.modality='text' AND r.expires_at_utc>?3 LEFT JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id AND o.workspace_id=?2 AND o.expires_at_utc>?3 AND ",
             filter!(),
-            " AND (",
-            $nth,
-            "<0 OR f.s<=COALESCE((SELECT s FROM m ORDER BY s LIMIT 1 OFFSET ",
-            $nth,
-            "),1e308)) ORDER BY f.s,o.wall_start_utc DESC,o.device_sequence DESC,o.observation_id LIMIT ",
+            " WHERE f.payload_id IS NULL OR o.observation_id IS NOT NULL ORDER BY f.payload_id IS NULL,f.s,o.wall_start_utc DESC,o.device_sequence DESC,o.observation_id LIMIT ",
             $limit
         )
     };
+}
+
+#[cfg(test)]
+thread_local! {
+    static RANKED_SQL_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_ranked_sql_runs() -> usize {
+    RANKED_SQL_RUNS.with(|c| c.replace(0))
 }
 // Search ANDs its terms.
 pub(super) const SEARCH_SQL: &str = ranked_match!("?6", "?7");
@@ -926,7 +958,11 @@ fn apply_payload(record: &mut Record, modality: &Cell, data: &mut Cell) -> Resul
 
 pub(super) fn filter_params(filter: &Filter) -> Result<(String, String), String> {
     let since = filter.since.as_deref().map(canonical).transpose()?;
-    let feeders = serde_json::to_string(&filter.feeders).map_err(|_| "read_filter_invalid")?;
+    let feeders = if filter.feeders.is_empty() {
+        "[]".to_owned()
+    } else {
+        serde_json::to_string(&filter.feeders).map_err(|_| "read_filter_invalid")?
+    };
     Ok((since.unwrap_or_default(), feeders))
 }
 

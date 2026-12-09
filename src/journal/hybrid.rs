@@ -558,6 +558,16 @@ pub(super) const CANDIDATE_META_SQL: &str = "SELECT o.observation_id, o.device_s
 
 const META_CHUNK: usize = 500;
 
+#[cfg(test)]
+thread_local! {
+    static EMBED_PROBE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_embed_probe_runs() -> usize {
+    EMBED_PROBE_RUNS.with(|c| c.replace(0))
+}
+
 impl Journal {
     pub fn set_encoder(&self, encoder: Arc<dyn Encoder>) {
         let mut embed = self.embed.borrow_mut();
@@ -702,28 +712,42 @@ impl Journal {
     }
 
     /// `None` keeps the caller's bm25 query. `Some` is fused order, at most `cap`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_fuse(
         &self,
         workspace: &WorkspaceId,
         fts: &str,
         raw_query: &str,
+        joiner: &str,
         filter: &Filter,
         now: &str,
         cap: usize,
     ) -> Result<Option<Vec<String>>, String> {
         let (since, feeders) = super::read::filter_params(filter)?;
-        let model = self
-            .embed
-            .borrow()
-            .encoder
-            .as_ref()
-            .map_or(MODEL_ID.to_owned(), |encoder| encoder.model_id().to_owned());
-        let has_vec = self.db.scalar(
-            "SELECT 1 FROM embedding WHERE workspace_id=?1 AND model_id=?2 LIMIT 1",
-            &[Param::Text(workspace.as_str()), Param::Text(&model)],
-        )?;
-        if has_vec == Cell::Null {
-            return Ok(None);
+        let (model, cache_warm_nonempty) = {
+            let embed = self.embed.borrow();
+            let model = embed
+                .encoder
+                .as_ref()
+                .map_or(MODEL_ID.to_owned(), |encoder| encoder.model_id().to_owned());
+            let warm = embed.cache.as_ref().is_some_and(|cache| {
+                cache.generation == embed.generation
+                    && cache.workspace == workspace.as_str()
+                    && cache.model_id == model
+                    && !cache.vectors.is_empty()
+            });
+            (model, warm)
+        };
+        if !cache_warm_nonempty {
+            #[cfg(test)]
+            EMBED_PROBE_RUNS.with(|c| c.set(c.get() + 1));
+            let has_vec = self.db.scalar(
+                "SELECT 1 FROM embedding WHERE workspace_id=?1 AND model_id=?2 LIMIT 1",
+                &[Param::Text(workspace.as_str()), Param::Text(&model)],
+            )?;
+            if has_vec == Cell::Null {
+                return Ok(None);
+            }
         }
         let Some(encoder) = self.query_encoder() else {
             return Ok(None);
@@ -747,7 +771,17 @@ impl Journal {
         if vectors.is_empty() {
             return Ok(None);
         }
-        let bm25 = self.bm25_ranks(fts, workspace, now, &since, &feeders, pool)?;
+        let mut bm25 = self.bm25_ranks(fts, workspace, now, &since, &feeders, pool)?;
+        if bm25.is_empty()
+            && let Some(expanded) = super::read::typo::expand_fts_query(
+                &self.db,
+                workspace.as_str(),
+                raw_query,
+                joiner,
+            )?
+        {
+            bm25 = self.bm25_ranks(&expanded, workspace, now, &since, &feeders, pool)?;
+        }
         let now_ns = schema::wall_ns(now).unwrap_or(0);
 
         struct Fused {
