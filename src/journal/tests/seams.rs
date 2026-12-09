@@ -229,6 +229,7 @@ fn recent_and_search_filter_by_since_and_feeder() {
         let filter = Filter {
             since: since.map(str::to_owned),
             feeders: feeders.to_vec(),
+            ..Filter::default()
         };
         let recent = journal.recent(&agents(), &filter, 10).unwrap().len();
         let found = journal.search_filtered(&agents(), "seamcanary", &filter, 10);

@@ -1605,6 +1605,7 @@ fn soa_vectors_and_partial_top_k_match_aos_scalar_ranking_and_ev_gate() {
             filter: Filter {
                 since: None,
                 feeders: vec![Feeder::Note, Feeder::Window],
+                ..Filter::default()
             },
             since: "2026-09-10T00:00:00.000000000Z",
             centered_active: true,
@@ -1624,6 +1625,7 @@ fn soa_vectors_and_partial_top_k_match_aos_scalar_ranking_and_ev_gate() {
             filter: Filter {
                 since: None,
                 feeders: vec![Feeder::Git],
+                ..Filter::default()
             },
             since: "2026-09-05T00:00:00.000000000Z",
             centered_active: false,
@@ -1802,6 +1804,7 @@ fn bench_vector_scan_aos_vs_soa() {
         let filter_sub = Filter {
             since: None,
             feeders: vec![Feeder::Note, Feeder::Git],
+            ..Filter::default()
         };
         let since_sub = "2026-09-10T00:00:00.000000000Z";
         let cap = 20usize;

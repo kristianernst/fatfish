@@ -10,6 +10,8 @@ mod embed;
 mod feed;
 mod feed_git;
 mod help;
+mod image_note;
+mod media;
 mod onboard;
 mod rows;
 mod rpc;
@@ -52,28 +54,66 @@ const VALUES: &[(&str, &str)] = &[
     ("--install-model", "DIR"),
     ("--install-runtime", "FILE"),
     ("--idle-secs", "90"),
+    ("--budget-ms", "250"),
+    ("--enable-adapter", "aider"),
+    ("--disable-adapter", "aider"),
+    ("--max-images", "3"),
 ];
+
+/// Returns the missing-value example if `option` takes a value for `command`.
+/// Handles per-command overrides (`ingest --image FILE` takes a value while
+/// `capture --image` and `show --image` stay boolean).
+fn value_example(command: &str, option: &str) -> Option<&'static str> {
+    if command == "ingest" && option == "--image" {
+        return Some("FILE");
+    }
+    VALUES
+        .iter()
+        .find(|(name, _)| *name == option)
+        .map(|(_, example)| *example)
+}
 
 /// Every option each command takes, besides `--home`, `--wait`, `--json`
 /// and `-h`.
 fn options(command: &str) -> &'static [&'static str] {
     match command {
         "source" => &["--images"],
-        "ingest" => &["--feeder", "--text", "--ref", "--locator"],
+        "ingest" => &["--feeder", "--text", "--ref", "--locator", "--image"],
         "feed-git" => &["--chain", "--global"],
+        "feed-shell" | "feed-transcripts" | "feed-codex" | "feed-cursor" => &["--no-cache"],
+        "feed-markdown" => &["--watch", "--unwatch", "--list", "--no-cache"],
+        "feed-sync" => &[
+            "--no-cache",
+            "--budget-ms",
+            "--enable-adapter",
+            "--disable-adapter",
+        ],
         "capture" => &["--dry-run", "--image"],
         "capture-window" => &["--dry-run", "--grab"],
-        "search" => &["--limit", "--since", "--feeder", "--snippet-bytes"],
+        "search" => &[
+            "--limit",
+            "--since",
+            "--feeder",
+            "--snippet-bytes",
+            "--has-image",
+        ],
         "recent" => &[
             "--limit",
             "--since",
             "--feeder",
             "--snippet-bytes",
             "--moments",
+            "--has-image",
         ],
         "show" => &["--id", "--image", "--out"],
         "forget" => &["--id", "--feeder", "--ref", "--all", "--yes", "--dry-run"],
-        "context" => &["--budget", "--since", "--feeder"],
+        "context" => &[
+            "--budget",
+            "--since",
+            "--feeder",
+            "--with-images",
+            "--max-images",
+        ],
         "embed" => &[
             "--backfill",
             "--worker",
@@ -125,6 +165,7 @@ struct Args {
 }
 
 fn has_json_flag(raw: &[String]) -> bool {
+    let mut command = "";
     let mut iter = raw.iter();
     while let Some(arg) = iter.next() {
         if arg == "--" {
@@ -133,8 +174,12 @@ fn has_json_flag(raw: &[String]) -> bool {
         if arg == "--json" {
             return true;
         }
-        if VALUES.iter().any(|(name, _)| *name == arg.as_str()) {
+        if value_example(command, arg.as_str()).is_some() {
             let _ = iter.next();
+            continue;
+        }
+        if command.is_empty() && !arg.starts_with('-') {
+            command = arg.as_str();
         }
     }
     false
@@ -177,7 +222,7 @@ impl Args {
                     "--wait" => args.wait = Some(inline_val.to_owned()),
                     option => {
                         if !options(&args.command).contains(&option)
-                            || !VALUES.iter().any(|(name, _)| *name == option)
+                            || value_example(&args.command, option).is_none()
                         {
                             return Err(unknown_opt(arg, &args.command));
                         }
@@ -187,8 +232,9 @@ impl Args {
                 }
                 continue;
             }
+            let command_snapshot = args.command.as_str();
             let mut value = || {
-                let example = VALUES.iter().find(|(name, _)| name == arg).map(|v| v.1);
+                let example = value_example(command_snapshot, arg.as_str());
                 raw.next().cloned().ok_or_else(|| {
                     Fail::Usage(format!(
                         "{arg} needs a value, for example {arg} {}",
@@ -207,7 +253,7 @@ impl Args {
                     if !options(&args.command).contains(&option) {
                         return Err(unknown_opt(option, &args.command));
                     }
-                    let takes = VALUES.iter().any(|(name, _)| name == arg);
+                    let takes = value_example(&args.command, option).is_some();
                     let value = if takes { Some(value()?) } else { None };
                     args.options.push((option.to_owned(), value));
                 }
@@ -338,6 +384,7 @@ impl Cli {
                 | "feed-transcripts"
                 | "feed-codex"
                 | "feed-cursor"
+                | "feed-markdown"
         ) && let Some(word) = self.args.words.first()
         {
             return Err(Fail::Usage(format!(
@@ -372,16 +419,22 @@ impl Cli {
             self.embed_if_stored();
             return exit;
         }
-        if command == "feed-shell"
-            || command == "feed-transcripts"
-            || command == "feed-codex"
-            || command == "feed-cursor"
-        {
+        if matches!(
+            command.as_str(),
+            "feed-shell"
+                | "feed-transcripts"
+                | "feed-codex"
+                | "feed-cursor"
+                | "feed-markdown"
+                | "feed-sync"
+        ) {
             let exit = match command.as_str() {
                 "feed-shell" => self.feed_shell(wait),
                 "feed-transcripts" => self.feed_transcripts(wait),
                 "feed-codex" => self.feed_codex(wait),
-                _ => self.feed_cursor(wait),
+                "feed-cursor" => self.feed_cursor(wait),
+                "feed-markdown" => self.feed_markdown(wait),
+                _ => self.feed_sync(wait),
             };
             self.embed_if_stored();
             return exit;
@@ -730,6 +783,9 @@ impl Cli {
     }
 
     fn ingest(&self, engine: &mut Engine) -> Result<u8, Fail> {
+        if self.args.one("--image").is_some() {
+            return image_note::ingest_image(self, engine);
+        }
         let flags = ["--feeder", "--text", "--ref", "--locator"];
         let statuses = if flags.iter().any(|f| self.args.has(f)) {
             let (Some("note"), Some(text)) = (self.args.one("--feeder"), self.args.one("--text"))
@@ -962,6 +1018,7 @@ impl Cli {
             since: self.args.one("--since").map(str::to_owned),
             feeders,
             snippet_bytes: snippet.map_or(defaults.snippet_bytes, |n| n as usize),
+            images_only: false,
         })
     }
 
@@ -1060,6 +1117,7 @@ impl Cli {
             budget,
             since: query.since.clone(),
             feeders: query.feeders.clone(),
+            max_images: 0,
         };
         Ok((terms, brief))
     }

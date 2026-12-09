@@ -1,20 +1,24 @@
-//! `fatfish feed-shell`: shell history feeder (zsh and bash).
+//! `fatfish feed-shell`: shell history feeder (zsh, bash, and fish).
 
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use fatfish::engine::Line;
 #[cfg(test)]
 use fatfish::engine::looks_secret;
 use fatfish::ids::Feeder;
-use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
-use super::{DAYS, FeedGate, MAX_TEXT, clean, home, rfc3339, utc_second};
+use super::cache::{CacheEntry, CacheKey, FLAG_FUTURE, SLOT_SHELL, StatCache};
+use super::jsonl::{FileStat, lstat_regular};
+use super::{
+    FeedGate, MAX_TEXT, ParseCounts, check_window, clean, home, push_line, rfc3339, short_hash,
+    utc_second, window_start,
+};
 use crate::{Cli, Fail};
 
 /// Maximum shell history file size read into memory (16 MiB).
@@ -207,28 +211,91 @@ fn sensitive_command(command: &str) -> bool {
     looks_secret(command) || shell_sensitive(command)
 }
 
-fn short_hash(parts: &[&str]) -> String {
-    let mut hash = Sha256::new();
-    for part in parts {
-        hash.update((part.len() as u64).to_be_bytes());
-        hash.update(part.as_bytes());
+/// Single-pass unescape for fish's pseudo-YAML `cmd:` field (`\\` -> `\`, `\n` -> newline).
+fn unescape_fish(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
     }
-    hash.finalize()[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    out
 }
 
-/// Ingest lines for one history file, oldest first, and how many were skipped
-/// as likely secrets.
-fn shell_lines(bytes: &[u8], locator: &str, now: OffsetDateTime) -> (Vec<Line>, usize) {
-    let since = now
-        .checked_sub(time::Duration::days(DAYS))
-        .map_or(i64::MIN, OffsetDateTime::unix_timestamp);
-    let commands = parse_history(bytes);
+/// Parses fish shell history (`- cmd: ...`, `  when: <unix>`, ignoring `  paths:` blocks).
+fn parse_fish_history(bytes: &[u8]) -> Vec<Command> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut commands: Vec<Command> = Vec::new();
+    let mut in_paths = false;
+    for raw_line in text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(rest) = line
+            .strip_prefix("- cmd: ")
+            .or_else(|| (line == "- cmd:").then_some(""))
+        {
+            in_paths = false;
+            commands.push(Command {
+                at: None,
+                text: unescape_fish(rest),
+            });
+            continue;
+        }
+        if line.starts_with("  paths:") || line.trim() == "paths:" {
+            in_paths = true;
+            continue;
+        }
+        if in_paths {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                continue;
+            }
+            in_paths = false;
+        }
+        if let Some(when_str) = line.strip_prefix("  when:")
+            && let Some(last) = commands.last_mut()
+        {
+            last.at = when_str.trim().parse::<i64>().ok();
+        }
+    }
+    commands
+}
+
+fn looks_like_fish_history(bytes: &[u8], locator: &str) -> bool {
+    if locator == "fish_history" {
+        return true;
+    }
+    for line in bytes.split(|&b| b == b'\n') {
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        return trimmed.starts_with(b"- cmd:");
+    }
+    false
+}
+
+/// Ingest lines for one history file (zsh, bash, or fish), oldest first, plus counts.
+fn parse_shell_bytes(bytes: &[u8], locator: &str, now: OffsetDateTime) -> (Vec<Line>, ParseCounts) {
+    let since = window_start(now);
+    let commands = if looks_like_fish_history(bytes, locator) {
+        parse_fish_history(bytes)
+    } else {
+        parse_history(bytes)
+    };
     let untimed = commands.iter().filter(|c| c.at.is_none()).count();
     let mut skip_untimed = untimed.saturating_sub(UNTIMED);
-    let (mut lines, mut secret) = (Vec::new(), 0);
+    let mut lines = Vec::new();
+    let mut counts = ParseCounts::default();
     let locator = (!locator.is_empty()).then_some(locator);
     for command in commands {
         if command.at.is_none() && skip_untimed > 0 {
@@ -239,50 +306,89 @@ fn shell_lines(bytes: &[u8], locator: &str, now: OffsetDateTime) -> (Vec<Line>, 
         let at = command
             .at
             .and_then(|at| OffsetDateTime::from_unix_timestamp(at).ok());
-        if trivial(&text)
-            || text.len() > MAX_TEXT
-            || at.is_some_and(|at| at.unix_timestamp() <= since || at > now)
+        if trivial(&text) || text.len() > MAX_TEXT {
+            continue;
+        }
+        if let Some(at) = at
+            && !check_window(at, since, now, &mut counts)
         {
             continue;
         }
         if shell_sensitive(&text) {
-            secret += 1;
+            counts.secrets += 1;
             continue;
         }
         let stamp = at.map(rfc3339);
         let reference = short_hash(&[stamp.as_deref().unwrap_or(""), &text]);
-        match Line::with_captured(
-            Feeder::Shell,
-            Zeroizing::new(text),
-            Some(&reference),
-            locator,
-            at.map(utc_second),
-        ) {
-            Ok(line) => lines.push(line),
-            Err(reject) if reject.code == "secret_detected" => secret += 1,
-            Err(_) => {}
+        push_line(
+            &mut lines,
+            &mut counts,
+            Line::with_captured(
+                Feeder::Shell,
+                Zeroizing::new(text),
+                Some(&reference),
+                locator,
+                at.map(utc_second),
+            ),
+        );
+    }
+    (lines, counts)
+}
+
+#[cfg(test)]
+fn shell_lines(bytes: &[u8], locator: &str, now: OffsetDateTime) -> (Vec<Line>, usize) {
+    let (lines, counts) = parse_shell_bytes(bytes, locator, now);
+    (lines, counts.secrets)
+}
+
+/// `$XDG_DATA_HOME/fish/fish_history` (when absolute), else `$HOME/.local/share/fish/fish_history`.
+fn fish_history_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home().map(|h| h.join(".local").join("share")))?;
+    Some(base.join("fish").join("fish_history"))
+}
+
+/// `$HISTFILE`, else `~/.zsh_history` and `~/.bash_history`, plus fish history when present.
+fn history_files() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(file) = std::env::var_os("HISTFILE").filter(|v| !v.is_empty()) {
+        out.push(PathBuf::from(file));
+    } else if let Some(home) = home() {
+        for name in [".zsh_history", ".bash_history"] {
+            let path = home.join(name);
+            if lstat_regular(&path).is_some() {
+                out.push(path);
+            }
         }
     }
-    (lines, secret)
-}
-
-/// `$HISTFILE`, else `~/.zsh_history` and `~/.bash_history`, those that exist.
-fn history_files() -> Vec<PathBuf> {
-    if let Some(file) = std::env::var_os("HISTFILE") {
-        return vec![PathBuf::from(file)];
+    if let Some(fish) = fish_history_path()
+        && lstat_regular(&fish).is_some()
+        && !out.contains(&fish)
+    {
+        out.push(fish);
     }
-    let Some(home) = home() else {
-        return Vec::new();
-    };
-    [".zsh_history", ".bash_history"]
-        .into_iter()
-        .map(|name| home.join(name))
-        .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()))
-        .collect()
+    out
 }
 
-/// Reads a regular, non-symlink history file up to `max_bytes`.
-fn read_history_file(path: &Path, max_bytes: u64) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+/// Discovers default shell history files (zsh, bash, fish) via `lstat`, refusing symlinks.
+pub(super) fn discover_files() -> Vec<(PathBuf, FileStat)> {
+    let mut out = Vec::new();
+    for path in history_files() {
+        if let Some(stat) = lstat_regular(&path) {
+            out.push((path, stat));
+        }
+    }
+    out
+}
+
+/// Reads a regular, non-symlink history file up to `max_bytes` and returns `(bytes, stat)`.
+fn read_history_file_with_stat(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(Zeroizing<Vec<u8>>, FileStat), &'static str> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -295,6 +401,7 @@ fn read_history_file(path: &Path, max_bytes: u64) -> Result<Zeroizing<Vec<u8>>, 
     if meta.len() > max_bytes {
         return Err("too_large");
     }
+    let stat = FileStat::from_meta(&meta);
     let mut bytes = Zeroizing::new(Vec::new());
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
@@ -302,14 +409,58 @@ fn read_history_file(path: &Path, max_bytes: u64) -> Result<Zeroizing<Vec<u8>>, 
     if bytes.len() as u64 > max_bytes {
         return Err("too_large");
     }
-    Ok(bytes)
+    Ok((bytes, stat))
+}
+
+#[cfg(test)]
+fn read_history_file(path: &Path, max_bytes: u64) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    read_history_file_with_stat(path, max_bytes).map(|(bytes, _)| bytes)
+}
+
+pub(super) struct ShellFileResult {
+    pub lines: Vec<Line>,
+    pub counts: ParseCounts,
+    pub stat: FileStat,
+}
+
+/// Reads and parses a single shell history file (zsh, bash, or fish) from offset 0.
+pub(super) fn parse_file(
+    path: &Path,
+    now: OffsetDateTime,
+) -> Result<ShellFileResult, &'static str> {
+    let (bytes, stat) = read_history_file_with_stat(path, MAX_HISTORY_BYTES)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let locator = clean(name.trim_start_matches('.'));
+    let (lines, counts) = parse_shell_bytes(&bytes, &locator, now);
+    Ok(ShellFileResult {
+        lines,
+        counts,
+        stat,
+    })
+}
+
+pub(super) fn build_cache_entry(
+    key: &CacheKey,
+    path_tag: [u8; 16],
+    stat: &FileStat,
+    counts: &ParseCounts,
+) -> CacheEntry {
+    CacheEntry {
+        path_tag,
+        stat_tag: key.stat_tag(stat),
+        offset: 0,
+        counter: 0,
+        flags: if counts.saw_future { FLAG_FUTURE } else { 0 },
+        tail_tag: [0u8; 8],
+    }
 }
 
 impl Cli {
     pub(crate) fn feed_shell(&self, wait: Duration) -> Result<u8, Fail> {
-        if let FeedGate::Done(code) = self.open_admitted_feed(Feeder::Shell, wait)? {
-            return Ok(code);
-        }
+        let token = match self.open_admitted_feed(Feeder::Shell, wait)? {
+            FeedGate::Ready(token) => token,
+            FeedGate::Done(code) => return Ok(code),
+        };
         let files = match self.args.words.is_empty() {
             true => history_files(),
             false => self.args.words.iter().map(PathBuf::from).collect(),
@@ -318,11 +469,30 @@ impl Cli {
             eprintln!("No shell history found. Pass a history file, for example ~/.zsh_history");
             return Ok(1);
         }
+        let no_cache = self.args.has("--no-cache");
+        let paths = self.paths.as_ref().expect("feed paths");
+        let cache_key = (!no_cache).then(|| CacheKey::derive(paths).ok()).flatten();
+        let mut cache = cache_key
+            .as_ref()
+            .map(|k| StatCache::load(paths, k, &token).0);
+
+        let sweep_start = SystemTime::now();
         let now = OffsetDateTime::now_utc();
-        let (mut lines, mut secret) = (Vec::new(), 0);
+        let mut lines = Vec::new();
+        let mut counts = ParseCounts::default();
+        let mut updates = Vec::new();
         for file in &files {
-            let bytes = match read_history_file(file, MAX_HISTORY_BYTES) {
-                Ok(bytes) => bytes,
+            if let (Some(c), Some(k)) = (cache.as_ref(), cache_key.as_ref())
+                && let Some(stat) = lstat_regular(file)
+            {
+                let pt = k.path_tag(SLOT_SHELL, file);
+                let st = k.stat_tag(&stat);
+                if c.is_clean(&pt, &st, &stat, sweep_start) {
+                    continue;
+                }
+            }
+            let res = match parse_file(file, now) {
+                Ok(res) => res,
                 Err("too_large") => {
                     eprintln!(
                         "feed-shell: {} exceeds {MAX_HISTORY_BYTES} byte limit",
@@ -335,13 +505,23 @@ impl Cli {
                     return Ok(1);
                 }
             };
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            let locator = clean(name.trim_start_matches('.'));
-            let (more, skipped) = shell_lines(&bytes, &locator, now);
-            lines.extend(more);
-            secret += skipped;
+            if let Some(k) = cache_key.as_ref() {
+                let pt = k.path_tag(SLOT_SHELL, file);
+                updates.push(build_cache_entry(k, pt, &res.stat, &res.counts));
+            }
+            lines.extend(res.lines);
+            counts.add(res.counts);
         }
-        self.feed(lines, secret, "command", wait)
+        self.feed_with_cache(
+            lines,
+            counts,
+            "command",
+            wait,
+            cache.as_mut(),
+            cache_key.as_ref(),
+            &token,
+            updates,
+        )
     }
 }
 
@@ -349,6 +529,7 @@ impl Cli {
 mod tests {
     use super::*;
     use crate::feed::test_support::{now, texts};
+    use std::fs;
 
     #[test]
     fn reads_zsh_extended_and_bash_timed_history() {
@@ -500,5 +681,81 @@ mod tests {
         assert_eq!(cli.feed_shell(Duration::ZERO).ok(), Some(1));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_fish_history_unescapes_ignores_paths_and_filters_secrets() {
+        let fish = b"- cmd: cargo test --workspace\n  when: 1791972000\n  paths:\n    - /tmp/a\n    - /tmp/b\n\
+- cmd: echo line1\\nline2 \\\\ literal\\\\n\n  when: 1791972060\n\
+- cmd: ls\n  when: 1791972070\n\
+- cmd: set -x API_KEY sk-ant-secret123\n  when: 1791972080\n\
+- cmd: echo ghp_0123456789abcdef\n  when: 1791972090\n\
+- cmd: old command\n  when: 1700000000\n";
+        let (lines, secret) = shell_lines(fish, "fish_history", now());
+        assert_eq!(
+            texts(&lines),
+            ["cargo test --workspace", "echo line1\nline2 \\ literal\\n"]
+        );
+        assert_eq!(secret, 2);
+        assert_eq!(lines[0].locator(), Some("fish_history"));
+        assert_eq!(
+            rfc3339(lines[0].captured().unwrap()),
+            "2026-10-14T10:00:00Z"
+        );
+        // Same refs on re-run.
+        let (again, _) = shell_lines(fish, "fish_history", now());
+        assert_eq!(lines, again);
+    }
+
+    #[test]
+    fn discovers_fish_history_via_xdg_data_home_and_home_fallback() {
+        let _home = crate::feed::test_support::HOME_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let real_home = std::env::var_os("HOME");
+        let real_xdg = std::env::var_os("XDG_DATA_HOME");
+        let real_hist = std::env::var_os("HISTFILE");
+
+        let tmp = std::env::temp_dir().join(format!("fatfish-fish-home-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fallback_fish = tmp.join(".local/share/fish/fish_history");
+        fs::create_dir_all(fallback_fish.parent().unwrap()).unwrap();
+        fs::write(&fallback_fish, b"- cmd: cargo check\n  when: 1791972000\n").unwrap();
+
+        let xdg_root = tmp.join("xdg");
+        let xdg_fish = xdg_root.join("fish/fish_history");
+        fs::create_dir_all(xdg_fish.parent().unwrap()).unwrap();
+        fs::write(&xdg_fish, b"- cmd: cargo build\n  when: 1791972000\n").unwrap();
+
+        // SAFETY: test-only env mutation protected by HOME_ENV mutex; restored below.
+        unsafe {
+            std::env::set_var("HOME", &tmp);
+            std::env::remove_var("XDG_DATA_HOME");
+            std::env::remove_var("HISTFILE");
+        }
+        assert_eq!(history_files(), vec![fallback_fish.clone()]);
+
+        // SAFETY: test-only env mutation protected by HOME_ENV mutex; restored below.
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", &xdg_root);
+        }
+        assert_eq!(history_files(), vec![xdg_fish.clone()]);
+
+        // SAFETY: restore original env vars before drop.
+        unsafe {
+            match real_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            match real_xdg {
+                Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+            match real_hist {
+                Some(v) => std::env::set_var("HISTFILE", v),
+                None => std::env::remove_var("HISTFILE"),
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

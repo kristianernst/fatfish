@@ -324,6 +324,44 @@ impl Journal {
         self.is_tombstoned(source, &id)
     }
 
+    /// Keyed highest known revision number for a `feed-markdown` base ref (`schema_meta`),
+    /// returning `0` when unseen. Survives 30-day expiry of earlier revisions and `Forget::All`
+    /// while storing zero plaintext ref text in `schema_meta.key`.
+    pub fn md_head(&self, source: &SourceId, base_ref: &str) -> Result<u32, String> {
+        let id = self.ref_submission_id(Feeder::Note, base_ref);
+        let key = format!("mdhead:{}:{}", source.as_str(), id.as_str());
+        match self.db.scalar(
+            "SELECT value FROM schema_meta WHERE key=?1",
+            &[Param::Text(&key)],
+        )? {
+            Cell::Text(v) => v.parse::<u32>().map_err(|_| "journal_column_type".into()),
+            Cell::Null => Ok(0),
+            _ => Err("journal_column_type".into()),
+        }
+    }
+
+    /// Monotonically advances `mdhead:<source>:<sub_id(base_ref)>` inside the caller's open
+    /// write transaction.
+    pub(crate) fn record_md_head_in_tx(
+        &self,
+        source: &SourceId,
+        base_ref: &str,
+        rev: u32,
+    ) -> Result<(), String> {
+        let current = self.md_head(source, base_ref)?;
+        if rev <= current {
+            return Ok(());
+        }
+        let id = self.ref_submission_id(Feeder::Note, base_ref);
+        let key = format!("mdhead:{}:{}", source.as_str(), id.as_str());
+        let encoded = rev.to_string();
+        self.db.execute(
+            "INSERT INTO schema_meta(key, value) VALUES(?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            &[Param::Text(&key), Param::Text(&encoded)],
+        )
+    }
+
     pub(super) fn check_scope(
         &self,
         workspace: &WorkspaceId,

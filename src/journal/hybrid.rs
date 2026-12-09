@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 use super::compact::Columns;
 #[cfg(feature = "embed-ort")]
 pub(super) use super::install::load_gemma;
-use super::install::load_installed_encoder;
+use super::install::{load_installed_encoder, load_query_encoder};
 use super::*;
 
 pub const MODEL_ID: &str = "embeddinggemma-2-int8-256";
@@ -539,6 +539,10 @@ pub(super) struct Embed {
     cache: Option<Cache>,
     /// Installed model, loaded on the first query that has vectors to rank.
     pub(super) model_dir: Option<PathBuf>,
+    /// When true (persistent `fatfish rpc` readers), cap cold embed worker startup wait at
+    /// 200 ms so interactive UI searches fall back to BM25 while the detached worker warms.
+    /// One-shot CLI searches leave this false so sparse CLI queries still wait for vectors.
+    pub(super) interactive_cold_cap: bool,
 }
 
 pub(super) const MISSING_SQL: &str = "SELECT p.rowid, p.payload_id, p.data FROM payloads p WHERE p.rowid>?4 AND p.modality='text' AND NOT EXISTS (SELECT 1 FROM embedding e WHERE e.workspace_id=p.workspace_id AND e.payload_id=p.payload_id AND e.model_id=?1) AND EXISTS (SELECT 1 FROM observation_payloads r JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id WHERE r.payload_id=p.payload_id AND r.workspace_id=p.workspace_id AND r.modality='text' AND r.expires_at_utc>?2 AND o.expires_at_utc>?2) ORDER BY p.rowid ASC LIMIT ?3";
@@ -583,10 +587,31 @@ impl Journal {
         if let Some(encoder) = self.embed.borrow().encoder.clone() {
             return Some(encoder);
         }
-        let dir = self.embed.borrow_mut().model_dir.take()?;
-        let encoder = load_installed_encoder(&dir).ok()?;
-        self.set_encoder(Arc::clone(&encoder));
-        Some(encoder)
+        let (dir, cap_cold) = {
+            let embed = self.embed.borrow();
+            (embed.model_dir.clone()?, embed.interactive_cold_cap)
+        };
+        let loaded = if cap_cold {
+            load_query_encoder(&dir)
+        } else {
+            load_installed_encoder(&dir)
+        };
+        match loaded {
+            Ok(encoder) => {
+                self.embed.borrow_mut().model_dir = None;
+                self.set_encoder(Arc::clone(&encoder));
+                Some(encoder)
+            }
+            Err(err) if err == "embed_ipc_warming" || err == "embed_ipc_circuit_open" => {
+                // Keep `model_dir` so a subsequent query on a warm persistent reader
+                // picks up the worker once cold warmup or circuit cooldown finishes.
+                None
+            }
+            Err(_) => {
+                self.embed.borrow_mut().model_dir = None;
+                None
+            }
+        }
     }
 
     /// Encodes all missing payloads in batches using `encoder` on this open journal

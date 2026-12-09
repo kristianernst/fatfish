@@ -369,8 +369,34 @@ pub fn load_installed_encoder(dir: &Path) -> Result<Arc<dyn Encoder>, String> {
     load_gemma(dir).map(|encoder| Arc::new(encoder) as Arc<dyn Encoder>)
 }
 
+/// Interactive query encoder loader: waits at most 200 ms for a cold embed worker
+/// before returning `embed_ipc_warming` so search falls back to BM25 immediately
+/// while the detached worker warms in the background (without loading ORT in-process
+/// or tripping the 60s circuit breaker).
+#[cfg(feature = "embed-ort")]
+pub(super) fn load_query_encoder(dir: &Path) -> Result<Arc<dyn Encoder>, String> {
+    if super::embed_ipc::circuit_is_open(dir) {
+        return Err("embed_ipc_circuit_open".into());
+    }
+    match super::embed_ipc::connect_or_start_for_query(dir) {
+        super::embed_ipc::WorkerConnect::Ready(client) => Ok(Arc::new(client)),
+        super::embed_ipc::WorkerConnect::Warming => Err("embed_ipc_warming".into()),
+        super::embed_ipc::WorkerConnect::Unavailable => {
+            if super::embed_ipc::circuit_is_open(dir) {
+                return Err("embed_ipc_circuit_open".into());
+            }
+            load_gemma(dir).map(|encoder| Arc::new(encoder) as Arc<dyn Encoder>)
+        }
+    }
+}
+
 #[cfg(not(feature = "embed-ort"))]
 pub fn load_installed_encoder(_dir: &Path) -> Result<Arc<dyn Encoder>, String> {
+    Err("embeddings unavailable on this build".into())
+}
+
+#[cfg(not(feature = "embed-ort"))]
+pub(super) fn load_query_encoder(_dir: &Path) -> Result<Arc<dyn Encoder>, String> {
     Err("embeddings unavailable on this build".into())
 }
 

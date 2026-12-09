@@ -154,7 +154,7 @@ fn drop_superseded_notes<'a>(items: &'a [Item<'a>]) -> Vec<&'a Item<'a>> {
             {
                 let (base, rev) = split_revision(r);
                 if let Some(&(has_base, latest)) = groups.get(&(item.locator, base))
-                    && has_base
+                    && (has_base || base.starts_with("md:"))
                     && latest >= 2
                     && rev < latest
                 {
@@ -168,7 +168,7 @@ fn drop_superseded_notes<'a>(items: &'a [Item<'a>]) -> Vec<&'a Item<'a>> {
 
 /// Parses `<base>-<n>` (decimal `n >= 2`, no leading zero) into `(base, n)`;
 /// otherwise returns `(r, 1)`.
-fn split_revision(r: &str) -> (&str, u32) {
+pub(super) fn split_revision(r: &str) -> (&str, u32) {
     if let Some((base, suffix)) = r.rsplit_once('-')
         && !base.is_empty()
         && !suffix.is_empty()
