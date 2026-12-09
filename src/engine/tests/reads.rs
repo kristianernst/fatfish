@@ -1434,3 +1434,50 @@ fn recent_moments_with_items_matches_two_pass_order_truncation_and_snippets() {
         );
     }
 }
+
+/// If `fs::rename(staging, journal)` fails after `write_key` published a brand-new key,
+/// `Engine::init` unlinks that newly published key (after verifying same inode + bytes) so
+/// retrying `init` succeeds cleanly instead of failing forever with `journal_missing`.
+#[test]
+fn init_rename_failure_rolls_back_newly_published_key_after_inode_check() {
+    let home = Home::new();
+    init_rename_fault::inject(|_, _| Err(std::io::Error::other("injected_rename_failure")));
+    let err = Engine::init(&home.paths, home.clock(), Duration::ZERO)
+        .err()
+        .expect("injected rename failure must fail init");
+    assert_eq!(err.code, "internal");
+    assert!(
+        !home.paths.key.exists(),
+        "failed init must roll back the newly published key"
+    );
+    assert!(
+        !home.paths.journal.exists(),
+        "failed init must leave no partial journal dir"
+    );
+
+    // Next init succeeds cleanly (never stuck in `journal_missing`).
+    let created = Engine::init(&home.paths, home.clock(), Duration::ZERO).unwrap();
+    assert!(matches!(created, Init::Created));
+    assert!(home.open().is_ok());
+
+    // Inode-mismatch guard: if another file replaced `paths.key` before rollback, leave it intact.
+    let home2 = Home::new();
+    let key_path = home2.paths.key.clone();
+    let sentinel = [0xA5u8; 32];
+    init_rename_fault::inject(move |_, _| {
+        let alt = key_path.with_file_name("replacement.key");
+        fs::write(&alt, sentinel)?;
+        fs::set_permissions(&alt, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&alt, &key_path)?;
+        Err(std::io::Error::other("injected_rename_failure_with_swap"))
+    });
+    let err2 = Engine::init(&home2.paths, home2.clock(), Duration::ZERO)
+        .err()
+        .expect("injected rename failure must fail init");
+    assert_eq!(err2.code, "internal");
+    assert_eq!(
+        fs::read(&home2.paths.key).unwrap(),
+        sentinel,
+        "rollback must NOT unlink a key file whose inode/contents changed"
+    );
+}
