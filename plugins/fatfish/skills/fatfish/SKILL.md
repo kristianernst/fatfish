@@ -19,6 +19,18 @@ this machine, served back to you as context.
 - Empty: `Nothing relevant on this machine yet.` or
   `Nothing captured yet.` (exit 0). Carry on.
 
+## Pictures
+- `[appshot]` marks an item that has a picture. Read the text first.
+- Need to see it? `fatfish context "<terms>" --with-images`, or
+  `fatfish show --id <id> --image`. Open only what you need: the
+  file is a plaintext copy that expires after 15 minutes, and
+  anything you open enters your transcript.
+- Keep a picture the person asked you to keep:
+    fatfish ingest --feeder note --ref <ref> --locator <repo> \
+      --image <file.png> --text "what it shows and why"
+  PNG only. Never ingest a picture of a terminal, a password
+  manager, or anything personal.
+
 ## Reading exit codes
 `fatfish status` and `fatfish context` both exit 4 when a
 coverage gap is open. On context, line 1 is the brief

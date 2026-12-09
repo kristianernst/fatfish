@@ -4006,6 +4006,12 @@ fn rpc_show_image_materializes_over_warm_reader_and_reports_typed_errors() {
             "data_base64": encode_base64(&webp),
             "original_width": 640,
             "original_height": 400
+        },
+        "ocr": {
+            "v": 1,
+            "engine": "vn-text/3",
+            "status": "ok",
+            "lines": []
         }
     })
     .to_string();

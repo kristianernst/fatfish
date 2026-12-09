@@ -166,7 +166,7 @@ const INGEST: &str = "\
 Usage: fatfish ingest [--json] < lines.jsonl
        fatfish ingest --feeder note --text TEXT
                       [--ref REF] [--locator NAME]
-                      [--json]
+                      [--image FILE] [--json]
 
 Store git commits, notes or window captures. Each stdin
 line is one JSON object with v (1), feeder (git, note
@@ -198,6 +198,7 @@ Options
   --ref REF       A new id for this note,
                   up to 200 bytes
   --locator NAME  The repo folder name, not a full path
+  --image FILE    Attach a PNG file (or - for stdin)
   --json          Print JSON on a terminal too
 
 Example
@@ -469,6 +470,7 @@ Options
                      for more
   --snippet-bytes N  Snippet size, 40 to 2000
                      (default 240)
+  --has-image        Only items with a retained image
   --json             Print JSON on a terminal too
 
 Example
@@ -497,6 +499,7 @@ Options
   --snippet-bytes N  Snippet size, 40 to 2000
                      (default 240)
   --moments          Group items into calm moments
+  --has-image        Only items with a retained image
   --json             Print JSON on a terminal too
 
 Example
@@ -509,20 +512,22 @@ Usage: fatfish show --id ID [--id ID...] [--image]
 
 Print one or more stored items with their whole text,
 not the snippet search and recent print. With --image,
-also write one item's retained image to an owner-only
-file under the cache views folder (or --out PATH).
+also write up to 8 items' retained images to owner-only
+files under the cache views folder (or --out PATH for a
+single --id). View files expire after 15 minutes.
 
 On a terminal it prints each item's time, feeder and
 locator, a blank line, then the text. Piped or with
---json, it prints one JSON line per found item with
-id, feeder, ref, locator, at and text. When no id
-matches, show exits 1.
+--json, it prints one JSON line per item with id,
+feeder, ref, locator, at and text. When no id matches,
+show exits 1.
 
 Options
   --id ID     The item's id in search or recent JSON;
-              repeat for more
-  --image     Materialize the item's retained image
-  --out PATH  Write --image to PATH (must not exist)
+              repeat for more (up to 8 with --image)
+  --image     Materialize retained images (1 to 8 ids)
+  --out PATH  Write one --image to PATH (must not
+              exist)
   --json      Print JSON on a terminal too
 
 Example
@@ -546,12 +551,16 @@ When a coverage gap is open, the next line names it
 and context exits 4. The header stays the first line.
 
 Options
-  --budget N   Size in tokens, 100 to 4000
-               (default 800)
-  --since T    Only items since T: 2h, 1d or RFC3339
-  --feeder F   Only git, note, window, shell,
-               transcript, codex or cursor;
-               repeat for more
+  --budget N      Size in tokens, 100 to 4000
+                  (default 800)
+  --since T       Only items since T: 2h, 1d or RFC3339
+  --feeder F      Only git, note, window, shell,
+                  transcript, codex or cursor;
+                  repeat for more
+  --with-images   Materialize images for bullets into
+                  the 15-minute views cache (default 3)
+  --max-images N  Max images to attach, 1 to 8
+                  (implies --with-images)
 
 Example
   fatfish context \"fix auth token refresh test\" \\

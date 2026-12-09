@@ -78,6 +78,26 @@ pub(super) fn rank_with_onboard_prior<'a>(
     scored.into_iter().map(|(_, _, item)| item).collect()
 }
 
+/// One packed bullet ready for emission (or optional image line attachment in `engine::media`).
+pub(super) struct PackedBullet<'a> {
+    pub id: &'a str,
+    pub has_image: bool,
+    pub image_line_cost: Option<usize>,
+    pub line: String,
+}
+
+/// Structured result of `pack_with_image_budget`, kept crisp so `engine::media` handles disk I/O.
+pub(super) struct PackedContext<'a> {
+    pub header: String,
+    pub bullets: Vec<PackedBullet<'a>>,
+    pub trailer: Option<String>,
+}
+
+pub(super) enum PackOutcome<'a> {
+    Empty(String),
+    Packed(PackedContext<'a>),
+}
+
 /// `more`: the journal had a 101st candidate. `empty`: it has nothing at all.
 pub(super) fn pack(
     terms: &[&str],
@@ -87,6 +107,36 @@ pub(super) fn pack(
     empty: bool,
     budget: usize,
 ) -> String {
+    let no_images = HashMap::new();
+    match pack_with_image_budget(terms, since, items, &no_images, 0, more, empty, budget) {
+        PackOutcome::Empty(text) => text,
+        PackOutcome::Packed(packed) => {
+            let mut out = Vec::with_capacity(
+                1 + packed.bullets.len() + usize::from(packed.trailer.is_some()),
+            );
+            out.push(packed.header);
+            out.extend(packed.bullets.into_iter().map(|b| b.line));
+            if let Some(t) = packed.trailer {
+                out.push(t);
+            }
+            out.join("\n") + "\n"
+        }
+    }
+}
+
+/// Like [`pack`], reserving exact byte costs for up to `max_images` indented image lines
+/// beneath selected pictured bullets without exceeding `budget * 4` bytes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pack_with_image_budget<'a>(
+    terms: &[&str],
+    since: Option<&str>,
+    items: &'a [Item<'a>],
+    image_costs: &HashMap<&str, usize>,
+    max_images: usize,
+    more: bool,
+    empty: bool,
+    budget: usize,
+) -> PackOutcome<'a> {
     let limit = budget as isize * 4;
     let active = drop_superseded_notes(items);
     let lower_terms: Vec<String> = terms.iter().map(|t| t.to_ascii_lowercase()).collect();
@@ -109,21 +159,21 @@ pub(super) fn pack(
             true => "Nothing captured yet.",
             false => "Nothing relevant on this machine yet.",
         };
-        return format!("fatfish context for: {what}. {why}\n");
+        return PackOutcome::Empty(format!("fatfish context for: {what}. {why}\n"));
     }
 
     let bullets = if needs_submodular(&unique) {
-        pack_submodular(&what, &unique, more, limit)
+        pack_submodular(&what, &unique, image_costs, max_images, more, limit)
     } else {
-        pack_ranked_prefix(&what, &unique, more, limit)
+        pack_ranked_prefix(&what, &unique, image_costs, max_images, more, limit)
     };
     let shown = bullets.len();
-    let mut out = vec![header(&what, shown)];
-    out.extend(bullets);
-    if shown < unique.len() || more {
-        out.push(trailer(unique.len() - shown, more));
-    }
-    out.join("\n") + "\n"
+    let trailer = (shown < unique.len() || more).then(|| trailer(unique.len() - shown, more));
+    PackOutcome::Packed(PackedContext {
+        header: header(&what, shown),
+        bullets,
+        trailer,
+    })
 }
 
 /// Drops superseded note revisions within the same `(locator, base)` group:
@@ -246,14 +296,17 @@ fn pairwise_intersections(
 }
 
 /// Strict rank-order prefix packing when all candidates are already distinct.
-fn pack_ranked_prefix(
+fn pack_ranked_prefix<'a>(
     what: &str,
-    unique: &[(&Item<'_>, String)],
+    unique: &[(&'a Item<'a>, String)],
+    image_costs: &HashMap<&str, usize>,
+    max_images: usize,
     more: bool,
     limit: isize,
-) -> Vec<String> {
+) -> Vec<PackedBullet<'a>> {
     let mut used = header(what, 100).len() as isize + 1;
-    let mut bullets: Vec<String> = Vec::new();
+    let mut bullets: Vec<PackedBullet<'a>> = Vec::new();
+    let mut images_reserved = 0usize;
     for (i, (item, snippet)) in unique.iter().enumerate() {
         let left = unique.len() - i - 1;
         let reserve = match left > 0 || more {
@@ -263,15 +316,56 @@ fn pack_ranked_prefix(
         let tag = if item.has_image { "[appshot] " } else { "" };
         let prefix = format!("- [{} {}] {tag}", item.feeder.id(), reference(item));
         let line = format!("{prefix}{snippet}");
+        let known_img_cost = image_costs.get(item.id).copied();
+        let img_cost = if item.has_image && images_reserved < max_images {
+            known_img_cost
+        } else {
+            None
+        };
+        if let Some(cost) = img_cost
+            && used + line.len() as isize + 1 + cost as isize + reserve <= limit
+        {
+            used += line.len() as isize + 1 + cost as isize;
+            images_reserved += 1;
+            bullets.push(PackedBullet {
+                id: item.id,
+                has_image: item.has_image,
+                image_line_cost: known_img_cost,
+                line,
+            });
+            continue;
+        }
         if used + line.len() as isize + 1 + reserve <= limit {
             used += line.len() as isize + 1;
-            bullets.push(line);
+            bullets.push(PackedBullet {
+                id: item.id,
+                has_image: item.has_image,
+                image_line_cost: known_img_cost,
+                line,
+            });
             continue;
         }
         let reserve = trailer(unique.len() - i, more).len() as isize + 1;
+        if let Some(cost) = img_cost {
+            let room_with_img = limit - used - reserve - 1 - prefix.len() as isize - cost as isize;
+            if room_with_img >= MIN_LAST || (bullets.is_empty() && room_with_img >= 40) {
+                bullets.push(PackedBullet {
+                    id: item.id,
+                    has_image: item.has_image,
+                    image_line_cost: known_img_cost,
+                    line: format!("{prefix}{}", cut(snippet, room_with_img as usize)),
+                });
+                break;
+            }
+        }
         let room = limit - used - reserve - 1 - prefix.len() as isize;
         if room >= MIN_LAST || (bullets.is_empty() && room >= 40) {
-            bullets.push(format!("{prefix}{}", cut(snippet, room as usize)));
+            bullets.push(PackedBullet {
+                id: item.id,
+                has_image: item.has_image,
+                image_line_cost: known_img_cost,
+                line: format!("{prefix}{}", cut(snippet, room as usize)),
+            });
         }
         break;
     }
@@ -284,12 +378,14 @@ fn pack_ranked_prefix(
 /// under byte budget `limit`, comparing Pass 1 (unit-cost greedy) and Pass 2
 /// (cost-normalized greedy `Delta / cost`) and keeping whichever set achieves higher `F(S)`.
 /// Uses inverted-posting Jaccard and CELF lazy evaluation (exact for monotone submodular F).
-fn pack_submodular(
+fn pack_submodular<'a>(
     what: &str,
-    unique: &[(&Item<'_>, String)],
+    unique: &[(&'a Item<'a>, String)],
+    image_costs: &HashMap<&str, usize>,
+    max_images: usize,
     more: bool,
     limit: isize,
-) -> Vec<String> {
+) -> Vec<PackedBullet<'a>> {
     let k = unique.len();
     let base_used = header(what, k.max(100)).len() as isize + 1;
     let prefixes: Vec<String> = unique
@@ -305,6 +401,16 @@ fn pack_submodular(
         .map(|(prefix, (_, snippet))| format!("{prefix}{snippet}"))
         .collect();
     let costs: Vec<isize> = lines.iter().map(|line| line.len() as isize + 1).collect();
+    let img_costs: Vec<isize> = unique
+        .iter()
+        .map(|(item, _)| {
+            if max_images > 0 && item.has_image {
+                image_costs.get(item.id).copied().unwrap_or(0) as isize
+            } else {
+                0
+            }
+        })
+        .collect();
 
     // Build exact Jaccard similarity matrix via sorted inverted postings (zero HashMap/String allocs).
     let (lengths, inter) = pairwise_intersections(unique, true);
@@ -356,11 +462,26 @@ fn pack_submodular(
         gain
     };
 
-    let run_pass = |by_ratio: bool| -> (Vec<usize>, Vec<f32>, isize, f32) {
+    let step_cost =
+        |i: usize, used: isize, next_reserve: isize, images_reserved: usize| -> (isize, bool) {
+            let extra = if images_reserved < max_images {
+                img_costs[i]
+            } else {
+                0
+            };
+            if extra > 0 && used + costs[i] + extra + next_reserve <= limit {
+                (costs[i] + extra, true)
+            } else {
+                (costs[i], false)
+            }
+        };
+
+    let run_pass = |by_ratio: bool| -> (Vec<usize>, Vec<f32>, isize, usize, f32) {
         let mut selected = Vec::new();
         let mut picked = vec![false; k];
         let mut max_cov = vec![0.0f32; k];
         let mut used = base_used;
+        let mut images_reserved = 0usize;
         let mut total_val = 0.0f32;
         // CELF upper bounds: exact marginal gain when `eval_step[i] == step`.
         let mut upper: Vec<f32> = (0..k)
@@ -416,9 +537,13 @@ fn pack_submodular(
             if gain <= 0.0 {
                 break;
             }
+            let (pick_cost, reserved_img) = step_cost(pick, used, next_reserve, images_reserved);
             picked[pick] = true;
             selected.push(pick);
-            used += costs[pick];
+            used += pick_cost;
+            if reserved_img {
+                images_reserved += 1;
+            }
             total_val += gain;
             let row = &sim[pick * k..(pick + 1) * k];
             for u in 0..k {
@@ -428,20 +553,31 @@ fn pack_submodular(
             }
             step += 1;
         }
-        (selected, max_cov, used, total_val)
+        (selected, max_cov, used, images_reserved, total_val)
     };
 
-    let (sel_unit, cov_unit, used_unit, val_unit) = run_pass(false);
-    let (sel_ratio, cov_ratio, used_ratio, val_ratio) = run_pass(true);
-    let (mut chosen, max_cov, used) = if val_ratio > val_unit + 1e-6 {
-        (sel_ratio, cov_ratio, used_ratio)
+    let (sel_unit, cov_unit, used_unit, imgs_unit, val_unit) = run_pass(false);
+    let (sel_ratio, cov_ratio, used_ratio, imgs_ratio, val_ratio) = run_pass(true);
+    let (mut chosen, max_cov, used, images_reserved) = if val_ratio > val_unit + 1e-6 {
+        (sel_ratio, cov_ratio, used_ratio, imgs_ratio)
     } else {
-        (sel_unit, cov_unit, used_unit)
+        (sel_unit, cov_unit, used_unit, imgs_unit)
     };
 
     // Keep selected bullets in relevance rank order for readability.
     chosen.sort_unstable();
-    let mut bullets: Vec<String> = chosen.iter().map(|&i| lines[i].clone()).collect();
+    let mut bullets: Vec<PackedBullet<'a>> = chosen
+        .iter()
+        .map(|&i| {
+            let item = unique[i].0;
+            PackedBullet {
+                id: item.id,
+                has_image: item.has_image,
+                image_line_cost: image_costs.get(item.id).copied(),
+                line: lines[i].clone(),
+            }
+        })
+        .collect();
 
     // If room remains and unpicked candidates exist, cut the highest marginal-gain candidate.
     if chosen.len() < k {
@@ -464,13 +600,37 @@ fn pack_submodular(
         }
         if let Some((i, _)) = best_rem {
             let reserve = reserve_for(chosen.len() + 1);
+            let item = unique[i].0;
+            let extra_img = if images_reserved < max_images {
+                img_costs[i]
+            } else {
+                0
+            };
+            if extra_img > 0 {
+                let room_with_img =
+                    limit - used - reserve - 1 - prefixes[i].len() as isize - extra_img;
+                if room_with_img >= MIN_LAST || (bullets.is_empty() && room_with_img >= 40) {
+                    bullets.push(PackedBullet {
+                        id: item.id,
+                        has_image: item.has_image,
+                        image_line_cost: image_costs.get(item.id).copied(),
+                        line: format!(
+                            "{}{}",
+                            prefixes[i],
+                            cut(&unique[i].1, room_with_img as usize)
+                        ),
+                    });
+                    return bullets;
+                }
+            }
             let room = limit - used - reserve - 1 - prefixes[i].len() as isize;
             if room >= MIN_LAST || (bullets.is_empty() && room >= 40) {
-                bullets.push(format!(
-                    "{}{}",
-                    prefixes[i],
-                    cut(&unique[i].1, room as usize)
-                ));
+                bullets.push(PackedBullet {
+                    id: item.id,
+                    has_image: item.has_image,
+                    image_line_cost: image_costs.get(item.id).copied(),
+                    line: format!("{}{}", prefixes[i], cut(&unique[i].1, room as usize)),
+                });
             }
         }
     }
