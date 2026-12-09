@@ -270,7 +270,7 @@ impl Journal {
             let path = directory.join("journal.db");
             if _lock.try_exclusive() {
                 // Re-verify store invariants under LOCK_EX before opening a writer connection.
-                drop(open_verified_snapshot(&cipher, &path, key)?);
+                drop(open_verified_snapshot(&cipher, &path, key, false)?);
                 let _ = cipher.open(&path, key, false).and_then(|writer| {
                     evict::expire_due_chunk(
                         &writer,
@@ -291,7 +291,7 @@ impl Journal {
             // Always hold LOCK_SH (never LOCK_EX) for the Reader's lifetime: downgrades after
             // an exclusive expiry, and re-acquires LOCK_SH if a failed upgrade dropped it.
             _lock.relock_shared()?;
-            db = open_verified_snapshot(&cipher, &path, key)?;
+            db = open_verified_snapshot(&cipher, &path, key, true)?;
         }
         let owner = text(&db.scalar(
             "SELECT value FROM schema_meta WHERE key='owner_principal_id'",
@@ -332,7 +332,8 @@ impl Journal {
         refuse_plaintext_journal(&path)?;
         check_wal_for_persistent_read(&directory)?;
         let cipher = VerifiedCipher::linked()?;
-        let mut db = cipher.open(&path, key, true)?;
+        let mut db =
+            cipher.open_readonly_with_init(&path, key, &read::typo::init_fts5vocab_if_present)?;
         if !supported_format(&db.scalar(
             "SELECT value FROM schema_meta WHERE key='schema_version'",
             &[],
@@ -350,7 +351,7 @@ impl Journal {
             // atomic on Linux/BSD and may transiently release the lock.
             drop(db);
             if lock.try_exclusive() {
-                drop(open_verified_snapshot(&cipher, &path, key)?);
+                drop(open_verified_snapshot(&cipher, &path, key, false)?);
                 let _ = cipher.open(&path, key, false).and_then(|writer| {
                     evict::expire_due_chunk(
                         &writer,
@@ -370,7 +371,11 @@ impl Journal {
             }
             lock.relock_shared()?;
             check_wal_for_persistent_read(&directory)?;
-            db = cipher.open(&path, key, true)?;
+            db = cipher.open_readonly_with_init(
+                &path,
+                key,
+                &read::typo::init_fts5vocab_if_present,
+            )?;
             if !supported_format(&db.scalar(
                 "SELECT value FROM schema_meta WHERE key='schema_version'",
                 &[],
@@ -1191,13 +1196,18 @@ impl Snapshot {
         let path = directory.join("journal.db");
         refuse_missing_or_empty_journal(&path)?;
         let lock = WriterLock::take_shared(&directory)?;
-        let db = open_verified_snapshot(cipher, &path, key)?;
+        let db = open_verified_snapshot(cipher, &path, key, true)?;
         Ok(Self {
             db,
             directory,
             clock,
             _lock: lock,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn db(&self) -> &Connection {
+        &self.db
     }
 }
 
@@ -1207,10 +1217,15 @@ fn open_verified_snapshot(
     cipher: &VerifiedCipher,
     path: &Path,
     key: &[u8],
+    with_vocab: bool,
 ) -> Result<Connection, String> {
     refuse_missing_or_empty_journal(path)?;
     refuse_plaintext_journal(path)?;
-    let db = cipher.open_snapshot(path, key)?;
+    let db = if with_vocab {
+        cipher.open_snapshot_with_init(path, key, &read::typo::init_fts5vocab_if_present)?
+    } else {
+        cipher.open_snapshot(path, key)?
+    };
     if !supported_format(&db.scalar(
         "SELECT value FROM schema_meta WHERE key='schema_version'",
         &[],

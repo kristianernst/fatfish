@@ -1,6 +1,8 @@
 #[path = "typo.rs"]
 pub(super) mod typo;
 
+use std::collections::HashMap;
+
 use super::compact::{self, stored};
 use super::evict::{collect_orphans, unlink_views};
 use super::*;
@@ -52,7 +54,7 @@ impl Journal {
     ) -> Result<Vec<Record>, String> {
         let (since, feeders) = filter_params(filter)?;
         let now = canonical(&self.now())?;
-        let rows = Zeroizing::new(self.db.query(
+        let mut rows = Zeroizing::new(self.db.query(
             RECENT_SQL,
             &[
                 Param::Text(workspace.as_str()),
@@ -62,7 +64,7 @@ impl Journal {
                 Param::Text(&feeders),
             ],
         )?);
-        self.read_records(workspace, &rows, &now)
+        self.read_records(workspace, &mut rows, &now)
     }
 
     pub fn search_filtered(
@@ -92,7 +94,7 @@ impl Journal {
             return self.records_for(workspace, &ids);
         }
         let (since, feeders) = filter_params(filter)?;
-        let rows = self.ranked(
+        let mut rows = self.ranked(
             SEARCH_SQL,
             &[
                 Param::Text(&fts),
@@ -105,12 +107,12 @@ impl Journal {
             limit,
         )?;
         if !rows.is_empty() {
-            return self.read_records(workspace, &rows, &now);
+            return self.read_records(workspace, &mut rows, &now);
         }
         if let Some(expanded) =
             typo::expand_fts_query(&self.db, workspace.as_str(), query, " AND ")?
         {
-            let rows = self.ranked(
+            let mut rows = self.ranked(
                 SEARCH_SQL,
                 &[
                     Param::Text(&expanded),
@@ -122,7 +124,7 @@ impl Journal {
                 ],
                 limit,
             )?;
-            return self.read_records(workspace, &rows, &now);
+            return self.read_records(workspace, &mut rows, &now);
         }
         Ok(Vec::new())
     }
@@ -164,7 +166,7 @@ impl Journal {
     /// One item by its observation id (the primary key), unless it is due to expire.
     pub fn item(&self, workspace: &WorkspaceId, id: &str) -> Result<Option<Record>, String> {
         let now = canonical(&self.now())?;
-        let rows = Zeroizing::new(self.db.query(
+        let mut rows = Zeroizing::new(self.db.query(
             ITEM_SQL,
             &[
                 Param::Text(id),
@@ -172,7 +174,7 @@ impl Journal {
                 Param::Text(&now),
             ],
         )?);
-        rows.first()
+        rows.first_mut()
             .map(|row| self.read_record(workspace, row, &now))
             .transpose()
     }
@@ -245,10 +247,10 @@ impl Journal {
             return Ok(self.item(workspace, unique[0])?.into_iter().collect());
         }
         let now = canonical(&self.now())?;
-        let mut by_id: BTreeMap<String, Vec<Cell>> = BTreeMap::new();
+        let mut by_id: HashMap<String, Vec<Cell>> = HashMap::with_capacity(unique.len());
         for chunk in unique.chunks(READ_BATCH_CHUNK) {
-            let encoded = serde_json::to_string(chunk).map_err(|_| "journal_read_failed")?;
-            let rows = Zeroizing::new(self.db.query(
+            let encoded = encode_id_array(chunk)?;
+            let mut rows = Zeroizing::new(self.db.query(
                 ITEMS_SQL,
                 &[
                     Param::Text(workspace.as_str()),
@@ -256,16 +258,17 @@ impl Journal {
                     Param::Text(&encoded),
                 ],
             )?);
-            for row in rows.iter() {
+            for row in std::mem::take(&mut *rows) {
                 if row.len() < 2 {
                     return Err("journal_read_failed".into());
                 }
-                by_id.insert(text(&row[1])?.to_owned(), row.clone());
+                let id = text(&row[1])?.to_owned();
+                by_id.insert(id, row);
             }
         }
-        let ordered: Zeroizing<Vec<Vec<Cell>>> =
+        let mut ordered: Zeroizing<Vec<Vec<Cell>>> =
             Zeroizing::new(unique.iter().filter_map(|id| by_id.remove(*id)).collect());
-        self.read_records(workspace, &ordered, &now)
+        self.read_records(workspace, &mut ordered, &now)
     }
 
     /// `fatfish context` candidates: up to 100 records matching any term, best bm25 first,
@@ -278,7 +281,7 @@ impl Journal {
     ) -> Result<(Vec<Record>, bool), String> {
         let (since, feeders) = filter_params(filter)?;
         let now = canonical(&self.now())?;
-        let rows = Zeroizing::new(match terms {
+        let mut rows = Zeroizing::new(match terms {
             Some(terms) => {
                 let Some(fts) = keyword_query(terms, " OR ")? else {
                     return Ok((Vec::new(), false));
@@ -339,8 +342,8 @@ impl Journal {
             )?,
         });
         let more = rows.len() as i64 > CONTEXT_ROWS;
-        let kept = &rows[..rows.len().min(CONTEXT_ROWS as usize)];
-        Ok((self.read_records(workspace, kept, &now)?, more))
+        let kept_len = rows.len().min(CONTEXT_ROWS as usize);
+        Ok((self.read_records(workspace, &mut rows[..kept_len], &now)?, more))
     }
 
     /// Oldest retained observation with at least one retained payload (wall start, canonical).
@@ -482,10 +485,10 @@ impl Journal {
     fn read_record(
         &self,
         workspace: &WorkspaceId,
-        row: &[Cell],
+        row: &mut [Cell],
         now: &str,
     ) -> Result<Record, String> {
-        let (id, mut record) = parse_row(row)?;
+        let (id, mut record) = parse_row_owned(row)?;
         let mut rows = Zeroizing::new(self.db.query(
             READ_RECORD_SQL,
             &[
@@ -506,27 +509,29 @@ impl Journal {
     fn read_records(
         &self,
         workspace: &WorkspaceId,
-        stored_rows: &[Vec<Cell>],
+        stored_rows: &mut [Vec<Cell>],
         now: &str,
     ) -> Result<Vec<Record>, String> {
         if stored_rows.is_empty() {
             return Ok(Vec::new());
         }
         if stored_rows.len() == 1 {
-            return Ok(vec![self.read_record(workspace, &stored_rows[0], now)?]);
+            return Ok(vec![self.read_record(workspace, &mut stored_rows[0], now)?]);
         }
         let mut records = Vec::with_capacity(stored_rows.len());
         let mut ids = Vec::with_capacity(stored_rows.len());
-        let mut by_id = BTreeMap::new();
-        for row in stored_rows {
-            let (id, record) = parse_row(row)?;
-            let idx = records.len();
-            by_id.insert(id.clone(), idx);
+        for row in stored_rows.iter_mut() {
+            let (id, record) = parse_row_owned(row)?;
             ids.push(id);
             records.push(record);
         }
+        let by_id: HashMap<&str, usize> = ids
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| (id.as_str(), idx))
+            .collect();
         for chunk in ids.chunks(READ_BATCH_CHUNK) {
-            let ids_json = serde_json::to_string(chunk).map_err(|_| "journal_read_failed")?;
+            let ids_json = encode_id_array(chunk)?;
             let mut rows = Zeroizing::new(self.db.query(
                 READ_RECORDS_SQL,
                 &[
@@ -909,29 +914,39 @@ pub(super) const ITEMS_SQL: &str = concat!(
     " FROM json_each(?3) j CROSS JOIN observations o ON o.observation_id=j.value AND o.workspace_id=?1 WHERE o.expires_at_utc>?2"
 );
 
-fn parse_row(row: &[Cell]) -> Result<(String, Record), String> {
-    let mut envelope = compact::parse_envelope(row)?;
-    let id = envelope.0["observation_id"]
-        .as_str()
-        .ok_or("journal_envelope_invalid")?
-        .to_owned();
-    let historical = |kind: &str| {
-        if envelope.0["representations"]
-            .as_array()
-            .is_some_and(|rs| rs.iter().any(|r| r["kind"] == kind))
-        {
-            "expired"
-        } else {
-            "unavailable"
-        }
-    };
+fn parse_row_owned(row: &mut [Cell]) -> Result<(String, Record), String> {
+    let (id, has_text, has_image, mut envelope) = compact::parse_row_owned(row)?;
     let record = Record {
-        text_availability: historical("text"),
-        image_availability: historical("image"),
+        text_availability: if has_text { "expired" } else { "unavailable" },
+        image_availability: if has_image { "expired" } else { "unavailable" },
         envelope: envelope.0.take(),
         text: None,
     };
     Ok((id, record))
+}
+
+fn encode_id_array<S: AsRef<str> + serde::Serialize>(ids: &[S]) -> Result<String, String> {
+    let fast = ids.iter().all(|id| {
+        id.as_ref()
+            .bytes()
+            .all(|b| b >= 0x20 && b != b'"' && b != b'\\')
+    });
+    if !fast {
+        return serde_json::to_string(ids).map_err(|_| "journal_read_failed".into());
+    }
+    let cap: usize = 2 + ids.iter().map(|id| id.as_ref().len() + 3).sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    out.push('[');
+    for (idx, id) in ids.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(id.as_ref());
+        out.push('"');
+    }
+    out.push(']');
+    Ok(out)
 }
 
 fn apply_payload(record: &mut Record, modality: &Cell, data: &mut Cell) -> Result<(), String> {
