@@ -78,7 +78,7 @@ Every source is **default-deny** (`off` until enabled with `fatfish source enabl
 ## Privacy & security
 
 - **Encrypted at rest (SQLCipher 4.19.0):** All text, FTS indexes, vectors, and snapshots live in an AES-256 encrypted journal keyed by 32 random bytes in `~/.config/fatfish/agents.key` (`0600` in a `0700` folder, Time Machine excluded on macOS). fatfish refuses loose key permissions rather than modifying them silently.
-- **Default-deny & fail-closed redaction:** Nothing is stored until you explicitly enable a source. Password fields (`AXSecureTextField`), excluded apps/private tabs, and secret-shaped payloads are redacted (`#080808`) or dropped whole before hitting SQLCipher. Global capture shortcuts never monitor keystrokes (`.flagsChanged` modifier chord or registered hotkey only), and decrypted `/onboard` image views auto-expire after 15 minutes.
+- **Default-deny & fail-closed redaction:** Nothing is stored until you explicitly enable a source. Password fields (`AXSecureTextField`), excluded apps/private tabs, and secret-shaped payloads are redacted (`#080808`) or dropped whole before hitting SQLCipher. Global capture shortcuts never monitor keystrokes (`.flagsChanged` modifier chord or registered hotkey only), and decrypted image views in `<cache>/views/` and `/onboard` auto-expire after 15 minutes.
 - **Verified zero-network engine & opt-in app updates:** Network crates are banned across the Rust dependency graph ([deny.toml](deny.toml)), TCP/UDP/IP sockets and network commands are banned in Rust sources ([scripts/no-network.sh](scripts/no-network.sh)), and Linux `unshare -rn` proofs verify zero outbound calls at runtime. `fatfish.app` also makes zero network calls on a fresh install: update checks against GitHub Releases (`github.com/kristianernst/fatfish/releases`, SHA-256 verified with archive inspection and atomic app swap) run only when you click **Check for updates** or opt in to automatic checks in Settings. Note: anything you hand an agent via `fatfish context` goes wherever that agent sends it.
 - **Optional offline hybrid search:** Works out of the box with FTS5 BM25. For semantic + BM25 hybrid retrieval, install the SHA-256-pinned EmbeddingGemma 2 (`int8`, 256-dim) model (`scripts/fetch-model.sh`) and ONNX Runtime 1.31.0 (`scripts/vendor-ort.sh`) manually (`ORT_DISABLE_TELEMETRY=1` is enforced before load; a detached keyless `embed --worker` starts automatically on demand and exits when idle).
 
@@ -88,11 +88,11 @@ Output is human-readable in a terminal and JSON when piped or given `--json` (`c
 
 ```sh
 # Recall & inspect
-fatfish recent --since 1d                   # newest items (--moments groups them)
-fatfish search sqlite index --limit 5       # every term, prefix match, exit 1 on miss
-fatfish context "auth token refresh"        # token-budgeted brief (--budget 800 default)
+fatfish recent --since 1d [--has-image]     # newest items (--moments groups them)
+fatfish search sqlite index --limit 5       # every term, prefix match, exit 1 on miss (--has-image)
+fatfish context "auth token refresh"        # token-budgeted brief (--budget 800, --with-images)
 fatfish context --since 1d                  # catch-up brief with no query terms
-fatfish show --id <id> [--image]            # full item text (and optional snapshot)
+fatfish show --id <id> [--id <id>...] [--image]  # full text and optional 15m view copies (1-8 ids)
 
 # Guided walkthroughs & health
 fatfish onboard start --mode walkthrough    # start an encrypted /onboard session (⌃⌥⌘O on macOS)

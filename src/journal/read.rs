@@ -54,8 +54,13 @@ impl Journal {
     ) -> Result<Vec<Record>, String> {
         let (since, feeders) = filter_params(filter)?;
         let now = canonical(&self.now())?;
+        let sql = if filter.images_only {
+            RECENT_IMAGES_SQL
+        } else {
+            RECENT_SQL
+        };
         let mut rows = Zeroizing::new(self.db.query(
-            RECENT_SQL,
+            sql,
             &[
                 Param::Text(workspace.as_str()),
                 Param::Integer(limit),
@@ -94,8 +99,13 @@ impl Journal {
             return self.records_for(workspace, &ids);
         }
         let (since, feeders) = filter_params(filter)?;
+        let search_sql = if filter.images_only {
+            SEARCH_IMAGES_SQL
+        } else {
+            SEARCH_SQL
+        };
         let mut rows = self.ranked(
-            SEARCH_SQL,
+            search_sql,
             &[
                 Param::Text(&fts),
                 Param::Text(workspace.as_str()),
@@ -113,7 +123,7 @@ impl Journal {
             typo::expand_fts_query(&self.db, workspace.as_str(), query, " AND ")?
         {
             let mut rows = self.ranked(
-                SEARCH_SQL,
+                search_sql,
                 &[
                     Param::Text(&expanded),
                     Param::Text(workspace.as_str()),
@@ -301,8 +311,13 @@ impl Journal {
                     let ids = &ids[..ids.len().min(CONTEXT_ROWS as usize)];
                     return Ok((self.records_for(workspace, ids)?, more));
                 }
+                let context_sql = if filter.images_only {
+                    CONTEXT_IMAGES_SQL
+                } else {
+                    CONTEXT_SQL
+                };
                 let mut rows = std::mem::take(&mut *self.ranked(
-                    CONTEXT_SQL,
+                    context_sql,
                     &[
                         Param::Text(&fts),
                         Param::Text(workspace.as_str()),
@@ -317,7 +332,7 @@ impl Journal {
                         typo::expand_fts_query(&self.db, workspace.as_str(), terms, " OR ")?
                 {
                     rows = std::mem::take(&mut *self.ranked(
-                        CONTEXT_SQL,
+                        context_sql,
                         &[
                             Param::Text(&expanded),
                             Param::Text(workspace.as_str()),
@@ -331,7 +346,11 @@ impl Journal {
                 rows
             }
             None => self.db.query(
-                RECENT_SQL,
+                if filter.images_only {
+                    RECENT_IMAGES_SQL
+                } else {
+                    RECENT_SQL
+                },
                 &[
                     Param::Text(workspace.as_str()),
                     Param::Integer(CONTEXT_ROWS + 1),
@@ -883,6 +902,13 @@ macro_rules! filter {
     };
 }
 
+/// Live retained image predicate (`?3` is canonical `now`), using `observation_payloads` unique index.
+macro_rules! live_image_filter {
+    () => {
+        " AND EXISTS (SELECT 1 FROM observation_payloads img WHERE img.observation_id=o.observation_id AND img.workspace_id=o.workspace_id AND img.modality='image' AND img.expires_at_utc>?3)"
+    };
+}
+
 // observations_by_scope_time is (workspace_id, wall_start_utc, device_sequence,
 // expires_at_utc, feeder), so ORDER BY wall time does not sort and expiry/feeder filter
 // without calling json_extract. Plan pinned by journal::tests::plans.
@@ -892,6 +918,15 @@ pub(super) const RECENT_SQL: &str = concat!(
     stored!(),
     " FROM observations o INDEXED BY observations_by_scope_time WHERE o.workspace_id=?1 AND o.expires_at_utc>?3 AND ",
     filter!(),
+    " ORDER BY o.wall_start_utc DESC, o.device_sequence DESC LIMIT ?2"
+);
+
+pub(super) const RECENT_IMAGES_SQL: &str = concat!(
+    "SELECT ",
+    stored!(),
+    " FROM observations o INDEXED BY observations_by_scope_time WHERE o.workspace_id=?1 AND o.expires_at_utc>?3 AND ",
+    filter!(),
+    live_image_filter!(),
     " ORDER BY o.wall_start_utc DESC, o.device_sequence DESC LIMIT ?2"
 );
 
@@ -914,6 +949,12 @@ const ITEM_SQL: &str = concat!(
 // ?1 query, ?2 workspace, ?3 now, ?4 since, ?5 feeders. Search passes the limit as ?6.
 macro_rules! ranked_match {
     ($limit:literal, $nth:literal) => {
+        ranked_match!(@inner $limit, $nth, "")
+    };
+    ($limit:literal, $nth:literal, images) => {
+        ranked_match!(@inner $limit, $nth, live_image_filter!())
+    };
+    (@inner $limit:literal, $nth:literal, $extra:expr) => {
         concat!(
             "WITH m AS MATERIALIZED (SELECT payload_id,bm25(text_search) AS s FROM text_search WHERE text_search MATCH ?1 AND workspace_id=?2) SELECT ",
             stored!(),
@@ -927,6 +968,7 @@ macro_rules! ranked_match {
             $nth,
             "+1))) f LEFT JOIN observation_payloads r ON r.payload_id=f.payload_id AND r.workspace_id=?2 AND r.modality='text' AND r.expires_at_utc>?3 LEFT JOIN observations o ON o.observation_id=r.observation_id AND o.workspace_id=r.workspace_id AND o.workspace_id=?2 AND o.expires_at_utc>?3 AND ",
             filter!(),
+            $extra,
             " WHERE f.payload_id IS NULL OR o.observation_id IS NOT NULL ORDER BY f.payload_id IS NULL,f.s,o.wall_start_utc DESC,o.device_sequence DESC,o.observation_id LIMIT ",
             $limit
         )
@@ -944,8 +986,10 @@ pub(super) fn take_ranked_sql_runs() -> usize {
 }
 // Search ANDs its terms.
 pub(super) const SEARCH_SQL: &str = ranked_match!("?6", "?7");
+pub(super) const SEARCH_IMAGES_SQL: &str = ranked_match!("?6", "?7", images);
 // Context ORs its terms.
 pub(super) const CONTEXT_SQL: &str = ranked_match!("101", "?6");
+pub(super) const CONTEXT_IMAGES_SQL: &str = ranked_match!("101", "?6", images);
 /// What `context` uses of the 101 rows it reads; the 101st only says there are more.
 const CONTEXT_ROWS: i64 = 100;
 /// `ranked` joins this many matches per row asked for before it falls back to all.

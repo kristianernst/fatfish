@@ -13,12 +13,16 @@ When a coverage gap is open, the next line names it
 and context exits 4. The header stays the first line.
 
 Options
-  --budget N   Size in tokens, 100 to 4000
-               (default 800)
-  --since T    Only items since T: 2h, 1d or RFC3339
-  --feeder F   Only git, note, window, shell,
-               transcript, codex or cursor;
-               repeat for more
+  --budget N      Size in tokens, 100 to 4000
+                  (default 800)
+  --since T       Only items since T: 2h, 1d or RFC3339
+  --feeder F      Only git, note, window, shell,
+                  transcript, codex or cursor;
+                  repeat for more
+  --with-images   Materialize images for bullets into
+                  the 15-minute views cache (default 3)
+  --max-images N  Max images to attach, 1 to 8
+                  (implies --with-images)
 
 Example
   fatfish context "fix auth token refresh test" \

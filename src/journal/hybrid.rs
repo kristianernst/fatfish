@@ -5,7 +5,7 @@
 //! robust z-scores against a size-aware extreme-value gate, and fuses bm25 and
 //! dense ranks with smooth RRF plus a gentle recency tie-breaker.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 #[cfg(feature = "embed-ort")]
 use std::fs::{self, OpenOptions};
 #[cfg(feature = "embed-ort")]
@@ -379,6 +379,7 @@ impl SoaVectors {
 
     /// Scans `self` against `query` using the exact corpus-cone centering + query-local MAD
     /// extreme-value gate and returns winning `(row_index, score)` pairs.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn score_candidates(
         &self,
         mean: &[f32; DIM],
@@ -387,6 +388,20 @@ impl SoaVectors {
         query: &[f32],
         filter: &Filter,
         since: &str,
+    ) -> Vec<(usize, f32)> {
+        self.score_candidates_filtered(mean, centered_active, n_eff, query, filter, since, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn score_candidates_filtered(
+        &self,
+        mean: &[f32; DIM],
+        centered_active: bool,
+        n_eff: usize,
+        query: &[f32],
+        filter: &Filter,
+        since: &str,
+        live_images: Option<&HashSet<String>>,
     ) -> Vec<(usize, f32)> {
         let n = self.len();
         if n == 0 {
@@ -403,9 +418,14 @@ impl SoaVectors {
         };
         let has_feeders = !filter.feeders.is_empty();
         let feeder_mask = filter.feeders.iter().fold(0u8, |m, &f| m | feeder_bit(f));
-        let unfiltered = !has_since && !has_feeders;
+        let unfiltered = !has_since && !has_feeders && live_images.is_none();
 
         let matches_filter = |i: usize| -> bool {
+            if let Some(allowed) = live_images
+                && !allowed.contains(self.meta[i].id.as_str())
+            {
+                return false;
+            }
             if has_feeders {
                 let tag = self.feeder_tags.get(i).copied().unwrap_or(0);
                 if (tag & feeder_mask) == 0 {
@@ -560,6 +580,9 @@ pub(super) const LOAD_LEAN_SQL: &str = "SELECT e.payload_id, r.observation_id, e
 
 /// Tie-break metadata lookup for admitted lean-load candidates only.
 pub(super) const CANDIDATE_META_SQL: &str = "SELECT o.observation_id, o.device_sequence, o.wall_start_utc FROM json_each(?2) j CROSS JOIN observations o ON o.observation_id=j.value AND o.workspace_id=?1 WHERE o.expires_at_utc>?3";
+
+/// Keyset-paged live retained image observation IDs for `filter.images_only` on the hybrid path.
+const LIVE_IMAGE_IDS_SQL: &str = "SELECT observation_id FROM observation_payloads WHERE workspace_id=?1 AND modality='image' AND expires_at_utc>?2 AND observation_id>?3 ORDER BY observation_id LIMIT 1000";
 
 const META_CHUNK: usize = 500;
 
@@ -797,7 +820,15 @@ impl Journal {
         if vectors.is_empty() {
             return Ok(None);
         }
-        let mut bm25 = self.bm25_ranks(fts, workspace, now, &since, &feeders, pool)?;
+        let mut bm25 = self.bm25_ranks(
+            fts,
+            workspace,
+            now,
+            &since,
+            &feeders,
+            filter.images_only,
+            pool,
+        )?;
         if bm25.is_empty()
             && let Some(expanded) = super::read::typo::expand_fts_query(
                 &self.db,
@@ -806,7 +837,15 @@ impl Journal {
                 joiner,
             )?
         {
-            bm25 = self.bm25_ranks(&expanded, workspace, now, &since, &feeders, pool)?;
+            bm25 = self.bm25_ranks(
+                &expanded,
+                workspace,
+                now,
+                &since,
+                &feeders,
+                filter.images_only,
+                pool,
+            )?;
         }
         let now_ns = schema::wall_ns(now).unwrap_or(0);
 
@@ -848,6 +887,7 @@ impl Journal {
         Ok(Some(ranked.into_iter().map(|(id, _)| id).collect()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bm25_ranks(
         &self,
         fts: &str,
@@ -855,11 +895,17 @@ impl Journal {
         now: &str,
         since: &str,
         feeders: &str,
+        images_only: bool,
         pool: usize,
     ) -> Result<Vec<(String, String, i64)>, String> {
         let limit = pool.min(i64::MAX as usize) as i64;
+        let sql = if images_only {
+            super::read::SEARCH_IMAGES_SQL
+        } else {
+            super::read::SEARCH_SQL
+        };
         let rows = self.ranked(
-            super::read::SEARCH_SQL,
+            sql,
             &[
                 Param::Text(fts),
                 Param::Text(workspace.as_str()),
@@ -913,6 +959,15 @@ impl Journal {
         cap: usize,
         shape: CacheShape,
     ) -> Result<Vec<(String, String, i64, f32)>, String> {
+        let live_images = if filter.images_only {
+            let ids = self.live_image_ids(workspace, now)?;
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            Some(ids)
+        } else {
+            None
+        };
         self.ensure_cache(workspace, model, shape)?;
         let embed = self.embed.borrow();
         let cache = embed.cache.as_ref().ok_or("embedding_cache")?;
@@ -921,13 +976,14 @@ impl Journal {
         }
 
         let has_meta = cache.shape == CacheShape::Full;
-        let mut admitted = cache.vectors.score_candidates(
+        let mut admitted = cache.vectors.score_candidates_filtered(
             &cache.mean,
             cache.centered_active,
             cache.n_eff,
             query,
             filter,
             since,
+            live_images.as_ref(),
         );
         if admitted.is_empty() {
             return Ok(Vec::new());
@@ -966,6 +1022,32 @@ impl Journal {
                 .then_with(|| a.0.cmp(&b.0))
         });
         Ok(scored)
+    }
+
+    fn live_image_ids(&self, workspace: &str, now: &str) -> Result<HashSet<String>, String> {
+        let mut ids = HashSet::new();
+        let mut after = String::new();
+        loop {
+            let rows = self.db.query(
+                LIVE_IMAGE_IDS_SQL,
+                &[
+                    Param::Text(workspace),
+                    Param::Text(now),
+                    Param::Text(&after),
+                ],
+            )?;
+            let count = rows.len();
+            ids.reserve(count);
+            for row in rows {
+                let id = text(&row[0])?.to_owned();
+                after.clone_from(&id);
+                ids.insert(id);
+            }
+            if count < 1000 {
+                break;
+            }
+        }
+        Ok(ids)
     }
 
     fn attach_candidate_meta(
