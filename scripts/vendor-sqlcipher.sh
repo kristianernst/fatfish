@@ -16,18 +16,28 @@ amalgamation=$(pin linked amalgamation_sha256)
 vendor=vendor/sqlcipher-$version
 tarball=target/sqlcipher-test/sqlcipher-$version.tar.gz
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d ' ' -f 1
+  else
+    shasum -a 256 "$1" | cut -d ' ' -f 1
+  fi
+}
+
 mkdir -p target/sqlcipher-test
-[ -f "$tarball" ] || curl -fsSL --retry 3 -o "$tarball" "$url"
-[ "$(shasum -a 256 "$tarball" | cut -d ' ' -f 1)" = "$expected" ] || {
+[ -f "$tarball" ] || curl -fsSL --proto '=https' --retry 3 -o "$tarball" "$url"
+[ "$(sha256_file "$tarball")" = "$expected" ] || {
   echo "BLOCKED: SQLCipher source checksum mismatch" >&2
   exit 2
 }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work"; exit 130' INT
+trap 'rm -rf "$work"; exit 143' TERM
 tar xzf "$tarball" -C "$work"
 source=$work/sqlcipher-$version
 (cd "$source" && ./configure --disable-tcl > configure.log && make sqlite3.c > build.log)
-[ "$(shasum -a 256 "$source/sqlite3.c" | cut -d ' ' -f 1)" = "$amalgamation" ] || {
+[ "$(sha256_file "$source/sqlite3.c")" = "$amalgamation" ] || {
   echo "BLOCKED: generated sqlite3.c does not match linked.amalgamation_sha256" >&2
   exit 2
 }
