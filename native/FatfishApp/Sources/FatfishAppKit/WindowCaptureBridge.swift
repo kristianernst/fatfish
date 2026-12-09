@@ -56,7 +56,7 @@ public enum WindowCaptureBridge {
         return !nonTextContainerRoles.contains(role)
     }
 
-    enum Refusal: Error {
+    package enum Refusal: Error, Equatable, Sendable {
         case noWindow, secureFieldFocused, secureFieldPresent, excludedApp, privateWindow, tooLarge, serializationFailed
     }
 
@@ -119,6 +119,7 @@ public enum WindowCaptureBridge {
         package let pixelsPerUnit: Double
         package let secureRects: [CaptureRectPayload]
         package let opaqueMasksInStoredPixels: [CaptureRectPayload]
+        package let tiledDhashBase64: String?
 
         enum CodingKeys: String, CodingKey {
             case mimeType = "mime_type"
@@ -129,6 +130,7 @@ public enum WindowCaptureBridge {
             case pixelsPerUnit = "pixels_per_unit"
             case secureRects = "secure_rects"
             case opaqueMasksInStoredPixels = "opaque_masks_in_stored_pixels"
+            case tiledDhashBase64 = "tiled_dhash_base64"
         }
 
         package init(
@@ -140,7 +142,8 @@ public enum WindowCaptureBridge {
             originalHeight: UInt32,
             pixelsPerUnit: Double,
             secureRects: [CaptureRectPayload] = [],
-            opaqueMasksInStoredPixels: [CaptureRectPayload] = []
+            opaqueMasksInStoredPixels: [CaptureRectPayload] = [],
+            tiledDhashBase64: String? = nil
         ) {
             self.mimeType = mimeType
             self.dataBase64 = dataBase64
@@ -151,6 +154,7 @@ public enum WindowCaptureBridge {
             self.pixelsPerUnit = pixelsPerUnit
             self.secureRects = secureRects
             self.opaqueMasksInStoredPixels = opaqueMasksInStoredPixels
+            self.tiledDhashBase64 = tiledDhashBase64
         }
     }
 
@@ -161,11 +165,12 @@ public enum WindowCaptureBridge {
         let windowTitle: String?
         let nodes: [CapturedNode]
         let image: CaptureImagePayload?
+        let ocr: OCRResult?
 
         enum CodingKeys: String, CodingKey {
             case v, app, bundle
             case windowTitle = "window_title"
-            case nodes, image
+            case nodes, image, ocr
         }
     }
 
@@ -182,11 +187,49 @@ public enum WindowCaptureBridge {
         let originalWidth: Int
         let originalHeight: Int
         let pixelsPerUnit: Double
+        let tiledDhashBase64: String?
+        let ocr: OCRResult?
+
+        init(
+            pngData: ScrubbedData,
+            width: Int,
+            height: Int,
+            originalWidth: Int,
+            originalHeight: Int,
+            pixelsPerUnit: Double,
+            tiledDhashBase64: String? = nil,
+            ocr: OCRResult? = nil
+        ) {
+            self.pngData = pngData
+            self.width = width
+            self.height = height
+            self.originalWidth = originalWidth
+            self.originalHeight = originalHeight
+            self.pixelsPerUnit = pixelsPerUnit
+            self.tiledDhashBase64 = tiledDhashBase64
+            self.ocr = ocr
+        }
+    }
+
+    private struct RawCapturedWindow: Sendable {
+        let bitmap: RedactedBitmap
+        let originalWidth: Int
+        let originalHeight: Int
+        let pixelsPerUnit: Double
     }
 
     private enum ScreenshotOutcome: Sendable {
-        case captured(CapturedBitmap)
+        case captured(RawCapturedWindow)
         case unavailable
+        case refused(Refusal)
+    }
+
+    package enum ImageStageOutcome: Sendable {
+        /// Encoded `CaptureJson` v1 payload ready to send (caller scrubs `Data` after send).
+        case sendPayload(Data)
+        /// Fail-closed fallback: drop image pixels and OCR, send text-only capture instead.
+        case fallbackTextOnly
+        /// Privacy refusal before or after OCR: drop both text and pixels cleanly.
         case refused(Refusal)
     }
 
@@ -255,23 +298,26 @@ public enum WindowCaptureBridge {
             case .refused(let refusal):
                 // Fail closed: privacy refusal during screenshot capture drops BOTH text and pixels.
                 return preview("", outcome(for: refusal, appName: app.name))
-            case .captured(let bitmap):
-                defer { bitmap.pngData.scrub() }
-                // Post-capture secure-field re-check closes any narrow race while pixels were grabbed.
-                let secureNow = await withCheckedContinuation { continuation in
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        continuation.resume(returning: isSecureFieldFocused(pid: pid))
-                    }
-                }
-                if secureNow {
-                    return preview("", outcome(for: .secureFieldFocused, appName: app.name))
-                }
-                if var imagePayloadData = encodePayloadWithBitmap(app: app, windowTitle: window.title, nodes: window.nodes, bitmap: bitmap) {
+            case .captured(let raw):
+                let stage = await processCapturedBitmap(
+                    raw.bitmap,
+                    app: app,
+                    windowTitle: window.title,
+                    nodes: window.nodes,
+                    originalWidth: raw.originalWidth,
+                    originalHeight: raw.originalHeight,
+                    pixelsPerUnit: raw.pixelsPerUnit,
+                    recheckPrivacy: { await recheckWindowPrivacyAsync(pid: pid, app: app) }
+                )
+                switch stage {
+                case .refused(let refusal):
+                    return preview("", outcome(for: refusal, appName: app.name))
+                case .sendPayload(var imagePayloadData):
                     defer { scrubData(&imagePayloadData) }
-                    if imagePayloadData.count <= maxImageInputBytes {
-                        let stored = await client.captureWithImage(window: imagePayloadData, app: app.name)
-                        return preview(window.title, stored)
-                    }
+                    let stored = await client.captureWithImage(window: imagePayloadData, app: app.name)
+                    return preview(window.title, stored)
+                case .fallbackTextOnly:
+                    break
                 }
             case .unavailable:
                 // Transient ScreenCaptureKit unavailability falls back gracefully to text-only capture.
@@ -341,12 +387,77 @@ public enum WindowCaptureBridge {
         return 0
     }
 
+    /// Executes Steps 4-7 on ONE canonical `RedactedBitmap`:
+    /// 1. Pre-OCR secure-field & private-title re-check (aborts both text and pixels if hit).
+    /// 2. Vision OCR on the exact `RedactedBitmap`.
+    /// 3. Post-OCR secure-field & private-title re-check (closes the OCR race window).
+    /// 4. Fail-closed on OCR failure/timeout: falls back to text-only with zero pixels sent.
+    /// 5. Computes `TiledDhash` and stripped PNG from that exact same `RedactedBitmap` and
+    ///    encodes `CaptureJson` v1 with additive `ocr` and `image.tiled_dhash_base64`.
+    package static func processCapturedBitmap(
+        _ bitmap: RedactedBitmap,
+        app: AppIdentity,
+        windowTitle: String,
+        nodes: [CapturedNode],
+        originalWidth: Int,
+        originalHeight: Int,
+        pixelsPerUnit: Double,
+        recheckPrivacy: @Sendable () async -> Refusal?,
+        recognizeOCR: @Sendable (RedactedBitmap) async -> OCRResult = { await VisionOCR.recognizeAsync(bitmap: $0) }
+    ) async -> ImageStageOutcome {
+        defer { bitmap.scrub() }
+
+        if let refusal = await recheckPrivacy() {
+            return .refused(refusal)
+        }
+
+        let ocr = await recognizeOCR(bitmap)
+
+        if let refusal = await recheckPrivacy() {
+            return .refused(refusal)
+        }
+
+        guard ocr.status == .ok else {
+            return .fallbackTextOnly
+        }
+
+        let tiledDhashBase64 = TiledDhash.from(bitmap)?.base64String
+        guard let encoded = StrippedPNGEncoder.scrubbedPNG(bitmap) else {
+            return .fallbackTextOnly
+        }
+
+        let captured = CapturedBitmap(
+            pngData: encoded.data,
+            width: encoded.width,
+            height: encoded.height,
+            originalWidth: originalWidth,
+            originalHeight: originalHeight,
+            pixelsPerUnit: pixelsPerUnit,
+            tiledDhashBase64: tiledDhashBase64,
+            ocr: ocr
+        )
+        guard var payload = encodePayloadWithBitmap(
+            app: app,
+            windowTitle: windowTitle,
+            nodes: nodes,
+            bitmap: captured
+        ) else {
+            return .fallbackTextOnly
+        }
+        guard payload.count <= maxImageInputBytes else {
+            scrubData(&payload)
+            return .fallbackTextOnly
+        }
+        return .sendPayload(payload)
+    }
+
     /// Encodes a `CaptureJson` payload matching `src/appshot/mod.rs` and `engine::Window`.
     package static func encodePayload(
         app: AppIdentity,
         windowTitle: String?,
         nodes: [CapturedNode],
-        image: CaptureImagePayload?
+        image: CaptureImagePayload?,
+        ocr: OCRResult? = nil
     ) -> Data? {
         let title = windowTitle.flatMap { raw -> String? in
             let cleaned = sanitizeText(raw)
@@ -358,10 +469,13 @@ public enum WindowCaptureBridge {
             bundle: sanitizeText(app.bundleID ?? ""),
             windowTitle: title,
             nodes: nodes,
-            image: image
+            image: image,
+            ocr: ocr
         )
         return autoreleasepool {
-            try? JSONEncoder().encode(payload)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.withoutEscapingSlashes]
+            return try? encoder.encode(payload)
         }
     }
 
@@ -372,7 +486,8 @@ public enum WindowCaptureBridge {
         height: Int,
         originalWidth: Int,
         originalHeight: Int,
-        pixelsPerUnit: Double
+        pixelsPerUnit: Double,
+        tiledDhashBase64: String? = nil
     ) -> CaptureImagePayload {
         var b64Data = pngData.base64EncodedData()
         defer { scrubData(&b64Data) }
@@ -382,7 +497,8 @@ public enum WindowCaptureBridge {
             height: height,
             originalWidth: originalWidth,
             originalHeight: originalHeight,
-            pixelsPerUnit: pixelsPerUnit
+            pixelsPerUnit: pixelsPerUnit,
+            tiledDhashBase64: tiledDhashBase64
         )
     }
 
@@ -392,7 +508,8 @@ public enum WindowCaptureBridge {
         height: Int,
         originalWidth: Int,
         originalHeight: Int,
-        pixelsPerUnit: Double
+        pixelsPerUnit: Double,
+        tiledDhashBase64: String? = nil
     ) -> CaptureImagePayload {
         makeImagePayload(
             base64: pngData.base64EncodedString(),
@@ -400,7 +517,8 @@ public enum WindowCaptureBridge {
             height: height,
             originalWidth: originalWidth,
             originalHeight: originalHeight,
-            pixelsPerUnit: pixelsPerUnit
+            pixelsPerUnit: pixelsPerUnit,
+            tiledDhashBase64: tiledDhashBase64
         )
     }
 
@@ -410,7 +528,8 @@ public enum WindowCaptureBridge {
         height: Int,
         originalWidth: Int,
         originalHeight: Int,
-        pixelsPerUnit: Double
+        pixelsPerUnit: Double,
+        tiledDhashBase64: String? = nil
     ) -> CaptureImagePayload {
         let safeScale = (pixelsPerUnit.isFinite && pixelsPerUnit > 0 && pixelsPerUnit <= 16) ? pixelsPerUnit : 1.0
         let safeWidth = UInt32(max(1, width))
@@ -426,7 +545,8 @@ public enum WindowCaptureBridge {
             originalHeight: safeOrigHeight,
             pixelsPerUnit: safeScale,
             secureRects: [],
-            opaqueMasksInStoredPixels: []
+            opaqueMasksInStoredPixels: [],
+            tiledDhashBase64: tiledDhashBase64
         )
     }
 
@@ -443,13 +563,15 @@ public enum WindowCaptureBridge {
             height: bitmap.height,
             originalWidth: bitmap.originalWidth,
             originalHeight: bitmap.originalHeight,
-            pixelsPerUnit: bitmap.pixelsPerUnit
+            pixelsPerUnit: bitmap.pixelsPerUnit,
+            tiledDhashBase64: bitmap.tiledDhashBase64
         )
-        return encodePayload(app: app, windowTitle: windowTitle, nodes: nodes, image: image)
+        return encodePayload(app: app, windowTitle: windowTitle, nodes: nodes, image: image, ocr: bitmap.ocr)
     }
 
-    /// Captures only the single matched front window via an inclusion `SCContentFilter` and encodes
-    /// it as a metadata-free sRGB PNG (`<= 1568 px` long edge, `<= 4 MiB`).
+    /// Captures only the single matched front window via an inclusion `SCContentFilter` and builds
+    /// ONE canonical sRGB `RedactedBitmap` (`<= 1568 px` long edge) shared by PNG encode, Vision
+    /// OCR, and `TiledDhash`.
     private static func captureWindowBitmap(
         pid: pid_t,
         app: AppIdentity,
@@ -494,11 +616,11 @@ public enum WindowCaptureBridge {
             configuration.capturesAudio = false
 
             let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
-            guard let encoded = StrippedPNGEncoder.scrubbedPNG(cgImage) else { return .unavailable }
-            return .captured(CapturedBitmap(
-                pngData: encoded.data,
-                width: encoded.width,
-                height: encoded.height,
+            guard let redactedBitmap = autoreleasepool(invoking: { RedactedBitmap(cgImage) }) else {
+                return .unavailable
+            }
+            return .captured(RawCapturedWindow(
+                bitmap: redactedBitmap,
                 originalWidth: originalWidth,
                 originalHeight: originalHeight,
                 pixelsPerUnit: safeScale
@@ -508,13 +630,51 @@ public enum WindowCaptureBridge {
         }
     }
 
-    private static func isSecureFieldFocused(pid: pid_t) -> Bool {
+    private static func recheckWindowPrivacyAsync(pid: pid_t, app: AppIdentity) async -> Refusal? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: recheckWindowPrivacy(pid: pid, app: app))
+            }
+        }
+    }
+
+    /// Re-checks live Accessibility focus, window title, and attached sheets for any secure field,
+    /// private/incognito browsing marker, or excluded auth prompt.
+    private static func recheckWindowPrivacy(pid: pid_t, app: AppIdentity) -> Refusal? {
+        if WindowExclusion.isExcludedApp(bundleID: app.bundleID, appName: app.name) {
+            return .excludedApp
+        }
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 0.5)
-        guard let focused = AXHelper.element(AXHelper.attribute(application, kAXFocusedUIElementAttribute)) else {
-            return false
+        if let focused = AXHelper.element(AXHelper.attribute(application, kAXFocusedUIElementAttribute)),
+            AXHelper.isSecure(focused)
+        {
+            return .secureFieldFocused
         }
-        return AXHelper.isSecure(focused)
+        if let window = AXHelper.element(AXHelper.attribute(application, kAXFocusedWindowAttribute))
+            ?? AXHelper.element(AXHelper.attribute(application, kAXMainWindowAttribute))
+        {
+            if let focusedInWindow = AXHelper.element(AXHelper.attribute(window, kAXFocusedUIElementAttribute)),
+                AXHelper.isSecure(focusedInWindow)
+            {
+                return .secureFieldFocused
+            }
+            let liveTitle = sanitizeText(AXHelper.attribute(window, kAXTitleAttribute) as? String ?? "")
+            if let reason = WindowExclusion.checkWindowTitle(liveTitle, bundleID: app.bundleID, appName: app.name) {
+                return reason == .privateWindow ? .privateWindow : .excludedApp
+            }
+            if let children = AXHelper.attribute(window, kAXChildrenAttribute) as? [AnyObject] {
+                for child in children.compactMap(AXHelper.element) {
+                    if AXHelper.attribute(child, kAXRoleAttribute) as? String == "AXSheet" {
+                        let sheetTitle = sanitizeText(AXHelper.attribute(child, kAXTitleAttribute) as? String ?? "")
+                        if let reason = WindowExclusion.checkWindowTitle(sheetTitle, bundleID: app.bundleID, appName: app.name) {
+                            return reason == .privateWindow ? .privateWindow : .excludedApp
+                        }
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     /// The focused window of `pid` as `fatfish capture` reads it: `{"v":1,"app":…,"bundle":…,"nodes":[…]}`,

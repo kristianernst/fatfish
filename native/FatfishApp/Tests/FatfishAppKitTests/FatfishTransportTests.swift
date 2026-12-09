@@ -682,7 +682,8 @@ struct RealFatfishTests {
                 WindowCaptureBridge.CapturedNode(depth: 0, role: "AXWindow", title: "Screenshot note"),
                 WindowCaptureBridge.CapturedNode(depth: 1, role: "AXTextArea", value: "Captured with real pixels"),
             ],
-            image: imagePayload))
+            image: imagePayload,
+            ocr: OCRResult(status: .ok, lines: [])))
         guard case .saved(let picturedShot?, "TextEdit", true) = await client.captureWithImage(window: picturedWindow, app: "TextEdit") else {
             Issue.record("the window with picture was not stored")
             return
