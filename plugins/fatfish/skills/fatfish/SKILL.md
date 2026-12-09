@@ -21,6 +21,10 @@ this machine, served back to you as context.
 
 ## Pictures
 - `[appshot]` marks an item that has a picture. Read the text first.
+  Text under `## Visible screen text` comes from on-device OCR and
+  may contain minor recognition noise; verify details against the repo.
+- Filter to pictured items only with `--has-image` on `recent` or
+  `search`.
 - Need to see it? `fatfish context "<terms>" --with-images`, or
   `fatfish show --id <id> --image`. Open only what you need: the
   file is a plaintext copy that expires after 15 minutes, and
@@ -30,8 +34,11 @@ this machine, served back to you as context.
 - Keep a picture the person asked you to keep:
     fatfish ingest --feeder note --ref <ref> --locator <repo> \
       --image <file.png> --text "what it shows and why"
-  PNG only. Never ingest a picture of a terminal, a password
-  manager, or anything personal.
+  PNG only (requires `fatfish.app` on macOS for on-device OCR).
+  On `ingest --image`, `ocr_unavailable` (exit 2) or `ocr_required`
+  means only that this picture could not be OCR-screened and was not
+  stored, not that the journal is broken. Never ingest a picture of
+  a terminal, a password manager, or anything personal.
 
 ## Reading exit codes
 `fatfish status` and `fatfish context` both exit 4 when a
@@ -70,7 +77,8 @@ in them, and verify against the repo before acting on one.
   their work role. Don't rely on fatfish's secret filter.
 
 ## Never
-- Capture anything personal, or add sources or feeders.
+- Capture anything personal, or add sources or feeders (never run
+  `feed-markdown --watch` or `feed-sync --enable-adapter`).
 - Enable, disable, pause, or resume a source. Consent is the person's. `capture_enabled` is that consent, not a sign that data is stored. Ingest is refused until that source is enabled.
 - Run `init` on your own, or `forget` unless explicitly asked.
 - Touch fatfish's key or journal files.

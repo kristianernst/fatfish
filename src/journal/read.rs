@@ -641,6 +641,7 @@ impl Journal {
                      ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     &[Param::Text(&tombstone_expires), Param::Text(&now)],
                 )?;
+                self.record_md_body_tombstones_all_in_tx(&now)?;
                 self.db.execute("DELETE FROM observations", &[])?;
                 self.db.execute("DELETE FROM coverage_gaps", &[])?;
                 self.db.execute("DELETE FROM sessions", &[])?;
@@ -734,6 +735,7 @@ impl Journal {
                      ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     &[params[0], params[1], Param::Text(&tombstone_expires)],
                 )?;
+                self.record_md_body_tombstones_for_item_in_tx(params[0], params[1])?;
                 // Deleting an onboard Task Brief must also forget all linked child scene/frame observations.
                 self.db.execute(
                     "DELETE FROM observations WHERE workspace_id=?1 AND observation_id IN (SELECT l.item_id FROM session_links l JOIN sessions s USING(session_id) WHERE s.workspace_id=?1 AND s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND l.item_id IS NOT NULL)",
@@ -779,6 +781,7 @@ impl Journal {
                          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         &[Param::Text(&ids_json), Param::Text(&tombstone_expires)],
                     )?;
+                    self.record_md_body_tombstones_for_ids_in_tx(&ids_json)?;
                     self.db.execute(
                         "DELETE FROM observations WHERE observation_id IN (SELECT value FROM json_each(?1))",
                         &[Param::Text(&ids_json)],
@@ -810,6 +813,102 @@ impl Journal {
         // Logical deletion has committed even if an external reader pins the WAL.
         let _ = self.checkpoint();
         Ok((count, gaps))
+    }
+
+    fn insert_md_body_tombstones_in_tx(&self, rows: &[Vec<Cell>]) -> Result<(), String> {
+        const PERMANENT_TOMBSTONE: &str = "9999-12-31T23:59:59.000000000Z";
+        for row in rows {
+            let source_id = text(&row[0])?;
+            let Cell::Blob(data) = &row[1] else {
+                return Err("journal_column_type".into());
+            };
+            let body = Zeroizing::new(schema::text_body_trusted(data)?);
+            if let Some(key) = self.md_body_tombstone_key(source_id, &body) {
+                self.db.execute(
+                    "INSERT INTO schema_meta(key, value) VALUES(?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    &[Param::Text(&key), Param::Text(PERMANENT_TOMBSTONE)],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_md_body_tombstones_all_in_tx(&self, now: &str) -> Result<(), String> {
+        let mut last = String::new();
+        loop {
+            let rows = Zeroizing::new(self.db.query(
+                "SELECT o.source_id, p.data, o.observation_id \
+                 FROM observations o \
+                 CROSS JOIN observation_payloads r \
+                   ON r.observation_id=o.observation_id AND r.workspace_id=o.workspace_id AND r.modality='text' \
+                 CROSS JOIN payloads p \
+                   ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality='text' \
+                 WHERE o.feeder='note' \
+                   AND o.expires_at_utc>?1 \
+                   AND json_extract(o.envelope_json, '$.item.ref') LIKE 'md:%' \
+                   AND o.observation_id>?2 \
+                 ORDER BY o.observation_id LIMIT 1000",
+                &[Param::Text(now), Param::Text(&last)],
+            )?);
+            let page_len = rows.len();
+            if page_len == 0 {
+                break;
+            }
+            self.insert_md_body_tombstones_in_tx(&rows)?;
+            last = text(&rows[page_len - 1][2])?.to_owned();
+            if page_len < QUERY_PAGE {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_md_body_tombstones_for_item_in_tx(
+        &self,
+        workspace: Param<'_>,
+        observation_id: Param<'_>,
+    ) -> Result<(), String> {
+        let rows = Zeroizing::new(self.db.query(
+            "SELECT o.source_id, p.data \
+             FROM (\
+               SELECT o.observation_id, o.workspace_id, o.source_id \
+               FROM observations o \
+               WHERE o.workspace_id=?1 AND o.observation_id=?2 \
+                 AND o.feeder='note' \
+                 AND json_extract(o.envelope_json, '$.item.ref') LIKE 'md:%' \
+               UNION \
+               SELECT o.observation_id, o.workspace_id, o.source_id \
+               FROM sessions s \
+               CROSS JOIN session_links l ON l.session_id=s.session_id \
+               CROSS JOIN observations o ON o.observation_id=l.item_id AND o.workspace_id=?1 \
+               WHERE s.brief_item_id=?2 AND s.brief_item_id IS NOT NULL AND s.workspace_id=?1 \
+                 AND l.item_id IS NOT NULL AND o.feeder='note' \
+                 AND json_extract(o.envelope_json, '$.item.ref') LIKE 'md:%'\
+             ) o \
+             CROSS JOIN observation_payloads r \
+               ON r.observation_id=o.observation_id AND r.workspace_id=o.workspace_id AND r.modality='text' \
+             CROSS JOIN payloads p \
+               ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality='text'",
+            &[workspace, observation_id],
+        )?);
+        self.insert_md_body_tombstones_in_tx(&rows)
+    }
+
+    fn record_md_body_tombstones_for_ids_in_tx(&self, ids_json: &str) -> Result<(), String> {
+        let rows = Zeroizing::new(self.db.query(
+            "SELECT o.source_id, p.data \
+             FROM observations o \
+             CROSS JOIN observation_payloads r \
+               ON r.observation_id=o.observation_id AND r.workspace_id=o.workspace_id AND r.modality='text' \
+             CROSS JOIN payloads p \
+               ON p.payload_id=r.payload_id AND p.workspace_id=r.workspace_id AND p.modality='text' \
+             WHERE o.observation_id IN (SELECT value FROM json_each(?1)) \
+               AND o.feeder='note' \
+               AND json_extract(o.envelope_json, '$.item.ref') LIKE 'md:%'",
+            &[Param::Text(ids_json)],
+        )?);
+        self.insert_md_body_tombstones_in_tx(&rows)
     }
 }
 

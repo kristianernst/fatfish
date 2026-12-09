@@ -1930,9 +1930,10 @@ fn keyframe_ocr_folds_filters_junk_gates_secrets_and_compacts_cleanly() {
             "user_pinned": true,
         }),
         // 2. Keyframe whose ONLY secret is a wrapped secret below a label in `ocr_text` -> ENTIRE frame dropped!
+        // Placed cleanly outside the 2 s taint window of the clean frames so those frames test OCR folding.
         json!({
             "type": "frame",
-            "ts_ms": 1_791_446_402_000i64,
+            "ts_ms": 1_791_446_410_000i64,
             "trigger": "click",
             "app": "Terminal",
             "bundle": "com.apple.Terminal",
@@ -1944,7 +1945,7 @@ fn keyframe_ocr_folds_filters_junk_gates_secrets_and_compacts_cleanly() {
         // 3. Keyframe with BOTH `ax_diff` and `ocr_text` -> covered line deduplicated, unique OCR folded cleanly.
         json!({
             "type": "frame",
-            "ts_ms": 1_791_446_403_000i64,
+            "ts_ms": 1_791_446_420_000i64,
             "trigger": "click",
             "app": "Cursor",
             "bundle": "com.todesktop.230313mzl4w4u92",
@@ -1958,7 +1959,7 @@ fn keyframe_ocr_folds_filters_junk_gates_secrets_and_compacts_cleanly() {
         // 4. Frame with junk-only `ocr_text` -> no empty `## Visible screen text` heading!
         json!({
             "type": "frame",
-            "ts_ms": 1_791_446_404_000i64,
+            "ts_ms": 1_791_446_425_000i64,
             "trigger": "visual",
             "app": "Cursor",
             "bundle": "com.todesktop.230313mzl4w4u92",
@@ -1970,7 +1971,7 @@ fn keyframe_ocr_folds_filters_junk_gates_secrets_and_compacts_cleanly() {
         // 5. Frame with omitted `ocr_text` -> backward-compatible clean `ax_diff`.
         json!({
             "type": "frame",
-            "ts_ms": 1_791_446_405_000i64,
+            "ts_ms": 1_791_446_430_000i64,
             "trigger": "visual",
             "app": "Cursor",
             "bundle": "com.todesktop.230313mzl4w4u92",
@@ -1978,7 +1979,7 @@ fn keyframe_ocr_folds_filters_junk_gates_secrets_and_compacts_cleanly() {
             "png_b64": b5,
             "force_keep": false,
         }),
-        json!({"type": "stop", "ts_ms": 1_791_446_410_000i64}),
+        json!({"type": "stop", "ts_ms": 1_791_446_440_000i64}),
     ]
     .iter()
     .map(ToString::to_string)
@@ -2267,4 +2268,94 @@ fn onboard_recorder_drops_wrapped_secret_separated_by_filtered_junk_or_ax_line()
     assert_eq!(stats.secret_drops, 2);
     assert_eq!(stats.frames_accepted, 0);
     assert!(store.frames(None, 0).unwrap().is_empty());
+}
+
+#[test]
+fn onboard_ocr_secret_hit_taints_and_purges_neighboring_frames() {
+    let home = ScratchHome::new("onboard-ocr-taint");
+    let clock = Rc::new(ManualClock::new(1_791_446_550_000_000_000));
+    Engine::init(&home.paths, clock, Duration::ZERO).unwrap();
+    let key = crate::engine::read_key_bytes(&home.paths).unwrap();
+    let root = onboard_root(&home.paths).unwrap();
+    let uuid = random_uuid().unwrap();
+    let store = HotStore::create(
+        &root,
+        &key,
+        &HotMeta {
+            session_uuid: uuid,
+            slug: "ocr-taint".to_owned(),
+            mode: "walkthrough".to_owned(),
+            status: "active".to_owned(),
+            created_at_ms: 1_791_446_550_000,
+            hold_until_ms: None,
+            repo_root: "/workspace/checkout".to_owned(),
+            initial_guess_json: "{}".to_owned(),
+            draft_brief_md: String::new(),
+            stopped_at_ms: None,
+        },
+    )
+    .unwrap();
+    let (_, png1) = make_small_png(128, 96, 17);
+    let (_, png2) = make_small_png(128, 96, 71);
+    let (_, png3) = make_small_png(128, 96, 113);
+    let b1 = base64_encode(&png1);
+    let b2 = base64_encode(&png2);
+    let b3 = base64_encode(&png3);
+    let stream = [
+        // Safe frame well before the taint window: MUST survive.
+        json!({
+            "type": "frame",
+            "ts_ms": 1_000i64,
+            "trigger": "click",
+            "app": "Browser",
+            "bundle": "com.apple.Safari",
+            "window_title": "Docs",
+            "png_b64": b1,
+            "force_keep": true,
+        }),
+        // Un-OCR'd neighbor frame 500 ms before the OCR secret hit: MUST be purged by taint.
+        json!({
+            "type": "frame",
+            "ts_ms": 10_000i64,
+            "trigger": "visual",
+            "app": "Terminal",
+            "bundle": "com.apple.Terminal",
+            "window_title": "shell",
+            "png_b64": b2,
+            "force_keep": true,
+        }),
+        // Keyframe OCR catches a secret at 10_500 ms: drops frame AND triggers taint purge.
+        json!({
+            "type": "frame",
+            "ts_ms": 10_500i64,
+            "trigger": "click",
+            "app": "Terminal",
+            "bundle": "com.apple.Terminal",
+            "window_title": "shell",
+            "png_b64": b3,
+            "ocr_text": "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx0123456789",
+            "force_keep": true,
+        }),
+        json!({"type": "stop", "ts_ms": 20_000i64}),
+    ];
+    let ndjson = stream
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let mut rec = PipeRecorder::new(&store, 0);
+    let stats = rec.run_stream(Cursor::new(ndjson.as_bytes())).unwrap();
+    assert_eq!(stats.secret_drops, 1);
+    assert!(
+        stats.taint_events >= 1,
+        "OCR secret must trigger taint purge"
+    );
+    let kept = store.frames(None, 0).unwrap();
+    assert_eq!(
+        kept.len(),
+        1,
+        "only the distant 1_000 ms frame should remain; 10_000 ms neighbor must be purged: {kept:?}"
+    );
+    assert_eq!(kept[0].ts_ms, 1_000);
 }

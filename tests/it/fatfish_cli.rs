@@ -4069,7 +4069,20 @@ fn rpc_show_image_materializes_over_warm_reader_and_reports_typed_errors() {
         );
     }
 
-    // Pictured window materializes owner-only view file and returns metadata.
+    // Materialize a 15-minute CLI/agent view first: RPC `show_image` MUST write to a separate
+    // per-request ephemeral path inside `views_dir` so unlinking the RPC view never deletes the
+    // agent's `<id>.<ext>` file.
+    let cli_show = home.raw(&["show", "--id", &img_id, "--image", "--json"], "", false);
+    assert_eq!(cli_show.code, 0, "{cli_show:?}");
+    let cli_show_json: Value = serde_json::from_str(cli_show.out.trim()).expect("cli show json");
+    let cli_view_path = PathBuf::from(
+        cli_show_json["image_path"]
+            .as_str()
+            .expect("cli image_path"),
+    );
+    assert!(cli_view_path.exists());
+
+    // Pictured window materializes owner-only ephemeral RPC view file and returns metadata.
     let shown = call(&format!(
         r#"{{"id":5,"cmd":"show_image","item_id":"{img_id}"}}"#
     ));
@@ -4086,22 +4099,31 @@ fn rpc_show_image_materializes_over_warm_reader_and_reports_typed_errors() {
         views_dir.display(),
         view_path.display()
     );
+    assert_ne!(
+        view_path, cli_view_path,
+        "RPC show_image must not alias CLI/agent view file"
+    );
     let meta = fs::symlink_metadata(&view_path).unwrap();
     assert!(meta.is_file() && !meta.file_type().is_symlink());
     assert_eq!(meta.mode() & 0o777, 0o600);
     assert_eq!(fs::read(&view_path).unwrap(), webp);
 
-    // Unlink and re-materialize over the SAME warm rpc process.
+    // Unlink RPC ephemeral view (as fatfish.app does after decode): CLI/agent view MUST survive,
+    // and re-materializing over the SAME warm rpc process returns a fresh ephemeral file.
     fs::remove_file(&view_path).unwrap();
+    assert!(
+        cli_view_path.exists(),
+        "unlinking RPC view must never delete agent's CLI view file"
+    );
     let again = call(&format!(
         r#"{{"id":6,"cmd":"show_image","item_id":"{img_id}"}}"#
     ));
     assert_eq!(again["ok"], true, "{again}");
-    assert_eq!(
-        PathBuf::from(again["result"]["image_path"].as_str().unwrap()),
-        view_path
-    );
-    assert!(view_path.exists());
+    let again_path = PathBuf::from(again["result"]["image_path"].as_str().unwrap());
+    assert!(again_path.starts_with(&views_dir));
+    assert_ne!(again_path, cli_view_path);
+    assert_ne!(again_path, view_path);
+    assert!(again_path.exists());
 
     // `moments` with `include_items: true` surfaces `has_image: true` and `image: true` on the hit.
     let moms = call(r#"{"id":7,"cmd":"moments","include_items":true}"#);
@@ -4116,4 +4138,12 @@ fn rpc_show_image_materializes_over_warm_reader_and_reports_typed_errors() {
 
     drop(stdin);
     assert!(child.wait().unwrap().success());
+
+    // `forget --id` unlinks BOTH the CLI view AND any remaining ephemeral `-rpc-` view.
+    assert_eq!(home.raw(&["forget", "--id", &img_id], "", false).code, 0);
+    assert!(!cli_view_path.exists(), "forget must unlink CLI view");
+    assert!(
+        !again_path.exists(),
+        "forget must unlink RPC ephemeral view"
+    );
 }

@@ -319,7 +319,8 @@ where
         .or(input.ocr_text)
         .filter(|s| !s.trim().is_empty());
 
-    // Layer 4: Unified secret check across BOTH AX text and OCR text (plus ref/locator).
+    // Layer 4: Unified secret check across BOTH AX text and OCR text (plus ref/locator),
+    // including wrapped-secret sliding windows on any OCR text supplied directly or via callback.
     if contains_secret_anywhere(
         &input.ax_text,
         ocr_owned.as_deref().map(String::as_str),
@@ -327,6 +328,9 @@ where
         Some(&locator),
     ) {
         return Err(Reject::from("secret_detected"));
+    }
+    if let Some(ocr_text) = ocr_owned.as_deref() {
+        ocr::scan_text_for_secrets(ocr_text)?;
     }
 
     if input.ax_text.trim().len() > 32 * 1024 {

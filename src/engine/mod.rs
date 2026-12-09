@@ -1481,6 +1481,17 @@ pub trait Reads {
         views::materialize_image(self, id, views_dir, out_path)
     }
 
+    /// Materializes a retained image to a per-request ephemeral owner-only file in `views_dir`
+    /// (`<views_dir>/<id>-rpc-<pid>-<nonce>.<ext>`) so app decode-and-unlink calls never remove
+    /// 15-minute CLI/agent view files (`<views_dir>/<id>.<ext>`).
+    fn materialize_ephemeral_image(
+        &self,
+        id: &str,
+        views_dir: &Path,
+    ) -> Result<MaterializedImage, Error> {
+        views::materialize_ephemeral_image(self, id, views_dir)
+    }
+
     /// Materializes 1 to [`MAX_SHOW_IMAGES`] requested items' images in caller order.
     fn materialize_show_images(
         &self,
@@ -1652,7 +1663,9 @@ pub trait Reads {
                 let next_ref = rev_ref(next_rev);
                 if let Some(obs_id) = probe_live(&next_ref)? {
                     (next_rev, next_ref, obs_id)
-                } else if journal.is_ref_tombstoned(&src, Feeder::Note, &next_ref)? {
+                } else if journal.is_ref_tombstoned(&src, Feeder::Note, &next_ref)?
+                    || journal.is_md_body_tombstoned(&src, text)?
+                {
                     return Ok(NoteRevision::Tombstoned(next_ref));
                 } else {
                     // Earlier head naturally expired after 30 days without being forgotten:
@@ -1669,6 +1682,8 @@ pub trait Reads {
                     (2u32, rev2, obs_id)
                 } else if journal.is_ref_tombstoned(&src, Feeder::Note, &rev2)? {
                     return Ok(NoteRevision::Tombstoned(rev2));
+                } else if journal.is_md_body_tombstoned(&src, text)? {
+                    return Ok(NoteRevision::Tombstoned(base_ref.to_owned()));
                 } else {
                     return Ok(NoteRevision::New(base_ref.to_owned()));
                 }
@@ -1699,7 +1714,9 @@ pub trait Reads {
             .checked_add(1)
             .ok_or_else(|| Error::of("internal"))?;
         let next_ref = rev_ref(next_rev);
-        if journal.is_ref_tombstoned(&src, Feeder::Note, &next_ref)? {
+        if journal.is_ref_tombstoned(&src, Feeder::Note, &next_ref)?
+            || journal.is_md_body_tombstoned(&src, text)?
+        {
             return Ok(NoteRevision::Tombstoned(next_ref));
         }
         Ok(NoteRevision::New(next_ref))

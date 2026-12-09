@@ -62,30 +62,6 @@ enum ImageIntake {
         text: String?,
         ref: String? = nil,
         locator: String? = nil,
-        pngData: Data,
-        originalWidth: UInt32? = nil,
-        originalHeight: UInt32? = nil,
-        tiledDhash: Data? = nil,
-        ocr: OCRResult
-    ) -> Data? {
-        var b64 = pngData.base64EncodedData()
-        defer { ImageNormalizer.scrub(&b64) }
-        return encodeNotePayload(
-            text: text,
-            ref: ref,
-            locator: locator,
-            pngBase64: String(decoding: b64, as: UTF8.self),
-            originalWidth: originalWidth,
-            originalHeight: originalHeight,
-            tiledDhash: tiledDhash,
-            ocr: ocr
-        )
-    }
-
-    static func encodeNotePayload(
-        text: String?,
-        ref: String? = nil,
-        locator: String? = nil,
         normalized: NormalizedImage
     ) -> Data? {
         guard !normalized.isScrubbed else { return nil }

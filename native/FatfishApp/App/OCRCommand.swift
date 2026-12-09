@@ -38,12 +38,4 @@ nonisolated enum OCRCommand {
         let effectiveTimeout = timeout ?? parseTimeout(arguments: arguments)
         return VisionOCR.runStdin(input: input, output: output, timeout: effectiveTimeout)
     }
-
-    /// Processes an in-memory PNG payload directly, returning the wire `OCRResult` and exit status.
-    static func process(
-        pngData: Data,
-        timeout: Duration = VisionOCR.defaultTimeout
-    ) -> VisionOCR.StdinOutcome {
-        VisionOCR.processPNGData(pngData, timeout: timeout)
-    }
 }

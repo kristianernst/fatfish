@@ -150,6 +150,48 @@ pub(super) fn materialize_image<R: Reads + ?Sized>(
     })
 }
 
+/// Materializes a retained image to a per-request ephemeral owner-only file inside `views_dir`
+/// (`<views_dir>/<id>-rpc-<pid>-<nonce>.<ext>`), keeping `fatfish.app`'s unlink-after-decode
+/// lifecycle isolated from CLI/agent 15-minute cached views (`<views_dir>/<id>.<ext>`).
+/// Because it lives directly in `views_dir` with a `.png`/`.webp` extension, `SecureImageLoader`,
+/// the 15-minute TTL sweeper, and `forget` cleanup all cover it automatically.
+pub(super) fn materialize_ephemeral_image<R: Reads + ?Sized>(
+    reads: &R,
+    id: &str,
+    views_dir: &Path,
+) -> Result<MaterializedImage, Error> {
+    if id.is_empty()
+        || id.contains(['/', '\\'])
+        || id == "."
+        || id == ".."
+        || id.chars().any(char::is_control)
+    {
+        return Err(Error::of("not_found"));
+    }
+    let image = reads.show_image(id)?;
+    let ext = match image.encoding.as_str() {
+        "image/webp" => "webp",
+        "image/png" => "png",
+        _ => return Err(Error::of("internal")),
+    };
+    let abs_views = std::path::absolute(views_dir).map_err(|_| Error::of("usage"))?;
+    ensure_private_views_dir(&abs_views)?;
+    let mut nonce = [0u8; 8];
+    fill_random(&mut nonce).map_err(|_| Error::of("internal"))?;
+    let dest = abs_views.join(format!(
+        "{id}-rpc-{}-{:016x}.{ext}",
+        std::process::id(),
+        u64::from_ne_bytes(nonce)
+    ));
+    write_view_atomically(&dest, &image.bytes, false)?;
+    Ok(MaterializedImage {
+        path: dest,
+        mime_type: image.encoding,
+        width: image.width,
+        height: image.height,
+    })
+}
+
 fn ensure_private_dir(dir: &Path, create_parents: bool) -> Result<(), Error> {
     if create_parents && let Some(gp) = dir.parent() {
         DirBuilder::new()

@@ -1355,3 +1355,71 @@ fn markdown_numbered_headings_forget_and_revision_isolation() {
         ctx.out
     );
 }
+
+#[test]
+fn feed_markdown_forget_survives_file_rename_and_heading_edit() {
+    let env = SyncEnv::new("md-body-tombstone");
+    env.enable(&["notes"]);
+
+    let docs = env.root().join("private_notes");
+    fs::create_dir_all(&docs).unwrap();
+    let original = docs.join("private.md");
+    fs::write(
+        &original,
+        "## Private Plan\nForgotten canary body zeta9941 must stay buried.\n\n## Public Plan\nPublic canary body alpha1102 stays searchable.\n",
+    )
+    .unwrap();
+
+    let first = env.run(&[
+        "feed-markdown",
+        docs.to_str().unwrap(),
+        "--watch",
+        "--no-cache",
+    ]);
+    assert_eq!(first.code, 0, "{first:?}");
+
+    let hits = env.run(&["search", "zeta9941", "--json"]).json();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    let private_id = hits[0]["id"].as_str().unwrap().to_owned();
+
+    // Forget the private section.
+    assert_eq!(env.run(&["forget", "--id", &private_id]).code, 0);
+
+    // 1. Rename the Markdown file: forgotten body MUST NOT come back on sync.
+    let renamed = docs.join("private-renamed.md");
+    fs::rename(&original, &renamed).unwrap();
+    let after_rename = env.run(&["feed-sync", "--no-cache", "--json"]).first_json();
+    assert_eq!(
+        after_rename["stored"], 1,
+        "only Public Plan (new path ref) may store: {after_rename}"
+    );
+    assert_eq!(after_rename["tombstoned"], 1, "{after_rename}");
+    assert!(
+        env.run(&["search", "zeta9941", "--json"]).json().is_empty(),
+        "renamed file must not resurrect forgotten Markdown body"
+    );
+
+    // 2. Edit ONLY the heading over the same forgotten body: MUST still stay tombstoned.
+    fs::write(
+        &renamed,
+        "## Completely Different Heading\nForgotten canary body zeta9941 must stay buried.\n\n## Public Plan\nPublic canary body alpha1102 stays searchable.\n",
+    )
+    .unwrap();
+    let after_heading = env.run(&["feed-sync", "--no-cache", "--json"]).first_json();
+    assert_eq!(after_heading["stored"], 0, "{after_heading}");
+    assert_eq!(after_heading["tombstoned"], 1, "{after_heading}");
+    assert!(
+        env.run(&["search", "zeta9941", "--json"]).json().is_empty(),
+        "heading edit must not resurrect forgotten Markdown body"
+    );
+
+    // 3. Replace the body with genuinely new content under the new heading: MUST store cleanly.
+    fs::write(
+        &renamed,
+        "## Completely Different Heading\nFresh non-forgotten body omega7723.\n\n## Public Plan\nPublic canary body alpha1102 stays searchable.\n",
+    )
+    .unwrap();
+    let after_new_body = env.run(&["feed-sync", "--no-cache", "--json"]).first_json();
+    assert_eq!(after_new_body["stored"], 1, "{after_new_body}");
+    assert_eq!(env.run(&["search", "omega7723", "--json"]).json().len(), 1);
+}
