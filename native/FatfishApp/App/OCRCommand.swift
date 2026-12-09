@@ -6,11 +6,15 @@ import Foundation
 ///
 /// Never touches `agents.key`, `journal.db`, AppKit windows, or the network.
 nonisolated enum OCRCommand {
+    /// Default timeout for cold headless `--ocr-stdin` CLI invocations (interactive window
+    /// captures in `WindowCaptureBridge` stay capped at `VisionOCR.defaultTimeout` = 400 ms).
+    static let defaultTimeout: Duration = .seconds(4)
+
     /// Parses an optional `--timeout-ms <positive-int>` CLI override (capped at 120 s), falling
     /// back to `defaultTimeout` when absent or invalid.
     static func parseTimeout(
         arguments: [String],
-        defaultTimeout: Duration = VisionOCR.defaultTimeout
+        defaultTimeout: Duration = OCRCommand.defaultTimeout
     ) -> Duration {
         guard let idx = arguments.firstIndex(of: "--timeout-ms"),
             idx + 1 < arguments.count,
