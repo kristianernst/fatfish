@@ -3,15 +3,21 @@
 //! holding `writer.lock` across idle waits; invalidated immediately on write commands, storage/I/O
 //! errors, or shutdown), and flushes one JSON reply line on stdout.
 
+use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read, Write};
+use std::path::Path;
 use std::process::Child;
 use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish::clock::MonotonicClock;
-use fatfish::engine::{Engine, Error, Hit, Line, Query, ReaderCache, Reads, Status, Window};
+use fatfish::engine::{
+    Engine, Error, Hit, Line, Moment, Query, ReaderCache, Reads, Status, Window,
+};
 use fatfish::ids::Feeder;
+use serde::Serialize;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
@@ -58,6 +64,17 @@ fn zeroize_hit(hit: &mut Hit) {
     }
     hit.at.zeroize();
     hit.snippet.zeroize();
+}
+
+fn zeroize_moment(moment: &mut Moment) {
+    moment.id.zeroize();
+    moment.day.zeroize();
+    moment.display_time.zeroize();
+    moment.started_at.zeroize();
+    moment.ended_at.zeroize();
+    moment.title.zeroize();
+    moment.apps.iter_mut().for_each(String::zeroize);
+    moment.item_ids.iter_mut().for_each(String::zeroize);
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -296,6 +313,56 @@ impl Cli {
                 hits.iter_mut().for_each(zeroize_hit);
                 out
             }
+            "moments" => {
+                let query = rpc_query(req)?;
+                let include_items = opt_bool(req, "include_items")?;
+                let (mut moments, mut items) =
+                    reader_cache.with_reader(paths, clock, wait, |r| {
+                        let mut moments =
+                            r.recent_moments(&query, OffsetDateTime::now_utc(), &local_offset)?;
+                        let items = if include_items {
+                            let mut seen = BTreeSet::new();
+                            let mut ids = Vec::new();
+                            for moment in &moments {
+                                for id in &moment.item_ids {
+                                    if seen.insert(id.as_str()) {
+                                        ids.push(id.as_str());
+                                    }
+                                }
+                            }
+                            if ids.is_empty() {
+                                Vec::new()
+                            } else {
+                                match r.show_many(&ids) {
+                                    Ok(mut fetched) => {
+                                        for hit in &mut fetched {
+                                            if hit.snippet.len() > query.snippet_bytes {
+                                                let compact = fatfish::journal::snippet(
+                                                    &hit.snippet,
+                                                    query.snippet_bytes,
+                                                );
+                                                hit.snippet.zeroize();
+                                                hit.snippet = compact;
+                                            }
+                                        }
+                                        fetched
+                                    }
+                                    Err(err) => {
+                                        moments.iter_mut().for_each(zeroize_moment);
+                                        return Err(err);
+                                    }
+                                }
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        Ok((moments, items))
+                    })?;
+                let out = moments_value(&moments, include_items.then_some(items.as_slice()));
+                moments.iter_mut().for_each(zeroize_moment);
+                items.iter_mut().for_each(zeroize_hit);
+                out
+            }
             "search" => {
                 let terms = req
                     .get("terms")
@@ -342,6 +409,39 @@ impl Cli {
                 let mut hit = reader_cache.with_reader(paths, clock, wait, |r| r.show(id))?;
                 let out = show_value(&hit);
                 zeroize_hit(&mut hit);
+                out
+            }
+            "show_image" => {
+                let id = req
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::of("usage"))?;
+                let mut view = reader_cache.with_reader(paths, clock, wait, |r| {
+                    match r.materialize_image(id, &paths.views, None) {
+                        Ok(view) => Ok(Ok(view)),
+                        // Keep the warm reader alive when an item simply has no retained image.
+                        Err(err) if err.code == "image_not_found" => Ok(Err(err)),
+                        Err(err) => Err(err),
+                    }
+                })??;
+                #[derive(Serialize)]
+                struct ShowImageReply<'a> {
+                    id: &'a str,
+                    image_path: &'a Path,
+                    mime_type: &'a str,
+                    width: u32,
+                    height: u32,
+                }
+                let out = serde_json::to_value(ShowImageReply {
+                    id,
+                    image_path: &view.path,
+                    mime_type: &view.mime_type,
+                    width: view.width,
+                    height: view.height,
+                })
+                .map(SensitiveValue)
+                .map_err(|_| Error::of("internal"));
+                view.mime_type.zeroize();
                 out
             }
             // Write commands immediately drop the cached reader before opening Engine.
@@ -407,6 +507,14 @@ fn opt_str<'a>(req: &'a Value, key: &str) -> Result<Option<&'a str>, Error> {
     }
 }
 
+fn opt_bool(req: &Value, key: &str) -> Result<bool, Error> {
+    match req.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(Error::of("usage")),
+    }
+}
+
 fn rpc_query(req: &Value) -> Result<Query, Error> {
     let mut query = Query::default();
     if let Some(v) = req.get("limit") {
@@ -441,6 +549,22 @@ fn hits_value(hits: &[Hit]) -> Result<SensitiveValue, Error> {
             arr.push(
                 serde_json::to_value(V1 { v: 1, body: hit }).map_err(|_| Error::of("internal"))?,
             );
+        }
+    }
+    Ok(out)
+}
+
+fn moments_value(moments: &[Moment], items: Option<&[Hit]>) -> Result<SensitiveValue, Error> {
+    let mut moments_json =
+        SensitiveValue(serde_json::to_value(moments).map_err(|_| Error::of("internal"))?);
+    let mut map = serde_json::Map::with_capacity(if items.is_some() { 3 } else { 2 });
+    map.insert("schema_version".into(), json!(1));
+    map.insert("moments".into(), moments_json.take());
+    let mut out = SensitiveValue(Value::Object(map));
+    if let Some(hits) = items {
+        let mut hits_json = hits_value(hits)?;
+        if let Value::Object(obj) = &mut out.0 {
+            obj.insert("items".into(), hits_json.take());
         }
     }
     Ok(out)
