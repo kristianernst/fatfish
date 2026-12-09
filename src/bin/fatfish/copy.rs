@@ -60,6 +60,9 @@ pub fn error(code: &str) -> &'static str {
         }
         "invalid_image" => "Image failed validation (bad format, metadata or size); nothing stored",
         "ocr_required" => "Image requires verified on-device OCR before storage; kept text only",
+        "ocr_timeout" => {
+            "On-device OCR timed out before finishing; retry once fatfish finishes warming up"
+        }
         "ocr_unavailable" => {
             "On-device OCR provider is unavailable on this machine; nothing stored"
         }
@@ -105,6 +108,7 @@ pub fn rejected(reject: &Reject) -> String {
         }
         "invalid_image" => "image failed validation (bad format, metadata or size)",
         "ocr_required" => "image requires verified on-device OCR before storage",
+        "ocr_timeout" => "on-device OCR timed out; retry once fatfish finishes warming up",
         "ocr_unavailable" => "on-device OCR provider is unavailable on this machine",
         "storage_quota_exceeded" => "storage quota exceeded; free space or forget old items",
         _ => return reject.field.map_or_else(|| error("internal").into(), field),

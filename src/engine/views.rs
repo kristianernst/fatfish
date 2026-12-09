@@ -92,11 +92,15 @@ pub fn sweep_expired_views_with_ttl(views_dir: &Path, now: SystemTime, ttl: Dura
         if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != euid {
             continue;
         }
-        let expired = meta
-            .modified()
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age >= ttl);
+        // Treat both expired mtimes and suspiciously future mtimes (> 60s skew) as expired
+        // so a future-dated file cannot dodge the plaintext TTL sweep indefinitely.
+        let expired =
+            meta.modified()
+                .ok()
+                .is_some_and(|modified| match now.duration_since(modified) {
+                    Ok(age) => age >= ttl,
+                    Err(ahead) => ahead.duration() > Duration::from_secs(60),
+                });
         if expired && fs::remove_file(&path).is_ok() {
             removed += 1;
         }
@@ -695,6 +699,18 @@ mod tests {
             1
         );
         assert!(!fresh_png.exists());
+
+        // Suspicious future mtime (> 60s ahead of `now`) is also swept so files cannot dodge TTL.
+        let future_png = views_dir.join("future.png");
+        write_view_atomically(&future_png, payload, false).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&future_png)
+            .unwrap()
+            .set_modified(now + Duration::from_secs(3600))
+            .unwrap();
+        assert_eq!(sweep_expired_views(&views_dir, now), 1);
+        assert!(!future_png.exists());
 
         // A symlinked views_dir itself is refused without touching its target directory.
         let real_dir = root.0.join("real-target");

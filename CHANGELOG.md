@@ -7,7 +7,7 @@ High-level notes for shipped releases.
 - **Agent multimodal recall & 15-minute views cache TTL (`context`, `show`, `search`, `recent`, `rpc`, `SKILL.md`):**
   - Added `fatfish context ... --with-images [--max-images N]` (`1..=8`, default `3`), materializing owner-only (`0600`) Time-Machine-excluded view files in `<cache>/views/` and appending `  image: <abs_path> (<w>x<h>, <mime>)` beneath pictured bullets while strictly accounting for image-line bytes inside the `budget * 4` cap (leaving text-only `context` byte-identical).
   - Extended `fatfish show --id A --id B --image` to materialize 1–8 retained images in caller order as JSONL or TTY blocks (keeping `--out PATH` single-ID only and preserving single-ID output byte-for-byte).
-  - Wired `--has-image` (`Filter.images_only` and RPC `"has_image": true`) across `recent`, `search` (BM25 + typo fallback), `context`, and hybrid vector scoring so only observations with live retained images are returned.
+  - Wired `--has-image` (`Filter.images_only` and RPC `"has_image": true`) across `recent`, `search` (BM25 + typo fallback), and hybrid vector scoring so only observations with live retained images are returned.
   - Added a symlink-safe 15-minute TTL sweep (`VIEW_TTL_SECS = 900`) for `<cache>/views/` at CLI startup and in `fatfish rpc`, plus `O_NOFOLLOW` `mtime` refresh when reusing cached views, and updated the `fatfish` agent skill with the `## Pictures` workflow.
 
 ## v0.2.4 (2026-12-09)

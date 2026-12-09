@@ -110,6 +110,12 @@ impl RecallHome {
                 "data_base64": encode_base64(&webp),
                 "original_width": w,
                 "original_height": h
+            },
+            "ocr": {
+                "v": 1,
+                "engine": "vn-text/3",
+                "status": "ok",
+                "lines": []
             }
         })
         .to_string();
@@ -142,6 +148,12 @@ impl RecallHome {
                 "data_base64": encode_base64(&png_bytes),
                 "original_width": w,
                 "original_height": h
+            },
+            "ocr": {
+                "v": 1,
+                "engine": "vn-text/3",
+                "status": "ok",
+                "lines": []
             }
         })
         .to_string();
