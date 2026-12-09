@@ -225,11 +225,32 @@ fn parse_vp8l_dimensions(payload: &[u8]) -> Result<(u32, u32, bool), WebpError> 
 /// Maximum allowed encoded PNG size in bytes (`4 MiB`), matching `001_journal.sql`.
 pub const MAX_PNG_BYTES: usize = 4 * 1024 * 1024;
 
-/// Encodes an RGBA8 buffer as a stripped PNG (only `IHDR`, `IDAT`, `IEND` — zero metadata).
-/// Serves as the offline pure-Rust fallback encoder without adding external crates.
 /// Single seam producing the stored image MIME type, projection version, and bytes for
-/// appshots and image notes. Currently delegates to stripped PNG; Wave 7C evaluates a
-/// pure-Rust WebP encoder behind a strict size/speed/legibility gate.
+/// appshots and image notes. Delegates cleanly to [`encode_stripped_png`] (only `IHDR`,
+/// `IDAT`, `IEND` — zero metadata, zero extra crates).
+///
+/// # Wave 7C / D1 Pure-Rust WebP Benchmark Gate Verdict: STAYED ON PNG
+/// Evaluated `image-webp = "=0.2.5"` (+3 pure-Rust MIT/Apache-2.0 crates: `image-webp`,
+/// `byteorder-lite`, `quick-error`) on the 10-image `1568x1045` synthetic + `fatfish-app.png`
+/// UI corpus (`examples/bench-appshot.rs`) against stripped PNG (`2,986,657 B` total,
+/// `298,666 B` mean, `19.7 ms` p50):
+/// - **Gate 1 (Compression `>= 3.0x` median & mean): FAIL.** Lossless `VP8L` achieved only
+///   `1.07x` mean / `0.72x` median (larger than PNG on 7/10 UI fixtures: static Huffman + RLE
+///   without LZ77/color-cache). Lossy `VP8 ` achieved `1.54x` mean / `0.40x` median at `q=75`,
+///   `1.34x` / `0.35x` at `q=80`, `1.15x` / `0.30x` at `q=85`, `0.93x` / `0.24x` at `q=90`,
+///   and `0.75x` / `0.19x` at `q=95` (DC-only 16x16 intra prediction without RD search bloats
+///   sharp 1px UI text 2x-10x above PNG); even destructive `q=50` (`0.81x` median) and `q=30`
+///   (`1.54x` median) missed `>= 3.0x` median.
+/// - **Gate 2 (Encode speed `<= 150 ms` p50): PASS** (`3.4 ms` `VP8L`, `38-49 ms` `VP8`).
+/// - **Gate 3 (Dependency budget `<= 3` new crates, pure Rust, MIT/Apache-2.0): PASS** (+3).
+/// - **Gate 4 (Container purity `validate_webp`, single `VP8 `/`VP8L`, `<= 1 MiB`): PASS**
+///   for `VP8L` and `VP8 q<=98` (FAIL at `q=100`, where two dense text fixtures exceed 1 MiB).
+/// - **Gate 5 (12-14px text legibility): PASS** for `VP8L`; **FAIL** for `VP8 ` at competitive
+///   sizes (`q<=75`: min text PSNR `19.45 dB`, p95 error `94`, 4:2:0 chroma bleed + hardcoded
+///   `filter_level=63`).
+///
+/// Reverted WebP dependencies (`0` new crates added). Keeps 8-bit `ColorType::Rgba` stripped
+/// PNG so callers decoding raw PNG frames without alpha-expansion transforms stay bit-exact.
 pub fn encode_stored(
     rgba: &[u8],
     width: u32,
@@ -275,7 +296,7 @@ pub(crate) fn encode_stripped_png_rgba(
     if rgba.len() != expected {
         return Err("invalid_rgba_buffer_len");
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity((expected / 16).min(262_144));
     let mut encoder = png::Encoder::new(&mut out, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
@@ -517,5 +538,32 @@ mod tests {
         let (same, pw, ph) = downscale_rgba_if_needed(small, 32, 24, MAX_STORED_LONG_EDGE).unwrap();
         assert_eq!((pw, ph), (32, 24));
         assert_eq!(same.as_ptr(), orig_ptr);
+    }
+
+    #[test]
+    fn encode_stored_delegates_to_stripped_rgba8_png_with_exact_round_trip() {
+        let (w, h) = (32u32, 24u32);
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let alpha = if x == 0 && y == 0 { 128 } else { 255 };
+                pixels.extend_from_slice(&[
+                    (x * 7) as u8,
+                    (y * 9) as u8,
+                    ((x + y) * 3) as u8,
+                    alpha,
+                ]);
+            }
+        }
+        let (mime, proj, encoded) = encode_stored(&pixels, w, h).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(proj, crate::appshot::APPSHOT_PNG_PROJECTION);
+        assert!(crate::appshot::is_stripped_png(&encoded));
+        // PNG signature (8) + IHDR len/tag (8) + width(4)+height(4)+bitdepth(1) = offset 25 for color_type (6 = RGBA).
+        assert_eq!(encoded[25], 6, "stored PNG must remain 8-bit RGBA");
+        assert_eq!(validate_webp(&encoded), Err(WebpError::NotWebp));
+        let (decoded, dw, dh) = crate::appshot::decode_png_rgba(&encoded).unwrap();
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(*decoded, pixels);
     }
 }
