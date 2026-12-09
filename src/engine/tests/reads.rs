@@ -1328,3 +1328,156 @@ fn reader_cache_invalidates_vector_cache_on_external_backfill_without_reopening(
     assert_eq!(texts(&second), ["paraphrase-target billing retry"]);
     assert_eq!(cache.stats(), (true, 1, 1, 1));
 }
+
+/// `recent_moments_with_items` returns identical moments and wire-ordered, truncated-snippet
+/// `Hit`s for only the surviving moments in a single journal read pass.
+#[test]
+fn recent_moments_with_items_matches_two_pass_order_truncation_and_snippets() {
+    let (home, mut engine) = home_at("2026-10-08T10:00:00Z");
+    let now = OffsetDateTime::parse("2026-10-08T16:00:00Z", &Rfc3339).unwrap();
+    let utc = |_: i64| time::UtcOffset::UTC;
+
+    // Empty journal -> empty moments and empty items.
+    let (empty_m, empty_h) = engine
+        .recent_moments_with_items(&Query::default(), now, &utc)
+        .unwrap();
+    assert!(empty_m.is_empty() && empty_h.is_empty());
+
+    // Three distinct moments separated by > 30 min; each has 2 items, including long text.
+    let long_a = format!("Moment A first item {}", "alpha-detail ".repeat(15));
+    let long_b = format!("Moment B second item {}", "beta-detail ".repeat(15));
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T10:00:00Z",
+        &git(&long_a, "m-a1", "fatfish"),
+    );
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T10:04:00Z",
+        &git("Moment A second item", "m-a2", "fatfish"),
+    );
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T11:00:00Z",
+        &git("Moment B first item", "m-b1", "site"),
+    );
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T11:05:00Z",
+        &git(&long_b, "m-b2", "site"),
+    );
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T12:00:00Z",
+        &git("Moment C first item", "m-c1", "walker"),
+    );
+    ingest_at(
+        &home,
+        &mut engine,
+        "2026-10-08T12:03:00Z",
+        &git("Moment C second item", "m-c2", "walker"),
+    );
+
+    // Truncate to limit=2 moments (C and B survive; A is dropped) with snippet_bytes=60.
+    let q = Query {
+        limit: 2,
+        snippet_bytes: 60,
+        ..Query::default()
+    };
+    let expected_moments = engine.recent_moments(&q, now, &utc).unwrap();
+    let (moments, items) = engine.recent_moments_with_items(&q, now, &utc).unwrap();
+    assert_eq!(moments, expected_moments);
+    assert_eq!(moments.len(), 2);
+
+    // Build the exact legacy two-pass item list (`show_many` in moment/item_ids wire order
+    // followed by `journal::snippet` truncation) and verify exact JSON equality.
+    let expected_ids: Vec<&str> = moments
+        .iter()
+        .flat_map(|m| m.item_ids.iter().map(String::as_str))
+        .collect();
+    assert_eq!(expected_ids.len(), 4);
+    let mut legacy_items = engine.show_many(&expected_ids).unwrap();
+    for h in &mut legacy_items {
+        if h.snippet.len() > q.snippet_bytes {
+            h.snippet = crate::journal::snippet(&h.snippet, q.snippet_bytes);
+        }
+    }
+    assert_eq!(
+        serde_json::to_value(&items).unwrap(),
+        serde_json::to_value(&legacy_items).unwrap()
+    );
+    // Exact order: C1, C2 (moment C, oldest-first within moment), then B1, B2 (moment B).
+    let refs: Vec<Option<&str>> = items.iter().map(|h| h.reference.as_deref()).collect();
+    assert_eq!(
+        refs,
+        [Some("m-c1"), Some("m-c2"), Some("m-b1"), Some("m-b2")]
+    );
+    assert!(
+        items.iter().all(|h| h.snippet.len() <= 60),
+        "every returned snippet must obey snippet_bytes=60"
+    );
+
+    // Validation bounds match `recent_moments`: 0 and 101 fail with usage.
+    for bad in [0, 101] {
+        let bad_q = Query {
+            limit: bad,
+            ..Query::default()
+        };
+        assert_eq!(
+            code(engine.recent_moments_with_items(&bad_q, now, &utc)),
+            "usage"
+        );
+    }
+}
+
+/// If `fs::rename(staging, journal)` fails after `write_key` published a brand-new key,
+/// `Engine::init` unlinks that newly published key (after verifying same inode + bytes) so
+/// retrying `init` succeeds cleanly instead of failing forever with `journal_missing`.
+#[test]
+fn init_rename_failure_rolls_back_newly_published_key_after_inode_check() {
+    let home = Home::new();
+    init_rename_fault::inject(|_, _| Err(std::io::Error::other("injected_rename_failure")));
+    let err = Engine::init(&home.paths, home.clock(), Duration::ZERO)
+        .err()
+        .expect("injected rename failure must fail init");
+    assert_eq!(err.code, "internal");
+    assert!(
+        !home.paths.key.exists(),
+        "failed init must roll back the newly published key"
+    );
+    assert!(
+        !home.paths.journal.exists(),
+        "failed init must leave no partial journal dir"
+    );
+
+    // Next init succeeds cleanly (never stuck in `journal_missing`).
+    let created = Engine::init(&home.paths, home.clock(), Duration::ZERO).unwrap();
+    assert!(matches!(created, Init::Created));
+    assert!(home.open().is_ok());
+
+    // Inode-mismatch guard: if another file replaced `paths.key` before rollback, leave it intact.
+    let home2 = Home::new();
+    let key_path = home2.paths.key.clone();
+    let sentinel = [0xA5u8; 32];
+    init_rename_fault::inject(move |_, _| {
+        let alt = key_path.with_file_name("replacement.key");
+        fs::write(&alt, sentinel)?;
+        fs::set_permissions(&alt, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&alt, &key_path)?;
+        Err(std::io::Error::other("injected_rename_failure_with_swap"))
+    });
+    let err2 = Engine::init(&home2.paths, home2.clock(), Duration::ZERO)
+        .err()
+        .expect("injected rename failure must fail init");
+    assert_eq!(err2.code, "internal");
+    assert_eq!(
+        fs::read(&home2.paths.key).unwrap(),
+        sentinel,
+        "rollback must NOT unlink a key file whose inode/contents changed"
+    );
+}

@@ -6,9 +6,10 @@
 //! again and only the missing shas are stored. A cursor file would sit outside
 //! the encrypted journal and would skip a commit after `forget`.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -749,6 +750,178 @@ pub(super) fn global_hook_installed(paths: &Paths) -> bool {
     dir.is_dir() && global_hook_installed_via_git(&dir)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_secs: i64,
+    mtime_nsec: i64,
+    ctime_secs: i64,
+    ctime_nsec: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PathStamp {
+    link: Option<FileStamp>,
+    target: Option<FileStamp>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GitConfigEnv {
+    git_config_global: Option<OsString>,
+    xdg_config_home: Option<OsString>,
+    home: Option<OsString>,
+}
+
+impl GitConfigEnv {
+    fn from_process() -> Self {
+        Self {
+            git_config_global: std::env::var_os("GIT_CONFIG_GLOBAL"),
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
+            home: std::env::var_os("HOME"),
+        }
+    }
+
+    fn config_paths(&self) -> Vec<PathBuf> {
+        if let Some(global) = self.git_config_global.as_deref() {
+            return if global.is_empty() {
+                Vec::new()
+            } else {
+                vec![PathBuf::from(global)]
+            };
+        }
+        let mut paths = Vec::with_capacity(2);
+        if let Some(xdg) = self.xdg_config_home.as_deref().filter(|v| !v.is_empty()) {
+            paths.push(PathBuf::from(xdg).join("git").join("config"));
+        } else if let Some(home) = self.home.as_deref().filter(|v| !v.is_empty()) {
+            paths.push(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("git")
+                    .join("config"),
+            );
+        }
+        if let Some(home) = self.home.as_deref().filter(|v| !v.is_empty()) {
+            paths.push(PathBuf::from(home).join(".gitconfig"));
+        }
+        paths
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct GlobalHookKey {
+    dir: PathBuf,
+    dir_stamp: PathStamp,
+    hook_script_stamp: PathStamp,
+    env: GitConfigEnv,
+    config_stamps: Vec<(PathBuf, PathStamp)>,
+}
+
+impl GlobalHookKey {
+    fn snapshot(dir: &Path, env: GitConfigEnv) -> Self {
+        let config_stamps = env
+            .config_paths()
+            .into_iter()
+            .map(|p| {
+                let stamp = path_stamp(&p);
+                (p, stamp)
+            })
+            .collect();
+        Self {
+            dir: dir.to_path_buf(),
+            dir_stamp: path_stamp(dir),
+            hook_script_stamp: path_stamp(&dir.join("post-commit")),
+            env,
+            config_stamps,
+        }
+    }
+}
+
+struct CachedGlobalHook {
+    key: GlobalHookKey,
+    installed: bool,
+}
+
+/// Stat-keyed cache for `global_hook_installed` inside long-lived `fatfish rpc`.
+///
+/// `git config --global --get` disables `--includes` by default, so its result depends strictly
+/// on `GIT_CONFIG_GLOBAL` (when set) or `$XDG_CONFIG_HOME/git/config` / `~/.config/git/config`
+/// and `~/.gitconfig` (following symlinks). Keying on those file stats plus the `git-hooks`
+/// directory and `post-commit` script returns the cached `bool` in microseconds with zero
+/// subprocess spawns when unchanged, and re-probes immediately on any install, uninstall, or
+/// git config edit.
+#[derive(Default)]
+pub(super) struct GlobalHookCache {
+    cached: Option<CachedGlobalHook>,
+    #[cfg(test)]
+    spawns: u64,
+}
+
+impl GlobalHookCache {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn is_installed(&mut self, paths: &Paths) -> bool {
+        let dir = paths.journal.with_file_name("git-hooks");
+        let env = GitConfigEnv::from_process();
+        self.check_with(&dir, env, global_hook_installed_via_git)
+    }
+
+    fn check_with(
+        &mut self,
+        dir: &Path,
+        env: GitConfigEnv,
+        probe: impl FnOnce(&Path) -> bool,
+    ) -> bool {
+        if !dir.is_dir() {
+            self.cached = None;
+            return false;
+        }
+        let key = GlobalHookKey::snapshot(dir, env);
+        if let Some(entry) = &self.cached
+            && entry.key == key
+        {
+            return entry.installed;
+        }
+        #[cfg(test)]
+        {
+            self.spawns += 1;
+        }
+        let installed = probe(dir);
+        self.cached = Some(CachedGlobalHook { key, installed });
+        installed
+    }
+}
+
+fn file_stamp(meta: &fs::Metadata) -> FileStamp {
+    FileStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime_secs: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_secs: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    }
+}
+
+fn path_stamp(path: &Path) -> PathStamp {
+    let link = fs::symlink_metadata(path).ok();
+    let is_symlink = link.as_ref().is_some_and(|m| m.file_type().is_symlink());
+    let link_stamp = link.as_ref().map(file_stamp);
+    let target_stamp = if is_symlink {
+        fs::metadata(path).ok().map(|m| file_stamp(&m))
+    } else {
+        link_stamp
+    };
+    PathStamp {
+        link: link_stamp,
+        target: target_stamp,
+    }
+}
+
 fn global_hook_installed_via_git(dir: &Path) -> bool {
     // Quiet: status runs this on every call, and git may be missing.
     let out = git_cmd()
@@ -831,5 +1004,154 @@ mod tests {
             "core.fsmonitor must never execute under run_git"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_hook_cache_memoizes_unchanged_config_and_invalidates_on_edits_and_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "fatfish-hook-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let fake_home = root.join("home");
+        let fake_xdg = root.join("xdg");
+        let global_cfg = root.join("gitconfig");
+        let target_cfg = root.join("dotfiles-gitconfig");
+        let hooks_dir = root.join("store").join("git-hooks");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&fake_xdg).unwrap();
+
+        let probe_with_env = |env: &GitConfigEnv| {
+            let env = env.clone();
+            move |dir: &Path| -> bool {
+                let mut cmd = git_cmd();
+                cmd.args(["config", "--global", "--get", "core.hooksPath"])
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env_remove("GIT_CONFIG_GLOBAL")
+                    .env_remove("XDG_CONFIG_HOME")
+                    .env_remove("HOME")
+                    .stderr(std::process::Stdio::null());
+                if let Some(v) = &env.git_config_global {
+                    cmd.env("GIT_CONFIG_GLOBAL", v);
+                }
+                if let Some(v) = &env.xdg_config_home {
+                    cmd.env("XDG_CONFIG_HOME", v);
+                }
+                if let Some(v) = &env.home {
+                    cmd.env("HOME", v);
+                }
+                matches!(
+                    cmd.output(),
+                    Ok(out) if out.status.success() && Path::new(&text_line(&out.stdout)) == dir
+                )
+            }
+        };
+
+        let env_global = GitConfigEnv {
+            git_config_global: Some(global_cfg.as_os_str().to_os_string()),
+            xdg_config_home: Some(fake_xdg.as_os_str().to_os_string()),
+            home: Some(fake_home.as_os_str().to_os_string()),
+        };
+
+        let mut cache = GlobalHookCache::new();
+
+        // 1. Absent `git-hooks` dir -> false with zero git subprocess spawns.
+        assert!(!cache.check_with(&hooks_dir, env_global.clone(), probe_with_env(&env_global)));
+        assert_eq!(cache.spawns, 0);
+
+        // 2. Install hooks dir + global config pointing to it -> spawns once, then memoizes.
+        write_global_hooks(&hooks_dir).unwrap();
+        fs::write(
+            &global_cfg,
+            format!("[core]\n\thooksPath = {}\n", hooks_dir.display()),
+        )
+        .unwrap();
+        assert!(cache.check_with(&hooks_dir, env_global.clone(), probe_with_env(&env_global)));
+        assert_eq!(cache.spawns, 1);
+        for _ in 0..5 {
+            assert!(cache.check_with(&hooks_dir, env_global.clone(), probe_with_env(&env_global)));
+        }
+        assert_eq!(
+            cache.spawns, 1,
+            "unchanged git config and hook script must hit cache with 0 spawns"
+        );
+
+        // 3. Editing global git config to unset core.hooksPath immediately invalidates cache.
+        let unset = Command::new("git")
+            .args(["config", "--global", "--unset", "core.hooksPath"])
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(unset.status.success(), "{unset:?}");
+        assert!(!cache.check_with(&hooks_dir, env_global.clone(), probe_with_env(&env_global)));
+        assert_eq!(cache.spawns, 2);
+        // Memoizes `false` too while unchanged.
+        assert!(!cache.check_with(&hooks_dir, env_global.clone(), probe_with_env(&env_global)));
+        assert_eq!(cache.spawns, 2);
+
+        // 4. Symlinked global git config (e.g. dotfile manager): tracks target edits too!
+        fs::remove_file(&global_cfg).unwrap();
+        fs::write(
+            &target_cfg,
+            format!("[core]\n\thooksPath = {}\n", hooks_dir.display()),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target_cfg, &global_cfg).unwrap();
+        assert!(cache.check_with(&hooks_dir, env_global.clone(), probe_with_env(&env_global)));
+        assert_eq!(cache.spawns, 3);
+        assert!(cache.check_with(&hooks_dir, env_global.clone(), probe_with_env(&env_global)));
+        assert_eq!(cache.spawns, 3);
+
+        // Editing ONLY the symlink target file invalidates cache immediately!
+        fs::write(&target_cfg, "[core]\n\thooksPath = /other/foreign/hooks\n").unwrap();
+        assert!(!cache.check_with(&hooks_dir, env_global.clone(), probe_with_env(&env_global)));
+        assert_eq!(cache.spawns, 4);
+
+        // 5. Modifying the hook script (`post-commit`) invalidates cache even if gitconfig didn't change.
+        let post_commit = hooks_dir.join("post-commit");
+        let mut script = fs::read_to_string(&post_commit).unwrap();
+        script.push_str("# touched\n");
+        fs::write(&post_commit, script).unwrap();
+        assert!(!cache.check_with(&hooks_dir, env_global.clone(), probe_with_env(&env_global)));
+        assert_eq!(cache.spawns, 5);
+
+        // 6. Standard HOME/.gitconfig + XDG_CONFIG_HOME/git/config (without GIT_CONFIG_GLOBAL).
+        let env_xdg = GitConfigEnv {
+            git_config_global: None,
+            xdg_config_home: Some(fake_xdg.as_os_str().to_os_string()),
+            home: Some(fake_home.as_os_str().to_os_string()),
+        };
+        let xdg_git_cfg = fake_xdg.join("git").join("config");
+        fs::create_dir_all(xdg_git_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &xdg_git_cfg,
+            format!("[core]\n\thooksPath = {}\n", hooks_dir.display()),
+        )
+        .unwrap();
+        assert!(cache.check_with(&hooks_dir, env_xdg.clone(), probe_with_env(&env_xdg)));
+        assert_eq!(cache.spawns, 6);
+        assert!(cache.check_with(&hooks_dir, env_xdg.clone(), probe_with_env(&env_xdg)));
+        assert_eq!(cache.spawns, 6);
+
+        // Overriding via ~/.gitconfig immediately invalidates the XDG-backed cache entry.
+        fs::write(
+            fake_home.join(".gitconfig"),
+            "[core]\n\thooksPath = /override/hooks\n",
+        )
+        .unwrap();
+        assert!(!cache.check_with(&hooks_dir, env_xdg.clone(), probe_with_env(&env_xdg)));
+        assert_eq!(cache.spawns, 7);
+
+        // 7. Removing `git-hooks` dir returns false immediately with zero subprocess spawns.
+        fs::remove_dir_all(&hooks_dir).unwrap();
+        assert!(!cache.check_with(&hooks_dir, env_xdg.clone(), probe_with_env(&env_xdg)));
+        assert_eq!(cache.spawns, 7);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
