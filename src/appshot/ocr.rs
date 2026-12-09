@@ -317,6 +317,10 @@ pub fn process_ocr_lines(
     if out.is_empty() {
         Ok(None)
     } else {
+        // Security Invariants #1/#3: rescan the post-filter kept text so removing an
+        // intervening junk, low-confidence, or AX-covered line can never make two halves
+        // of a wrapped secret adjacent in the stored payload.
+        scan_text_for_secrets(&out)?;
         Ok(Some(out))
     }
 }
@@ -750,6 +754,41 @@ mod tests {
         assert_eq!(
             process_ocr_lines(&mixed, raw_ax).unwrap().unwrap().as_str(),
             "Keep Apple Pay above the card form"
+        );
+    }
+
+    #[test]
+    fn post_filter_rescan_catches_wrapped_secrets_separated_by_filtered_lines() {
+        // P0-1 regression: junk, low-confidence, or AX-covered line sitting between halves
+        // of a wrapped secret must still fail closed after filtering removes the middle line.
+        let junk_middle = vec![
+            line("sk-proj-AbCdEf", 0.99),
+            line("D B <>", 1.0),
+            line("GhIjKlMnOpQrStUvWx012345", 0.99),
+        ];
+        assert_eq!(
+            process_ocr_lines(&junk_middle, "").err(),
+            Some(Reject::from("secret_detected"))
+        );
+
+        let low_conf_middle = vec![
+            line("sk-proj-AbCdEf", 0.99),
+            line("< >", 0.3),
+            line("GhIjKlMnOpQrStUvWx012345", 0.99),
+        ];
+        assert_eq!(
+            process_ocr_lines(&low_conf_middle, "").err(),
+            Some(Reject::from("secret_detected"))
+        );
+
+        let ax_covered_middle = vec![
+            line("sk-proj-AbCdEf", 0.99),
+            line("Quarterly budget review sidebar", 1.0),
+            line("GhIjKlMnOpQrStUvWx012345", 0.99),
+        ];
+        assert_eq!(
+            process_ocr_lines(&ax_covered_middle, "Quarterly budget review sidebar").err(),
+            Some(Reject::from("secret_detected"))
         );
     }
 }
