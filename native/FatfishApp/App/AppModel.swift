@@ -480,9 +480,10 @@ final class AppModel {
     }
 
     /// Coalesced, non-overlapping background sync of enabled file-backed feeders (`shell`,
-    /// `transcript`, `codex`, `cursor`). Strictly checks consent (`status.source(feeder).isOn`)
-    /// before running any feeder; never runs disabled or paused sources.
-    func syncEnabledFeeders(feeders: [Feeder] = Feeder.syncableFeeders, force: Bool = false) async {
+    /// `transcript`, `codex`, `cursor`, plus watched Markdown folders under `note` over warm RPC).
+    /// Strictly checks consent (`status.source(feeder).isOn`) before syncing any feeder; never
+    /// syncs disabled or paused sources.
+    func syncEnabledFeeders(feeders: [Feeder] = Feeder.syncableFeeders + [.note], force: Bool = false) async {
         guard !isSynthetic, !isNotInitialized else { return }
         guard case .success = status else { return }
         if !force, let last = lastFeederSyncAt, ContinuousClock.now - last < Self.manualFeederSyncCooldown {
@@ -539,7 +540,7 @@ final class AppModel {
                     try? await Task.sleep(for: .milliseconds(250))
                 }
                 while let self, !Task.isCancelled {
-                    await self.syncEnabledFeeders(force: true)
+                    await self.syncEnabledFeeders(feeders: Feeder.syncableFeeders + [.note], force: true)
                     try? await Task.sleep(for: Self.feederSyncInterval)
                 }
             }
@@ -738,7 +739,7 @@ final class AppModel {
     /// Consent is the person's: this runs only from their own toggle.
     func setSource(_ feeder: Feeder, on: Bool) async {
         await change { try await client.setSource(feeder, on ? .enable : .disable) }
-        if on, feeder.feedCommand != nil, !isSynthetic {
+        if on, feeder.feedCommand != nil || feeder == .note, !isSynthetic {
             await syncEnabledFeeders(feeders: [feeder], force: true)
         }
     }

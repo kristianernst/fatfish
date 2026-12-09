@@ -39,6 +39,8 @@ public enum ForgetSelector: Hashable, Sendable {
 /// The journal, as the app asks for it. Every answer comes from `fatfish` through a backend: over
 /// `fatfish rpc`, or one run per request for commands `rpc` doesn't carry.
 public actor FatfishClient {
+    public static let maxSyncSlices = 120
+
     private let backend: any FatfishBackend
     private var nextID = 0
 
@@ -114,6 +116,15 @@ public actor FatfishClient {
         _ = try await run(["source", on ? "enable" : "disable", Feeder.window.cliName, "--images"], as: Done.self)
     }
 
+    /// Runs one bounded, resumable `fatfish rpc` `"sync"` slice for the given feeders.
+    /// Callers must pass only consented feeders (`status.source(feeder).isOn`).
+    public func syncRPC(feeders: [Feeder], budgetMs: Int = 250) async throws(FatfishError) -> RPCSyncResult {
+        nextID += 1
+        let id = nextID
+        let line = RPCCodec.syncRequest(id: id, feeders: feeders, budgetMs: budgetMs)
+        return try RPCCodec.result(RPCSyncResult.self, rpcReply: try await backend.rpc(line, id: id))
+    }
+
     /// Runs the one-shot CLI feeder (`feed-shell`, `feed-transcripts`, `feed-codex`, `feed-cursor`).
     /// Callers must check consent (`status.source(feeder).isOn`) before calling.
     public func syncFeeder(_ feeder: Feeder) async throws(FatfishError) -> FeedSyncResult {
@@ -122,16 +133,53 @@ public actor FatfishClient {
         return try RPCCodec.feedSyncResult(stdout: stdout)
     }
 
-    /// Syncs ONLY the file-backed feeders whose consent state in `status` is ON (never `.off` or
-    /// `.paused`). Skips `.busy` or consent refusals cleanly and returns total newly stored items.
+    /// Syncs ONLY the consented file-backed feeders whose state in `status` is ON (never `.off` or
+    /// `.paused`) using resumable warm `fatfish rpc` `"sync"` slices, yielding between slices so
+    /// user-initiated UI RPCs interleave cleanly. Falls back to the legacy one-shot `feed-*` CLI
+    /// commands if the helper does not recognize `"cmd":"sync"` (`.usage` on the first slice).
     public func syncEnabledFeeders(
         using status: JournalStatus,
-        feeders: [Feeder] = Feeder.syncableFeeders
+        feeders: [Feeder] = Feeder.syncableFeeders,
+        budgetMs: Int = 250
     ) async -> Int {
+        guard !Task.isCancelled else { return 0 }
+        var seen: Set<Feeder> = []
+        let enabled = feeders.filter { feeder in
+            (feeder.feedCommand != nil || feeder == .note)
+                && status.source(feeder).isOn
+                && seen.insert(feeder).inserted
+        }
+        guard !enabled.isEmpty else { return 0 }
+
         var totalStored = 0
-        for feeder in feeders {
+        for slice in 0..<Self.maxSyncSlices {
+            guard !Task.isCancelled else { return totalStored }
+            do {
+                let result = try await syncRPC(feeders: enabled, budgetMs: budgetMs)
+                totalStored += max(0, result.stored)
+                if result.complete {
+                    return totalStored
+                }
+            } catch .usage where slice == 0 {
+                return await syncEnabledFeedersLegacy(enabled)
+            } catch {
+                // Stop cleanly on .busy, consent refusals, or transient RPC errors while returning
+                // items already stored by earlier slices.
+                return totalStored
+            }
+            guard !Task.isCancelled else { return totalStored }
+            if slice + 1 < Self.maxSyncSlices {
+                await Task.yield()
+            }
+        }
+        return totalStored
+    }
+
+    private func syncEnabledFeedersLegacy(_ enabled: [Feeder]) async -> Int {
+        var totalStored = 0
+        for feeder in enabled {
             guard !Task.isCancelled else { break }
-            guard feeder.feedCommand != nil, status.source(feeder).isOn else { continue }
+            guard feeder.feedCommand != nil else { continue }
             do {
                 let result = try await syncFeeder(feeder)
                 totalStored += result.stored

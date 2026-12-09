@@ -23,6 +23,74 @@ private actor ScriptedSyncBackend: FatfishBackend {
     }
 }
 
+/// Records every warm `rpc` request and every cold `run` invocation, returning scripted per-slice replies.
+private actor WarmSyncBackend: FatfishBackend {
+    struct RecordedRPC: Equatable, Sendable {
+        let id: Int
+        let cmd: String
+        let feeders: [String]
+        let budgetMs: Int
+    }
+
+    private var replies: [@Sendable (Int) -> Data]
+    private let defaultReply: @Sendable (Int) -> Data
+    private let runResponses: [String: Data]
+    private(set) var rpcCalls: [RecordedRPC] = []
+    private(set) var runs: [[String]] = []
+
+    init(
+        replies: [@Sendable (Int) -> Data] = [],
+        defaultReply: @escaping @Sendable (Int) -> Data = { id in
+            Data(#"{"id":\#(id),"ok":true,"result":{"stored":0,"complete":true}}"#.utf8)
+        },
+        runResponses: [String: Data] = [:]
+    ) {
+        self.replies = replies
+        self.defaultReply = defaultReply
+        self.runResponses = runResponses
+    }
+
+    func rpc(_ line: Data, id: Int) -> Data {
+        if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
+            rpcCalls.append(
+                RecordedRPC(
+                    id: obj["id"] as? Int ?? -1,
+                    cmd: obj["cmd"] as? String ?? "",
+                    feeders: obj["feeders"] as? [String] ?? [],
+                    budgetMs: obj["budget_ms"] as? Int ?? -1
+                ))
+        }
+        let responder = replies.isEmpty ? defaultReply : replies.removeFirst()
+        return responder(id)
+    }
+
+    func run(_ arguments: [String], stdin: Data?) -> Data {
+        runs.append(arguments)
+        return runResponses[arguments.first ?? ""] ?? Data()
+    }
+}
+
+/// Wraps `SyntheticBackend` to count warm RPC vs cold subprocess invocations.
+private actor CountingSyntheticBackend: FatfishBackend {
+    private let inner = SyntheticBackend()
+    private(set) var rpcFeeders: [[String]] = []
+    private(set) var runs: [[String]] = []
+
+    func rpc(_ line: Data, id: Int) async -> Data {
+        if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+            obj["cmd"] as? String == "sync"
+        {
+            rpcFeeders.append(obj["feeders"] as? [String] ?? [])
+        }
+        return await inner.rpc(line, id: id)
+    }
+
+    func run(_ arguments: [String], stdin: Data?) async -> Data {
+        runs.append(arguments)
+        return await inner.run(arguments, stdin: stdin)
+    }
+}
+
 @Suite struct FeederSyncTests {
     @Test func feederCommandsMatchRustCliSubcommands() {
         #expect(Feeder.shell.feedCommand == "feed-shell")
@@ -156,5 +224,206 @@ private actor ScriptedSyncBackend: FatfishBackend {
         #expect(try await foreignClient.gitGlobalHookStatus() == .foreign)
         #expect(try await foreignClient.installGitGlobalHook() == .foreign)
         #expect(try await foreignClient.uninstallGitGlobalHook() == .foreign)
+    }
+
+    @Test func singleSliceWarmRpcSyncMakesOneRpcCallAndZeroSubprocesses() async {
+        let status = JournalStatus(
+            captureEnabled: true,
+            continuity: .healthy,
+            sources: [
+                SourceStatus(feeder: .git, state: .live),
+                SourceStatus(feeder: .note, state: .live),
+                SourceStatus(feeder: .window, state: .live),
+                SourceStatus(feeder: .shell, state: .enabled),
+                SourceStatus(feeder: .transcript, state: .live),
+                SourceStatus(feeder: .codex, state: .idle),
+                SourceStatus(feeder: .cursor, state: .off),
+            ]
+        )
+        let backend = WarmSyncBackend(replies: [
+            { id in
+                Data(
+                    #"{"id":\#(id),"ok":true,"result":{"stored":3,"duplicates":12,"tombstoned":0,"skipped_secrets":0,"rejected":0,"complete":true,"dirty_files":2,"scanned_files":136}}"#
+                        .utf8)
+            }
+        ])
+        let client = FatfishClient(backend: backend)
+        let stored = await client.syncEnabledFeeders(
+            using: status,
+            feeders: Feeder.syncableFeeders + [.note],
+            budgetMs: 250
+        )
+        #expect(stored == 3)
+        let calls = await backend.rpcCalls
+        #expect(calls.count == 1)
+        #expect(calls[0].cmd == "sync")
+        #expect(calls[0].feeders == ["shell", "transcript", "codex", "note"])
+        #expect(calls[0].budgetMs == 250)
+        #expect(await backend.runs.isEmpty)
+    }
+
+    @Test func syntheticBackendHandlesWarmRpcSyncWithZeroSubprocesses() async throws {
+        let counting = CountingSyntheticBackend()
+        let client = FatfishClient(backend: counting)
+
+        let direct = try await client.syncRPC(feeders: [.transcript, .note], budgetMs: 250)
+        #expect(direct == RPCSyncResult(stored: 0, complete: true))
+
+        let stored = await client.syncEnabledFeeders(
+            using: SyntheticFatfishData.status,
+            feeders: Feeder.syncableFeeders + [.note]
+        )
+        #expect(stored == 0)
+        #expect(await counting.rpcFeeders == [["transcript", "note"], ["transcript", "note"]])
+        #expect(await counting.runs.isEmpty)
+    }
+
+    @Test func multiSliceResumableRpcSyncAccumulatesStoredAndStopsOnComplete() async {
+        let backend = WarmSyncBackend(replies: [
+            { id in Data(#"{"id":\#(id),"ok":true,"result":{"stored":3,"complete":false}}"#.utf8) },
+            { id in Data(#"{"id":\#(id),"ok":true,"result":{"stored":4,"complete":false}}"#.utf8) },
+            { id in Data(#"{"id":\#(id),"ok":true,"result":{"stored":2,"complete":true}}"#.utf8) },
+            // Must never be reached once complete == true.
+            { id in Data(#"{"id":\#(id),"ok":true,"result":{"stored":99,"complete":true}}"#.utf8) },
+        ])
+        let client = FatfishClient(backend: backend)
+        let stored = await client.syncEnabledFeeders(using: SyntheticFatfishData.status, budgetMs: 125)
+        #expect(stored == 9)
+        let calls = await backend.rpcCalls
+        #expect(calls.count == 3)
+        #expect(calls.allSatisfy { $0.cmd == "sync" && $0.feeders == ["transcript"] && $0.budgetMs == 125 })
+        #expect(await backend.runs.isEmpty)
+    }
+
+    @Test func multiSliceRpcSyncStopsImmediatelyWhenCancelledMidLoop() async {
+        let backend = WarmSyncBackend(replies: [
+            { id in Data(#"{"id":\#(id),"ok":true,"result":{"stored":3,"complete":false}}"#.utf8) },
+            { id in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return Data(#"{"id":\#(id),"ok":true,"result":{"stored":4,"complete":false}}"#.utf8)
+            },
+            // Must never be reached after mid-loop cancellation.
+            { id in Data(#"{"id":\#(id),"ok":true,"result":{"stored":99,"complete":true}}"#.utf8) },
+        ])
+        let client = FatfishClient(backend: backend)
+        let midCancelled = await Task {
+            await client.syncEnabledFeeders(using: SyntheticFatfishData.status)
+        }.value
+        #expect(midCancelled == 7)
+        #expect(await backend.rpcCalls.count == 2)
+        #expect(await backend.runs.isEmpty)
+
+        // A pre-cancelled task issues zero RPC calls and zero subprocess runs.
+        let preBackend = WarmSyncBackend()
+        let preClient = FatfishClient(backend: preBackend)
+        let preTask = Task {
+            await preClient.syncEnabledFeeders(using: SyntheticFatfishData.status)
+        }
+        preTask.cancel()
+        #expect(await preTask.value == 0)
+        #expect(await preBackend.rpcCalls.isEmpty)
+        #expect(await preBackend.runs.isEmpty)
+    }
+
+    @Test func multiSliceRpcSyncCapsAtMaxSyncSlices() async {
+        let backend = WarmSyncBackend(defaultReply: { id in
+            Data(#"{"id":\#(id),"ok":true,"result":{"stored":1,"complete":false}}"#.utf8)
+        })
+        let client = FatfishClient(backend: backend)
+        let stored = await client.syncEnabledFeeders(using: SyntheticFatfishData.status)
+        #expect(stored == FatfishClient.maxSyncSlices)
+        #expect(await backend.rpcCalls.count == FatfishClient.maxSyncSlices)
+        #expect(await backend.runs.isEmpty)
+    }
+
+    @Test func strictConsentGatingExcludesOffPausedAndNonSyncableFeeders() async {
+        let allDisabledOrPaused = JournalStatus(
+            captureEnabled: true,
+            continuity: .healthy,
+            sources: [
+                SourceStatus(feeder: .git, state: .live),
+                SourceStatus(feeder: .window, state: .live),
+                SourceStatus(feeder: .note, state: .paused),
+                SourceStatus(feeder: .shell, state: .paused),
+                SourceStatus(feeder: .transcript, state: .off),
+                SourceStatus(feeder: .codex, state: .off),
+                SourceStatus(feeder: .cursor, state: .off),
+            ]
+        )
+        let noneBackend = WarmSyncBackend()
+        let noneClient = FatfishClient(backend: noneBackend)
+        #expect(await noneClient.syncEnabledFeeders(using: allDisabledOrPaused, feeders: Feeder.allCases) == 0)
+        #expect(await noneBackend.rpcCalls.isEmpty)
+        #expect(await noneBackend.runs.isEmpty)
+
+        // Only consented file feeders (and `.note` when requested and on) ever reach the wire.
+        let noteOnly = JournalStatus(
+            captureEnabled: true,
+            continuity: .healthy,
+            sources: [
+                SourceStatus(feeder: .note, state: .live),
+                SourceStatus(feeder: .shell, state: .paused),
+                SourceStatus(feeder: .transcript, state: .off),
+            ]
+        )
+        let noteBackend = WarmSyncBackend(replies: [
+            { id in Data(#"{"id":\#(id),"ok":true,"result":{"stored":2,"complete":true}}"#.utf8) }
+        ])
+        let noteClient = FatfishClient(backend: noteBackend)
+        #expect(await noteClient.syncEnabledFeeders(using: noteOnly, feeders: Feeder.syncableFeeders + [.note]) == 2)
+        #expect(await noteBackend.rpcCalls.map(\.feeders) == [["note"]])
+        #expect(await noteBackend.runs.isEmpty)
+    }
+
+    @Test func fallbackToLegacyFeedCommandsWhenRpcSyncReturnsUsageSkipsNote() async {
+        let backend = WarmSyncBackend(
+            replies: [
+                { id in Data(#"{"id":\#(id),"ok":false,"code":"usage","retryable":false}"#.utf8) }
+            ],
+            runResponses: [
+                "feed-transcripts": Data(
+                    """
+                    {"v":1,"line":1,"status":"ok","id":"t1"}
+                    {"v":1,"line":2,"status":"ok","id":"t2"}
+                    """.utf8)
+            ]
+        )
+        let client = FatfishClient(backend: backend)
+        let stored = await client.syncEnabledFeeders(
+            using: SyntheticFatfishData.status,
+            feeders: Feeder.syncableFeeders + [.note]
+        )
+        #expect(stored == 2)
+        #expect(await backend.rpcCalls.map(\.feeders) == [["transcript", "note"]])
+        #expect(await backend.runs == [["feed-transcripts", "--json"]])
+    }
+
+    @Test func midSyncBusyConsentOrLaterUsageReturnsStoredSoFarWithoutFallback() async {
+        // Slice 0 stores 5, slice 1 hits retryable .busy -> returns 5, 0 subprocesses.
+        let busyBackend = WarmSyncBackend(replies: [
+            { id in Data(#"{"id":\#(id),"ok":true,"result":{"stored":5,"complete":false}}"#.utf8) },
+            { id in Data(#"{"id":\#(id),"ok":false,"code":"journal_writer_already_open","retryable":true}"#.utf8) },
+        ])
+        #expect(await FatfishClient(backend: busyBackend).syncEnabledFeeders(using: SyntheticFatfishData.status) == 5)
+        #expect(await busyBackend.rpcCalls.count == 2)
+        #expect(await busyBackend.runs.isEmpty)
+
+        // Slice 0 stores 3, slice 1 hits consent refusal -> returns 3, 0 subprocesses.
+        let pausedBackend = WarmSyncBackend(replies: [
+            { id in Data(#"{"id":\#(id),"ok":true,"result":{"stored":3,"complete":false}}"#.utf8) },
+            { id in Data(#"{"id":\#(id),"ok":false,"code":"source_paused","retryable":false}"#.utf8) },
+        ])
+        #expect(await FatfishClient(backend: pausedBackend).syncEnabledFeeders(using: SyntheticFatfishData.status) == 3)
+        #expect(await pausedBackend.rpcCalls.count == 2)
+        #expect(await pausedBackend.runs.isEmpty)
+
+        // Slice 0 stores 2, slice 1 hits .usage -> returns 2 without falling back to legacy CLI.
+        let laterUsageBackend = WarmSyncBackend(replies: [
+            { id in Data(#"{"id":\#(id),"ok":true,"result":{"stored":2,"complete":false}}"#.utf8) },
+            { id in Data(#"{"id":\#(id),"ok":false,"code":"usage","retryable":false}"#.utf8) },
+        ])
+        #expect(await FatfishClient(backend: laterUsageBackend).syncEnabledFeeders(using: SyntheticFatfishData.status) == 2)
+        #expect(await laterUsageBackend.rpcCalls.count == 2)
+        #expect(await laterUsageBackend.runs.isEmpty)
     }
 }
