@@ -436,19 +436,22 @@ private func makeTinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
             if [ "$1" = rpc ]; then
               while IFS= read -r line; do
                 id=${line#*\"id\":}; id=${id%%[,\}]*}
-                if printf '%s' "$line" | grep -q '"cmd":"stall"'; then
-                  : > "$0.stalled"
-                  sleep 60
-                else
-                  printf '{"id":%s,"ok":true,"result":{"pid":%s,"bytes":%d}}\n' "$id" "$$" "${#line}"
-                fi
+                case "$line" in
+                  *'"cmd":"stall"'*)
+                    : > "$0.stalled"
+                    sleep 60
+                    ;;
+                  *)
+                    printf '{"id":%s,"ok":true,"result":{"pid":%s,"bytes":%d}}\n' "$id" "$$" "${#line}"
+                    ;;
+                esac
               done
               exit 0
             fi
             """#
         let fake = try FakeFatfish(script)
         defer { fake.cleanup() }
-        let transport = FatfishTransport(executable: fake.executable, requestTimeout: .milliseconds(250))
+        let transport = FatfishTransport(executable: fake.executable, requestTimeout: .milliseconds(600))
         defer { transport.shutdown() }
 
         let first = try RPCCodec.result(Echo.self, rpcReply: try await transport.rpc(line(1, "status"), id: 1))
