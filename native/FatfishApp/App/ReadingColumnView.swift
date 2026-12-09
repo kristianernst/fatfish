@@ -11,6 +11,7 @@ struct ReadingColumn: View {
     @Environment(\.isSnapshot) private var isSnapshot
     let highlightsItem: Bool
     let takeKeyboard: () -> Void
+    @State private var expandedDuplicateGroups: Set<String> = []
 
     var body: some View {
         // ZStack + Color.clear ensures ReadingColumn always claims its remaining horizontal width
@@ -32,6 +33,17 @@ struct ReadingColumn: View {
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
         .clipped()
+        .onChange(of: model.selection) { _, _ in
+            expandedDuplicateGroups.removeAll()
+        }
+        .onChange(of: model.itemSelection) { _, selectedID in
+            guard let selectedID, let moment = model.selected else { return }
+            for entry in ReadingEntry.grouped(moment.items) {
+                if entry.hiddenItems.contains(where: { $0.id == selectedID }) {
+                    expandedDuplicateGroups.insert(entry.id)
+                }
+            }
+        }
     }
 
     private func page(_ moment: Moment) -> some View {
@@ -75,13 +87,200 @@ struct ReadingColumn: View {
 
     @ViewBuilder
     private func itemList(_ moment: Moment) -> some View {
-        ForEach(moment.items) { item in
-            ItemEntry(item: item, highlighted: highlightsItem && item.id == model.itemSelection)
-                .onTapGesture {
-                    model.itemSelection = item.id
-                    takeKeyboard()
+        ForEach(ReadingEntry.grouped(moment.items)) { entry in
+            switch entry {
+            case .item(let item, let nearDuplicates):
+                VStack(alignment: .leading, spacing: 6) {
+                    ItemEntry(
+                        item: item,
+                        highlighted: highlightsItem && item.id == model.itemSelection,
+                        takeKeyboard: takeKeyboard
+                    )
+                    .onTapGesture {
+                        model.itemSelection = item.id
+                        takeKeyboard()
+                    }
+
+                    if !nearDuplicates.isEmpty {
+                        NearDuplicateDisclosure(
+                            duplicates: nearDuplicates,
+                            expanded: expandedBinding(for: entry.id),
+                            highlightsItem: highlightsItem,
+                            indented: true,
+                            takeKeyboard: takeKeyboard
+                        )
+                    }
                 }
+
+            case .detachedDuplicates(_, let duplicates):
+                NearDuplicateDisclosure(
+                    duplicates: duplicates,
+                    expanded: expandedBinding(for: entry.id),
+                    highlightsItem: highlightsItem,
+                    indented: false,
+                    takeKeyboard: takeKeyboard
+                )
+            }
         }
+    }
+
+    private func expandedBinding(for id: String) -> Binding<Bool> {
+        Binding(
+            get: { expandedDuplicateGroups.contains(id) },
+            set: { isExpanded in
+                if isExpanded {
+                    expandedDuplicateGroups.insert(id)
+                } else {
+                    expandedDuplicateGroups.remove(id)
+                }
+            }
+        )
+    }
+}
+
+/// Groups a moment's items so visual near-duplicates (`nearDuplicateOf != nil`) collapse calmly
+/// beneath their canonical item (or a quiet standalone disclosure pill when their target lives in
+/// an earlier moment) without ever leaving a moment blank.
+enum ReadingEntry: Identifiable {
+    case item(MomentItem, nearDuplicates: [MomentItem])
+    case detachedDuplicates(id: String, items: [MomentItem])
+
+    var id: String {
+        switch self {
+        case .item(let item, _): item.id
+        case .detachedDuplicates(let id, _): "dup-\(id)"
+        }
+    }
+
+    var hiddenItems: [MomentItem] {
+        switch self {
+        case .item(_, let nearDuplicates): nearDuplicates
+        case .detachedDuplicates(_, let items): items
+        }
+    }
+
+    static func grouped(_ items: [MomentItem]) -> [ReadingEntry] {
+        guard items.contains(where: { $0.nearDuplicateOf != nil }) else {
+            return items.map { .item($0, nearDuplicates: []) }
+        }
+        let byID = Dictionary(items.map { ($0.id, $0) }) { first, _ in first }
+
+        func inMomentAnchor(for item: MomentItem) -> MomentItem.ID? {
+            var visited: Set<MomentItem.ID> = [item.id]
+            var nextID = item.nearDuplicateOf
+            var resolved: MomentItem.ID?
+            while let target = nextID, let parent = byID[target], visited.insert(target).inserted {
+                resolved = target
+                nextID = parent.nearDuplicateOf
+            }
+            return resolved
+        }
+
+        // If every item in this moment is a near-duplicate without an in-moment non-duplicate root,
+        // keep the newest item visible so selecting the moment never shows a blank reading column.
+        let hasPrimary = items.contains { $0.nearDuplicateOf == nil }
+        if !hasPrimary, let first = items.first {
+            return [.item(first, nearDuplicates: Array(items.dropFirst()))]
+        }
+
+        var attached: [MomentItem.ID: [MomentItem]] = [:]
+        var attachedIDs: Set<MomentItem.ID> = []
+        var detachedByTarget: [String: [MomentItem]] = [:]
+
+        for item in items where item.nearDuplicateOf != nil {
+            if let anchor = inMomentAnchor(for: item), anchor != item.id {
+                attached[anchor, default: []].append(item)
+                attachedIDs.insert(item.id)
+            } else if let target = item.nearDuplicateOf {
+                detachedByTarget[target, default: []].append(item)
+            }
+        }
+
+        var emittedDetachedTargets: Set<String> = []
+        var entries: [ReadingEntry] = []
+        entries.reserveCapacity(items.count)
+
+        for item in items {
+            if attachedIDs.contains(item.id) { continue }
+            if let target = item.nearDuplicateOf, detachedByTarget[target] != nil {
+                if emittedDetachedTargets.insert(target).inserted, let group = detachedByTarget[target] {
+                    entries.append(.detachedDuplicates(id: target, items: group))
+                }
+                continue
+            }
+            entries.append(.item(item, nearDuplicates: attached[item.id] ?? []))
+        }
+        return entries
+    }
+}
+
+private struct NearDuplicateDisclosure: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pillHovered = false
+
+    let duplicates: [MomentItem]
+    @Binding var expanded: Bool
+    let highlightsItem: Bool
+    let indented: Bool
+    let takeKeyboard: () -> Void
+
+    private var label: String {
+        duplicates.count == 1 ? "1 similar capture" : "\(duplicates.count) similar captures"
+    }
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(reduceMotion ? Motion.reduced : Motion.quick) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "square.on.square")
+                        .font(.metaIcon)
+                        .accessibilityHidden(true)
+                    Text(label)
+                        .font(.compactControl)
+                    Image(systemName: "chevron.right")
+                        .font(.badge)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .accessibilityHidden(true)
+                }
+                .foregroundStyle(pillHovered || expanded ? palette.ink.color : palette.ink2.color)
+                .padding(.horizontal, 10)
+                .frame(height: Metric.compactControlHeight)
+                .background(pillHovered ? palette.selection.color : palette.quietFill, in: .capsule)
+                .contentShape(.capsule)
+            }
+            .buttonStyle(.plain)
+            .onHover { pillHovered = $0 }
+            .accessibilityLabel(expanded ? "Hide \(label)" : "Show \(label)")
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(duplicates) { duplicate in
+                        ItemEntry(
+                            item: duplicate,
+                            highlighted: highlightsItem && duplicate.id == model.itemSelection,
+                            takeKeyboard: takeKeyboard
+                        )
+                        .onTapGesture {
+                            model.itemSelection = duplicate.id
+                            takeKeyboard()
+                        }
+                    }
+                }
+                .padding(6)
+                .background(palette.surface.color, in: .rect(cornerRadius: Metric.groupRadius, style: .continuous))
+                .transition(.opacity)
+            }
+        }
+        .padding(.leading, indented ? Metric.entryIndent + Metric.rowInset : Metric.rowInset)
     }
 }
 
@@ -92,8 +291,16 @@ private struct ItemEntry: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: MomentItem
     let highlighted: Bool
+    let takeKeyboard: () -> Void
     @State private var rowHovered = false
     @State private var pictureHovered = false
+
+    private func openLightbox() {
+        model.itemSelection = item.id
+        takeKeyboard()
+        model.inspect(nil)
+        model.openLightbox(for: item)
+    }
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
@@ -103,34 +310,24 @@ private struct ItemEntry: View {
                 ItemIcon(item: item).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 3.5 }
                 Text(item.title).font(.entryTitle).foregroundStyle(palette.ink.color).lineLimit(2)
                 Spacer(minLength: 12)
+                if item.hasImage, model.media.missingPictures.contains(item.id) {
+                    Button(action: openLightbox) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.metaIcon)
+                            .foregroundStyle(rowHovered ? palette.ink.color : palette.ink3.color)
+                            .frame(width: 20, height: 20)
+                            .background(rowHovered ? palette.quietFill : .clear, in: .circle)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open in lightbox (Space)")
+                    .accessibilityLabel("Open \(item.title) in lightbox")
+                }
                 Text(model.clock.time(item.capturedAt)).font(.rowTime).foregroundStyle(palette.ink3.color)
             }
             // What the item holds sits under its title, clear of the icon column.
             VStack(alignment: .leading, spacing: 6) {
                 if item.hasImage && !model.media.missingPictures.contains(item.id) {
-                    AppshotFrame(item: item, picture: model.pictures[item.id])
-                        .frame(maxWidth: Metric.pictureWidth, alignment: .leading)
-                        .padding(.vertical, 4)
-                        .task(id: item.id) { await model.ensurePicture(for: item) }
-                        .onHover { pictureHovered = $0 }
-                        .overlay(alignment: .topTrailing) {
-                            // Says the picture opens large; the frame itself is the button.
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.badge)
-                                .foregroundStyle(palette.ink.color)
-                                .frame(width: 22, height: 22)
-                                .background(palette.elevated.color.opacity(0.92), in: .circle)
-                                .padding(8)
-                                .opacity(pictureHovered ? 1 : 0)
-                                .animation(reduceMotion ? nil : Motion.quick, value: pictureHovered)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                        }
-                        .onTapGesture { model.inspect(item) }
-                        .help("Open large (Space)")
-                        .accessibilityAddTraits(.isButton)
-                        .accessibilityLabel("Picture of \(item.title)")
-                        .accessibilityAction { model.inspect(item) }
+                    pictureThumbnail(palette: palette)
                 }
                 if !item.body.isEmpty {
                     Text(item.body)
@@ -158,7 +355,43 @@ private struct ItemEntry: View {
         .background(fill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
         .contentShape(.rect)
         .onHover { rowHovered = $0 }
-        .accessibilityAction(named: "Open large") { model.inspect(item) }
+        .accessibilityAction(named: item.hasImage ? "Open in lightbox" : "Open large") {
+            if item.hasImage {
+                openLightbox()
+            } else {
+                model.inspect(item)
+            }
+        }
+    }
+
+    private func pictureThumbnail(palette: AppPalette) -> some View {
+        let showExpand = pictureHovered || rowHovered
+        return AppshotFrame(item: item, picture: model.pictures[item.id])
+            .frame(maxWidth: Metric.pictureWidth, alignment: .leading)
+            .padding(.vertical, 4)
+            .task(id: item.id) { await model.ensurePicture(for: item) }
+            .onHover { pictureHovered = $0 }
+            .overlay(alignment: .topTrailing) {
+                // Says the picture opens in the Lightbox; both the frame and affordance open it.
+                Button(action: openLightbox) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.badge)
+                        .foregroundStyle(palette.ink.color)
+                        .frame(width: 22, height: 22)
+                        .background(palette.elevated.color.opacity(0.92), in: .circle)
+                }
+                .buttonStyle(.plain)
+                .padding(8)
+                .opacity(showExpand ? 1 : 0)
+                .animation(reduceMotion ? nil : Motion.quick, value: showExpand)
+                .help("Open in lightbox (Space)")
+                .accessibilityHidden(true)
+            }
+            .onTapGesture(perform: openLightbox)
+            .help("Open in lightbox (Space)")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("Picture of \(item.title)")
+            .accessibilityAction { openLightbox() }
     }
 }
 

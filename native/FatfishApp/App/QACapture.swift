@@ -64,6 +64,134 @@ enum QACapture {
         }
         model.sheet = nil
 
+        // Verify Pictures scope filter, single-row ScopeBar fit inside timeline rail, and wide-window scroll width.
+        model.query = ""
+        model.scope = .pictures
+        // Let TimelineWindowView's `.task(id:)` observe the scope change before refreshing so its
+        // concurrent task cannot supersede this refreshGeneration mid-flight.
+        await Task.yield()
+        await model.refreshTimeline()
+        window.layoutIfNeeded()
+        guard model.isFiltered, !model.sections.isEmpty else {
+            print("QA FAIL: Pictures scope returned empty synthetic timeline")
+            return 1
+        }
+        let pictureItems = model.moments.flatMap(\.items)
+        guard !pictureItems.isEmpty, pictureItems.allSatisfy(\.hasImage) else {
+            print("QA FAIL: Pictures scope included items without hasImage == true: \(pictureItems.map { "\($0.id):\($0.hasImage)" })")
+            return 1
+        }
+        let scopeHost = NSHostingView(rootView: ScopeBar().environment(model))
+        let scopeFit = scopeHost.fittingSize
+        guard scopeFit.width <= Metric.timelineWidth else {
+            print("QA FAIL: ScopeBar width \(scopeFit.width) overflows timeline rail width \(Metric.timelineWidth)")
+            return 1
+        }
+        guard scopeFit.height <= Metric.compactControlHeight + 16 else {
+            print("QA FAIL: ScopeBar height \(scopeFit.height) wrapped awkwardly onto multiple lines")
+            return 1
+        }
+        window.setContentSize(wideSize)
+        window.layoutIfNeeded()
+        if let root = window.contentView {
+            let maxScrollWidth = scrollViews(in: root).map(\.frame.width).max() ?? 0
+            let expectedReadingWidth = wideSize.width - Metric.timelineWidth
+            guard maxScrollWidth >= expectedReadingWidth - 4 else {
+                print("QA FAIL: Pictures reading NSScrollView width \(maxScrollWidth) < expected \(expectedReadingWidth)")
+                return 1
+            }
+        }
+        window.setContentSize(Metric.window)
+        window.layoutIfNeeded()
+
+        // Verify ReadingColumn near-duplicate grouping collapses duplicates without blanking a moment.
+        let sampleBase = MomentItem(
+            id: "qa-base", kind: .appshot, app: AppIdentity(name: "Design"), title: "Base",
+            capturedAt: SyntheticFatfishData.now, hasImage: true)
+        let sampleDup1 = MomentItem(
+            id: "qa-dup-1", kind: .appshot, app: AppIdentity(name: "Design"), title: "Dup 1",
+            capturedAt: SyntheticFatfishData.now.addingTimeInterval(5), hasImage: true, nearDuplicateOf: "qa-base")
+        let sampleDup2 = MomentItem(
+            id: "qa-dup-2", kind: .appshot, app: AppIdentity(name: "Design"), title: "Dup 2",
+            capturedAt: SyntheticFatfishData.now.addingTimeInterval(10), hasImage: true, nearDuplicateOf: "qa-dup-1")
+        let groupedWithRoot = ReadingEntry.grouped([sampleDup2, sampleDup1, sampleBase])
+        guard groupedWithRoot.count == 1, groupedWithRoot[0].hiddenItems.count == 2 else {
+            print("QA FAIL: near-duplicate grouping failed to collapse duplicates under canonical item")
+            return 1
+        }
+        let groupedAllDups = ReadingEntry.grouped([sampleDup2, sampleDup1])
+        guard groupedAllDups.count == 1, groupedAllDups[0].hiddenItems.count == 1 else {
+            print("QA FAIL: all-near-duplicate moment must keep lead item visible and collapse remaining duplicates")
+            return 1
+        }
+
+        // Verify Lightbox state, separated text groups, similar hits, zoom math, and zero-overlap layout metrics.
+        await Snapshot.openSyntheticLightbox(model: model, itemID: "i3", scheme: .dark)
+        guard model.lightboxItem?.id == "i3", model.lightboxPicture != nil else {
+            print("QA FAIL: Lightbox failed to open synthetic item i3 with decoded picture")
+            return 1
+        }
+        let lightboxSections = LightboxTextSections.split(model.lightboxText ?? "")
+        guard !lightboxSections.fromApp.isEmpty, !lightboxSections.fromPicture.isEmpty else {
+            print("QA FAIL: Lightbox failed to split From the app and Seen in the picture groups for i3")
+            return 1
+        }
+        guard model.lightboxSimilar.map(\.item.id) == ["i11", "i4"] else {
+            print("QA FAIL: Lightbox similar strip expected [i11, i4], got \(model.lightboxSimilar.map(\.item.id))")
+            return 1
+        }
+        for windowSize in [Metric.minWindow, Metric.window, CGSize(width: 1440, height: 900)] {
+            let contentArea = CGSize(width: windowSize.width, height: windowSize.height - Metric.toolbarHeight)
+            let layout = LightboxLayout.metrics(for: contentArea)
+            guard layout.leftPaneWidth >= 460,
+                layout.rightPaneWidth >= LightboxLayout.minRightPaneWidth,
+                abs((layout.leftPaneWidth + layout.rightPaneWidth) - layout.cardWidth) < 0.5,
+                layout.cardWidth <= contentArea.width - LightboxLayout.outerPadding * 2 + 0.5,
+                layout.cardHeight <= contentArea.height - LightboxLayout.outerPadding * 2 + 0.5
+            else {
+                print("QA FAIL: Lightbox layout metrics invalid for \(windowSize): \(layout)")
+                return 1
+            }
+            window.setContentSize(windowSize)
+            window.layoutIfNeeded()
+        }
+        let converted = ZoomableImageView.swiftUIRect(
+            fromVisionBox: CGRect(x: 0.1, y: 0.2, width: 0.3, height: 0.1),
+            in: CGSize(width: 1000, height: 500))
+        guard abs(converted.minX - 100) < 0.5, abs(converted.minY - 350) < 0.5,
+            abs(converted.width - 300) < 0.5, abs(converted.height - 50) < 0.5
+        else {
+            print("QA FAIL: Vision-to-SwiftUI highlight box conversion mismatch: \(converted)")
+            return 1
+        }
+        let fittedAtOne = ZoomableImageView.fittedImageSize(aspectRatio: 16.0 / 10.0, in: CGSize(width: 680, height: 520))
+        let clampedAtOne = ZoomableImageView.clampedOffset(
+            CGSize(width: 120, height: -80),
+            scale: 1.0,
+            fittedSize: fittedAtOne,
+            viewportSize: CGSize(width: 680, height: 520))
+        guard clampedAtOne == .zero,
+            ZoomableImageView.clampZoom(0.2) == ZoomableImageView.minZoom,
+            ZoomableImageView.clampZoom(12.0) == ZoomableImageView.maxZoom
+        else {
+            print("QA FAIL: ZoomableImageView zoom clamping invariants failed")
+            return 1
+        }
+        model.closeLightbox()
+        guard model.lightboxItem == nil, model.lightboxPicture == nil, model.lightboxSimilar.isEmpty else {
+            print("QA FAIL: closeLightbox did not clear lightbox state")
+            return 1
+        }
+        model.clearSearch()
+        await Task.yield()
+        await model.refreshTimeline()
+        window.setContentSize(Metric.window)
+        window.layoutIfNeeded()
+        // Close the live NSWindow before offscreen plate rendering so TimelineWindowView's `.task(id:)`
+        // cannot race with synthetic `before` state mutations during `Snapshot.render`.
+        window.contentViewController = nil
+        window.close()
+
         // 2. Render every critical layout at real window dimensions for visual QA inspection.
         let nextRelease = ReleaseUpdate(version: AppVersion(major: 0, minor: 2, patch: 5)!)
         let minSetup = AnyView(FirstRunSetupView().frame(width: Metric.minWindow.width, height: Metric.minWindow.height))
@@ -128,6 +256,44 @@ enum QACapture {
                 model.setupStep = nil
                 model.settingsTab = .sources
             }
+            + both("14-pictures-scope-1080x720", size: Metric.window, view: AnyView(WindowStandIn(size: Metric.window))) {
+                model.closeLightbox()
+                model.query = ""
+                model.scope = .pictures
+                await model.refreshTimeline()
+            }
+            + both("15-pictures-empty-1080x720", size: Metric.window, view: AnyView(WindowStandIn(size: Metric.window))) {
+                model.closeLightbox()
+                model.query = ""
+                model.scope = .pictures
+                model.setSyntheticEmptyTimeline()
+            }
+            + [
+                Snapshot.RenderCase(name: "16-lightbox-1080x720-dark", scheme: .dark, expectedSize: Metric.window, view: AnyView(WindowStandIn(size: Metric.window))) {
+                    model.query = ""
+                    model.scope = .pictures
+                    await model.refreshTimeline()
+                    await Snapshot.openSyntheticLightbox(model: model, itemID: "i3", scheme: .dark)
+                },
+                Snapshot.RenderCase(name: "16-lightbox-1080x720-light", scheme: .light, expectedSize: Metric.window, view: AnyView(WindowStandIn(size: Metric.window))) {
+                    model.query = ""
+                    model.scope = .pictures
+                    await model.refreshTimeline()
+                    await Snapshot.openSyntheticLightbox(model: model, itemID: "i3", scheme: .light)
+                },
+                Snapshot.RenderCase(name: "17-lightbox-820x520-dark", scheme: .dark, expectedSize: Metric.minWindow, view: AnyView(WindowStandIn(size: Metric.minWindow))) {
+                    model.query = ""
+                    model.scope = .pictures
+                    await model.refreshTimeline()
+                    await Snapshot.openSyntheticLightbox(model: model, itemID: "i3", scheme: .dark)
+                },
+                Snapshot.RenderCase(name: "17-lightbox-820x520-light", scheme: .light, expectedSize: Metric.minWindow, view: AnyView(WindowStandIn(size: Metric.minWindow))) {
+                    model.query = ""
+                    model.scope = .pictures
+                    await model.refreshTimeline()
+                    await Snapshot.openSyntheticLightbox(model: model, itemID: "i3", scheme: .light)
+                },
+            ]
 
         let status = await Snapshot.render(cases: cases, model: model, to: directory, okPrefix: "QA OK ", failPrefix: "QA FAIL: ")
         if status == 0 {
