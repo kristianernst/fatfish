@@ -514,29 +514,35 @@ extension OnboardModel {
         let capturedPNG = captured.png
         let baseFrame = frame
         state.task?.cancel()
+        let capturedState = state
         state.task = Task { [weak self] in
             var outcome = await Self.recognizeKeyframeOCR(pngData: capturedPNG)
             guard let self else {
-                if var png = outcome.png { Self.scrubLocalData(&png) }
+                if var png = outcome.png {
+                    outcome.png = nil
+                    Self.scrubLocalData(&png)
+                }
                 return
             }
-            let ocrState = self.keyframeOCRState()
             defer {
-                if ocrState.activeTaskID == taskID {
-                    ocrState.task = nil
+                if capturedState.activeTaskID == taskID {
+                    capturedState.task = nil
                 }
             }
 
             @MainActor func dropAndRelease() {
-                if var png = outcome.png { Self.scrubLocalData(&png) }
-                outcome.png = nil
-                if ocrState.activeTaskID == taskID {
+                if var png = outcome.png {
+                    outcome.png = nil
+                    Self.scrubLocalData(&png)
+                }
+                if capturedState.activeTaskID == taskID, self.keyframeOCRState() === capturedState {
                     self.frameSendCompleted(generation: generation)
                 }
             }
 
             guard !Task.isCancelled,
-                ocrState.activeTaskID == taskID,
+                capturedState.activeTaskID == taskID,
+                self.keyframeOCRState() === capturedState,
                 self.isKeyframeGateStillOpen(generation: generation, frameTsMs: baseFrame.tsMs, frame: baseFrame)
             else {
                 dropAndRelease()
@@ -551,7 +557,8 @@ extension OnboardModel {
 
             guard privacyOpen,
                 !Task.isCancelled,
-                ocrState.activeTaskID == taskID,
+                capturedState.activeTaskID == taskID,
+                self.keyframeOCRState() === capturedState,
                 self.isKeyframeGateStillOpen(generation: generation, frameTsMs: baseFrame.tsMs, frame: baseFrame)
             else {
                 dropAndRelease()
@@ -664,7 +671,10 @@ extension OnboardModel {
         // Security Invariant #2: Vision OCR and stripped PNG encoding read the exact same
         // canonical RedactedBitmap pixels, which are zeroized in place via memset_s on exit.
         let result = await VisionOCR.recognizeAsync(bitmap: bitmap, timeout: VisionOCR.defaultTimeout)
-        let encodedPNG = StrippedPNGEncoder.png(bitmap)?.data
+        guard let encodedPNG = StrippedPNGEncoder.png(bitmap)?.data else {
+            // Never pair OCR text with non-canonical bytes if stripped PNG encoding fails.
+            return KeyframeOCROutcome(png: nil, ocrText: nil)
+        }
         let ocrText: String? = if result.status == .ok {
             formatOCRText(result.lines, maxUTF8Bytes: maxKeyframeOCRUTF8Bytes)
         } else {

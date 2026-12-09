@@ -2199,3 +2199,72 @@ None.
     let err = commit_to_journal(&mut engine, &root, store, CommitOptions::default()).unwrap_err();
     assert_eq!(err, "secret_detected");
 }
+
+#[test]
+fn onboard_recorder_drops_wrapped_secret_separated_by_filtered_junk_or_ax_line() {
+    let home = ScratchHome::new("onboard-ocr-postfilter");
+    let clock = Rc::new(ManualClock::new(1_791_446_500_000_000_000));
+    Engine::init(&home.paths, clock.clone(), Duration::ZERO).unwrap();
+    let key = crate::engine::read_key_bytes(&home.paths).unwrap();
+    let root = onboard_root(&home.paths).unwrap();
+    let uuid = random_uuid().unwrap();
+    let store = HotStore::create(
+        &root,
+        &key,
+        &HotMeta {
+            session_uuid: uuid,
+            slug: "ocr-postfilter".to_owned(),
+            mode: "walkthrough".to_owned(),
+            status: "active".to_owned(),
+            created_at_ms: 1_791_446_500_000,
+            hold_until_ms: None,
+            repo_root: "/workspace/checkout".to_owned(),
+            initial_guess_json: "{}".to_owned(),
+            draft_brief_md: String::new(),
+            stopped_at_ms: None,
+        },
+    )
+    .unwrap();
+    let (_, png1) = make_small_png(128, 96, 33);
+    let (_, png2) = make_small_png(128, 96, 99);
+    let b1 = base64_encode(&png1);
+    let b2 = base64_encode(&png2);
+    let stream = [
+        // Junk middle line removed by OCR filter leaves wrapped secret halves adjacent.
+        json!({
+            "type": "frame",
+            "ts_ms": 1_791_446_501_000i64,
+            "trigger": "click",
+            "app": "Terminal",
+            "bundle": "com.apple.Terminal",
+            "window_title": "clean-shell",
+            "png_b64": b1,
+            "ocr_text": "sk-proj-AbCdEf\nD B <>\nGhIjKlMnOpQrStUvWx012345",
+            "force_keep": true,
+        }),
+        // AX-covered middle line removed by OCR dedup leaves wrapped secret halves adjacent.
+        json!({
+            "type": "frame",
+            "ts_ms": 1_791_446_502_000i64,
+            "trigger": "click",
+            "app": "Cursor",
+            "bundle": "com.todesktop.230313mzl4w4u92",
+            "window_title": "clean.rs",
+            "png_b64": b2,
+            "ax_diff": "Quarterly budget review sidebar",
+            "ocr_text": "sk-proj-AbCdEf\nQuarterly budget review sidebar\nGhIjKlMnOpQrStUvWx012345",
+            "force_keep": true,
+        }),
+    ];
+    let ndjson = stream
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let mut rec = PipeRecorder::new(&store, 0);
+    let stats = rec.run_stream(Cursor::new(ndjson.as_bytes())).unwrap();
+    assert_eq!(stats.secret_drops, 2);
+    assert_eq!(stats.frames_accepted, 0);
+    assert!(store.frames(None, 0).unwrap().is_empty());
+}

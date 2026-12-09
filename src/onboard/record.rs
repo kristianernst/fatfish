@@ -630,11 +630,17 @@ impl<'a> PipeRecorder<'a> {
             None
         };
         let ax_diff = Zeroizing::new(if let Some(ocr) = folded_ocr {
+            if crate::appshot::ocr::scan_text_for_secrets(&ocr).is_err() {
+                self.stats.secret_drops += 1;
+                return Ok(());
+            }
             crate::appshot::combine_ax_and_ocr(&msg.ax_diff, Some(ocr.as_str()))
         } else {
             std::mem::take(&mut msg.ax_diff)
         });
-        if contains_secret_anywhere(&[&ax_diff]) {
+        if contains_secret_anywhere(&[&ax_diff])
+            || crate::appshot::ocr::scan_text_for_secrets(&ax_diff).is_err()
+        {
             self.stats.secret_drops += 1;
             return Ok(());
         }
