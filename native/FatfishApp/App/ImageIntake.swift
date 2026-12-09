@@ -133,13 +133,17 @@ enum ImageIntake {
     }
 
     /// Returns `true` when `pasteboard` carries an image file URL or image data (and not a
-    /// non-image file URL or spreadsheet tabular text, so normal text paste stays untouched).
+    /// non-image file URL, spreadsheet tabular text, or plain text paired with a rendered image,
+    /// so normal text `⌘V` paste stays untouched).
     static func pasteboardHasImage(_ pasteboard: NSPasteboard = .general) -> Bool {
         if let fileURLs = pasteboardFileURLs(from: pasteboard), !fileURLs.isEmpty {
             return fileURLs.contains(where: isSupportedImageFileURL)
         }
         guard let types = pasteboard.types, !types.isEmpty else { return false }
         if types.contains(.tabularText) { return false }
+        if let text = pasteboard.string(forType: .string), !text.allSatisfy(\.isWhitespace) {
+            return false
+        }
         return preferredImageDataTypes.contains { type in
             types.contains(NSPasteboard.PasteboardType(type.identifier))
         }
@@ -157,6 +161,9 @@ enum ImageIntake {
         }
         guard let types = pasteboard.types, !types.isEmpty else { return nil }
         if types.contains(.tabularText) { return nil }
+        if let text = pasteboard.string(forType: .string), !text.allSatisfy(\.isWhitespace) {
+            return nil
+        }
         for type in preferredImageDataTypes {
             let pbType = NSPasteboard.PasteboardType(type.identifier)
             guard types.contains(pbType), let data = pasteboard.data(forType: pbType), !data.isEmpty else {
@@ -230,6 +237,10 @@ enum ImageIntake {
         let outcome = await model.saveImageNote(payload: payload)
         if outcome.isStored {
             attachment.scrub()
+            return outcome
+        }
+        if outcome == .emptyWindow {
+            return .failed("Add a short caption to save this picture")
         }
         return outcome
     }

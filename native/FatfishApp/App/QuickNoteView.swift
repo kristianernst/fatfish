@@ -27,7 +27,8 @@ struct QuickNoteView: View {
         let palette = AppPalette.of(scheme, contrast: contrast)
         let field = RoundedRectangle(cornerRadius: Metric.rowRadius, style: .continuous)
         let hasText = !text.allSatisfy(\.isWhitespace)
-        let canSave = hasText || attachment != nil
+        let attachmentNeedsCaption = attachment.map { $0.normalized.ocr.lines.isEmpty } ?? false
+        let canSave = hasText || (attachment != nil && !attachmentNeedsCaption)
         let feedback = refusal ?? voice.notice
 
         VStack(alignment: .leading, spacing: 12) {
@@ -125,7 +126,11 @@ struct QuickNoteView: View {
     }
 
     private func editorSurface(palette: AppPalette, field: RoundedRectangle) -> some View {
-        let placeholder = attachment == nil ? "Write…" : "Add a caption…"
+        let placeholder: String = if let attachment {
+            attachment.normalized.ocr.lines.isEmpty ? "Add a caption to save this picture…" : "Add a caption…"
+        } else {
+            "Write…"
+        }
         return Group {
             if isSnapshot {
                 Text(text.isEmpty ? placeholder : text)
@@ -278,7 +283,7 @@ struct QuickNoteView: View {
         panel.canChooseFiles = true
         panel.resolvesAliases = false
         panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
+            guard model.sheet == .note, !isSaving, response == .OK, let url = panel.url else { return }
             let name = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
             beginImageScan(from: .fileURL(url, displayName: name.isEmpty ? "Image" : name))
         }
@@ -498,6 +503,7 @@ private struct NoteTextEditor: NSViewRepresentable {
             .foregroundColor: inkColor,
         ]
         if textView.string != text, !textView.hasMarkedText() {
+            textView.undoManager?.removeAllActions()
             textView.string = text
             let end = (text as NSString).length
             textView.setSelectedRange(NSRange(location: end, length: 0))
