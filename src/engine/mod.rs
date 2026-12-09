@@ -1011,13 +1011,17 @@ impl Engine {
     ) -> Result<(AppshotStore, Option<String>), Error> {
         let stored = self.store_appshot(appshot, fallback_text)?;
         let near_dup = match (&stored, appshot.tiled_dhash) {
-            (AppshotStore::Paired(id), Some(dhash)) => self.journal.find_nearest_prior_dhash(
-                &agents(),
-                &dhash,
-                NEAR_DUPLICATE_DISTANCE,
-                CAPTURE_NEAR_DUP_WINDOW_SECS,
-                Some(id),
-            )?,
+            (AppshotStore::Paired(id), Some(dhash)) => self
+                .journal
+                .find_nearest_prior_dhash(
+                    &agents(),
+                    &dhash,
+                    NEAR_DUPLICATE_DISTANCE,
+                    CAPTURE_NEAR_DUP_WINDOW_SECS,
+                    Some(id),
+                )
+                .ok()
+                .flatten(),
             _ => None,
         };
         Ok((stored, near_dup))
