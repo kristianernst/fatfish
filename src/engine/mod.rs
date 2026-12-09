@@ -327,6 +327,11 @@ fn ingest_diag(line: usize, error: &Error) {
     tests::record_ingest_diag(line, kind);
 }
 
+enum AdmittedPlan {
+    Done(Status),
+    Write { now_ns: u64, sub_id: SubmissionId },
+}
+
 impl Engine {
     /// Creates the key and the journal when neither exists. Otherwise it only
     /// finishes interrupted writes (WAL recovery) and checks: a working setup is
@@ -458,21 +463,73 @@ impl Engine {
         if input.len() > MAX_INPUT_BYTES || lines.len() > MAX_LINES {
             return Err(Error::of("batch_too_large"));
         }
-        let (mut statuses, mut failed, mut batch) = (Vec::new(), None, false);
+        self.ingest_batch(lines.into_iter().map(Line::parse), input.len() as u64)
+    }
+
+    /// One result per pre-validated `Line`, in order. Enforces the same 500-line /
+    /// 8 MiB batch cap, single consent read, lazy write transaction, and per-line
+    /// savepoint rollback semantics as [`Self::ingest`] without a JSON round-trip.
+    pub fn ingest_lines(&mut self, lines: Vec<Line>) -> Result<Vec<Status>, Error> {
+        let incoming = lines
+            .iter()
+            .map(|line| line.approx_bytes() as u64)
+            .fold(0u64, u64::saturating_add);
+        if lines.len() > MAX_LINES || incoming > MAX_INPUT_BYTES as u64 {
+            return Err(Error::of("batch_too_large"));
+        }
+        self.ingest_batch(
+            lines.into_iter().map(|line| Ok(Ingested::Item(line))),
+            incoming,
+        )
+    }
+
+    fn ingest_batch<I>(&mut self, items: I, incoming_bytes: u64) -> Result<Vec<Status>, Error>
+    where
+        I: IntoIterator<Item = Result<Ingested, Reject>>,
+    {
+        let mut read_tx = false;
+        let result = self.ingest_batch_inner(items, incoming_bytes, &mut read_tx);
+        if read_tx {
+            let _ = self.journal.db().execute("ROLLBACK", &[]);
+        }
+        result
+    }
+
+    fn ingest_batch_inner<I>(
+        &mut self,
+        items: I,
+        incoming_bytes: u64,
+        read_tx: &mut bool,
+    ) -> Result<Vec<Status>, Error>
+    where
+        I: IntoIterator<Item = Result<Ingested, Reject>>,
+    {
+        let iter = items.into_iter();
+        let mut statuses = Vec::with_capacity(iter.size_hint().0);
+        let (mut failed, mut batch) = (None, false);
         let mut consent: Option<consent::Book> = None;
-        for (index, raw) in lines.into_iter().enumerate() {
+        let workspace = agents();
+        let mut cached_src: Option<(Feeder, SourceId)> = None;
+        for (index, item) in iter.enumerate() {
             let line_no = index + 1;
-            let line = match Line::parse(raw) {
-                Ok(line) => line,
+            let item = match item {
+                Ok(item) => item,
                 Err(code) => {
                     statuses.push(Status::Rejected(code));
                     continue;
                 }
             };
-            let feeder = match &line {
+            let feeder = match &item {
                 Ingested::Item(line) => line.feeder,
                 Ingested::Gap(feeder) => *feeder,
             };
+            // Hold one read-only DEFERRED transaction across consent + duplicate probes
+            // so 100%-duplicate batches acquire a single WAL read-mark instead of one
+            // per item, while still performing zero WAL writes or fsyncs.
+            if !batch && !*read_tx && !self.journal.batch_open() {
+                self.journal.db().execute("BEGIN DEFERRED", &[])?;
+                *read_tx = true;
+            }
             // One consent read covers the batch: Engine holds the exclusive writer lock
             // and ingest never mutates source_consent.
             let book = match &consent {
@@ -483,19 +540,46 @@ impl Engine {
                 statuses.push(Status::Refused { feeder, hold });
                 continue;
             }
-            // Opened by the first line to store, so a call of only refused lines
-            // never touches the journal.
-            if !batch {
-                self.journal.begin_batch(input.len() as u64)?;
-                batch = true;
-            }
-            let stored = match line {
-                Ingested::Item(line) => self.store_admitted(&line),
-                Ingested::Gap(feeder) => self
-                    .journal
-                    .record_feeder_gap(feeder)
-                    .map(|()| Status::Gap)
-                    .map_err(Error::from),
+            // Check captured time bounds and existing refs before lazily opening a write
+            // transaction, so refused, out-of-window, or 100%-duplicate batches execute
+            // zero SQLite write transactions and zero WAL fsyncs.
+            let stored = match item {
+                Ingested::Item(line) => {
+                    let src = match &cached_src {
+                        Some((cached_feeder, src)) if *cached_feeder == line.feeder => src,
+                        _ => &cached_src.insert((line.feeder, source(line.feeder))).1,
+                    };
+                    match self.check_existing_admitted_in(&line, &workspace, src) {
+                        Ok(AdmittedPlan::Done(status)) => Ok(status),
+                        Ok(AdmittedPlan::Write { now_ns, sub_id }) => {
+                            if !batch {
+                                if *read_tx {
+                                    self.journal.db().execute("ROLLBACK", &[])?;
+                                    *read_tx = false;
+                                }
+                                self.journal.begin_batch(incoming_bytes)?;
+                                batch = true;
+                            }
+                            self.store_prepared(&line, &workspace, src, now_ns, sub_id)
+                        }
+                        Err(error) if !batch => return Err(error),
+                        Err(error) => Err(error),
+                    }
+                }
+                Ingested::Gap(feeder) => {
+                    if !batch {
+                        if *read_tx {
+                            self.journal.db().execute("ROLLBACK", &[])?;
+                            *read_tx = false;
+                        }
+                        self.journal.begin_batch(incoming_bytes)?;
+                        batch = true;
+                    }
+                    self.journal
+                        .record_feeder_gap(feeder)
+                        .map(|()| Status::Gap)
+                        .map_err(Error::from)
+                }
             };
             match stored {
                 Ok(status) => statuses.push(status),
@@ -546,8 +630,16 @@ impl Engine {
         self.store_admitted(line)
     }
 
-    fn store_admitted(&mut self, line: &Line) -> Result<Status, Error> {
-        let (workspace, src) = (agents(), source(line.feeder));
+    /// Validates `line.captured` against the journal clock and checks whether a referenced
+    /// submission is already stored. Returns `AdmittedPlan::Done` when no write is needed
+    /// (out-of-window rejection or existing duplicate), or `AdmittedPlan::Write` with the
+    /// resolved write plan.
+    fn check_existing_admitted_in(
+        &self,
+        line: &Line,
+        workspace: &WorkspaceId,
+        src: &SourceId,
+    ) -> Result<AdmittedPlan, Error> {
         let now_ns = self.journal.wall_now_ns();
         let now = OffsetDateTime::from_unix_timestamp_nanos(now_ns.into())
             .map_err(|_| Error::of("internal"))?;
@@ -559,20 +651,35 @@ impl Engine {
             _ => None,
         };
         if let Some(issue) = issue {
-            return Ok(Status::Rejected(Reject {
+            return Ok(AdmittedPlan::Done(Status::Rejected(Reject {
                 code: "field_invalid",
                 field: Some(("captured", issue)),
-            }));
+            })));
         }
-        let sub_id = match self.resolve_submission_id(
-            &workspace,
-            &src,
-            line.feeder,
-            line.item.reference(),
-        )? {
-            Ok(id) => id,
-            Err(dup) => return Ok(dup),
-        };
+        match self.resolve_submission_id(workspace, src, line.feeder, line.item.reference())? {
+            Ok(sub_id) => Ok(AdmittedPlan::Write { now_ns, sub_id }),
+            Err(dup) => Ok(AdmittedPlan::Done(dup)),
+        }
+    }
+
+    fn store_admitted(&mut self, line: &Line) -> Result<Status, Error> {
+        let (workspace, src) = (agents(), source(line.feeder));
+        match self.check_existing_admitted_in(line, &workspace, &src)? {
+            AdmittedPlan::Write { now_ns, sub_id } => {
+                self.store_prepared(line, &workspace, &src, now_ns, sub_id)
+            }
+            AdmittedPlan::Done(status) => Ok(status),
+        }
+    }
+
+    fn store_prepared(
+        &mut self,
+        line: &Line,
+        workspace: &WorkspaceId,
+        src: &SourceId,
+        now_ns: u64,
+        sub_id: SubmissionId,
+    ) -> Result<Status, Error> {
         let mono_start = self.monotonic.monotonic_ns();
         let mono_end = mono_start.saturating_add(1);
         let (wall_start_ns, wall_end_ns) = match line.captured {
@@ -585,8 +692,8 @@ impl Engine {
         let submission = self
             .journal
             .agent_text_submission(
-                &workspace,
-                &src,
+                workspace,
+                src,
                 line.feeder,
                 sub_id,
                 &line.text,

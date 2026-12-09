@@ -5,7 +5,7 @@
 //! with `gap: true` and only `v` and `feeder` records a coverage gap.
 
 use serde_json::{Map, Value};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use zeroize::Zeroizing;
 
 use crate::ids::Feeder;
@@ -81,6 +81,10 @@ impl Item {
         self.reference.as_deref()
     }
 
+    pub fn locator(&self) -> Option<&str> {
+        self.locator.as_deref()
+    }
+
     pub(crate) fn json(&self) -> Option<Value> {
         let mut item = Map::new();
         if let Some(reference) = &self.reference {
@@ -113,12 +117,24 @@ pub enum Ingested {
     Gap(Feeder),
 }
 
+#[derive(Eq, PartialEq)]
 pub struct Line {
     pub(super) feeder: Feeder,
     pub(super) text: Zeroizing<String>,
     pub(super) item: Item,
     /// When a backfilled commit happened; the engine checks it against its clock.
     pub(super) captured: Option<OffsetDateTime>,
+}
+
+impl std::fmt::Debug for Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Line")
+            .field("feeder", &self.feeder)
+            .field("text_len", &self.text.len())
+            .field("item", &self.item)
+            .field("captured", &self.captured)
+            .finish()
+    }
 }
 
 impl Line {
@@ -251,6 +267,53 @@ impl Line {
             captured: None,
         })
     }
+
+    /// A line from an in-process feeder with an optional UTC `captured` time,
+    /// validated by the exact same rules and secret gate as `Line::parse` without
+    /// a JSON round-trip.
+    pub fn with_captured(
+        feeder: Feeder,
+        text: Zeroizing<String>,
+        reference: Option<&str>,
+        locator: Option<&str>,
+        captured: Option<OffsetDateTime>,
+    ) -> Result<Self, Reject> {
+        if captured.is_some() && matches!(feeder, Feeder::Note | Feeder::Window) {
+            return Err("unknown_field".into());
+        }
+        let line = Self::new(feeder, text, reference, locator)?;
+        let captured = captured.map(|at| at.to_offset(UtcOffset::UTC));
+        Ok(Self { captured, ..line })
+    }
+
+    pub fn feeder(&self) -> Feeder {
+        self.feeder
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn reference(&self) -> Option<&str> {
+        self.item.reference()
+    }
+
+    pub fn locator(&self) -> Option<&str> {
+        self.item.locator()
+    }
+
+    pub fn captured(&self) -> Option<OffsetDateTime> {
+        self.captured
+    }
+
+    /// Approximate serialized size for batch capacity reservation.
+    pub(super) fn approx_bytes(&self) -> usize {
+        self.text
+            .len()
+            .saturating_add(self.item.reference().map_or(0, str::len))
+            .saturating_add(self.item.locator().map_or(0, str::len))
+            .saturating_add(64)
+    }
 }
 
 fn gap_line(mut line: Map<String, Value>) -> Result<Ingested, Reject> {
@@ -279,7 +342,7 @@ pub fn looks_secret(text: &str) -> bool {
     if looks_secret_scan(text) {
         return true;
     }
-    if text.chars().any(is_zero_width) {
+    if !text.is_ascii() && text.chars().any(is_zero_width) {
         let stripped = Zeroizing::new(
             text.chars()
                 .filter(|c| !is_zero_width(*c))
@@ -299,6 +362,31 @@ fn is_zero_width(c: char) -> bool {
 
 fn looks_secret_scan(text: &str) -> bool {
     let bytes = text.as_bytes();
+    // Single-pass byte presence mask lets benign strings (refs, locators, plain prose)
+    // skip pattern families whose mandatory trigger bytes are absent.
+    let (
+        mut has_under,
+        mut has_dash,
+        mut has_dot,
+        mut has_upper_a,
+        mut has_b,
+        mut has_colon,
+        mut has_eq,
+        mut has_at,
+    ) = (false, false, false, false, false, false, false, false);
+    for &b in bytes {
+        match b {
+            b'_' => has_under = true,
+            b'-' => has_dash = true,
+            b'.' => has_dot = true,
+            b'A' => has_upper_a = true,
+            b'b' | b'B' => has_b = true,
+            b':' => has_colon = true,
+            b'=' => has_eq = true,
+            b'@' => has_at = true,
+            _ => {}
+        }
+    }
     let after = |prefix: &'static str| {
         text.match_indices(prefix)
             .map(move |(i, _)| i + prefix.len())
@@ -312,79 +400,94 @@ fn looks_secret_scan(text: &str) -> bool {
     let key = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-';
     let b64url = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-';
     let google_tok = |b: &u8| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-');
-    let is_jwt = after("eyJ").any(|i| {
-        let h = run(i, b64url);
-        if h < 7 || bytes.get(i + h) != Some(&b'.') {
-            return false;
-        }
-        let p_start = i + h + 1;
-        let p = run(p_start, b64url);
-        if p < 8 || bytes.get(p_start + p) != Some(&b'.') {
-            return false;
-        }
-        let s_start = p_start + p + 1;
-        run(s_start, b64url) >= 8
-    });
-    let has_pem_private_key = after("-----BEGIN ").any(|i| {
-        let rest = &text[i..];
-        let end = rest
-            .find("-----")
-            .or_else(|| rest.find('\n'))
-            .unwrap_or(rest.len());
-        let label = &rest[..end];
-        label
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ' || b == b'-')
-            && label.contains("PRIVATE KEY")
-    });
-    let has_bounded_prefix = [
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "sk-ant-",
-        "xoxa-",
-        "xoxb-",
-        "xoxp-",
-        "xoxr-",
-        "xoxs-",
-    ]
-    .iter()
-    .any(|prefix| after_bounded(prefix).any(|i| run(i, key) >= 1));
 
-    has_bounded_prefix
-        || after_bounded("sk-").any(|i| run(i, key) >= 20)
-        || after_bounded("sk_live_").any(|i| run(i, key) >= 16)
-        || after_bounded("rk_live_").any(|i| run(i, key) >= 16)
-        || after_bounded("whsec_").any(|i| run(i, key) >= 16)
-        || after_bounded("hf_").any(|i| run(i, u8::is_ascii_alphanumeric) >= 30)
-        || after_bounded("xapp-").any(|i| run(i, key) >= 16)
-        || after_bounded("xoxe-").any(|i| run(i, key) >= 16)
-        || after_bounded("ya29.").any(|i| run(i, google_tok) >= 20)
-        || after_bounded("AGE-SECRET-KEY-1")
-            .any(|i| run(i, |b| b.is_ascii_uppercase() || b.is_ascii_digit()) >= 30)
-        || after_bounded("dop_v1_").any(|i| run(i, u8::is_ascii_hexdigit) >= 32)
-        || after_bounded("sbp_").any(|i| run(i, u8::is_ascii_hexdigit) >= 32)
-        || after_bounded("shpat_").any(|i| run(i, u8::is_ascii_hexdigit) >= 24)
-        || after_bounded("shpca_").any(|i| run(i, u8::is_ascii_hexdigit) >= 24)
-        || after_bounded("hvs.").any(|i| run(i, key) >= 20)
-        || after_bounded("AKIA")
+    if has_under {
+        const UNDER_PREFIXES: &[&str] = &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
+        if UNDER_PREFIXES
+            .iter()
+            .any(|prefix| after_bounded(prefix).any(|i| run(i, key) >= 1))
+            || after_bounded("sk_live_").any(|i| run(i, key) >= 16)
+            || after_bounded("rk_live_").any(|i| run(i, key) >= 16)
+            || after_bounded("whsec_").any(|i| run(i, key) >= 16)
+            || after_bounded("hf_").any(|i| run(i, u8::is_ascii_alphanumeric) >= 30)
+            || after_bounded("dop_v1_").any(|i| run(i, u8::is_ascii_hexdigit) >= 32)
+            || after_bounded("sbp_").any(|i| run(i, u8::is_ascii_hexdigit) >= 32)
+            || after_bounded("shpat_").any(|i| run(i, u8::is_ascii_hexdigit) >= 24)
+            || after_bounded("shpca_").any(|i| run(i, u8::is_ascii_hexdigit) >= 24)
+            || after_bounded("npm_").any(|i| run(i, u8::is_ascii_alphanumeric) >= 12)
+        {
+            return true;
+        }
+    }
+
+    if has_dash {
+        const DASH_PREFIXES: &[&str] = &["sk-ant-", "xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-"];
+        let has_pem_private_key = after("-----BEGIN ").any(|i| {
+            let rest = &text[i..];
+            let end = rest
+                .find("-----")
+                .or_else(|| rest.find('\n'))
+                .unwrap_or(rest.len());
+            let label = &rest[..end];
+            label
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ' || b == b'-')
+                && label.contains("PRIVATE KEY")
+        });
+        if DASH_PREFIXES
+            .iter()
+            .any(|prefix| after_bounded(prefix).any(|i| run(i, key) >= 1))
+            || after_bounded("sk-").any(|i| run(i, key) >= 20)
+            || after_bounded("xapp-").any(|i| run(i, key) >= 16)
+            || after_bounded("xoxe-").any(|i| run(i, key) >= 16)
+            || (has_upper_a
+                && after_bounded("AGE-SECRET-KEY-1")
+                    .any(|i| run(i, |b| b.is_ascii_uppercase() || b.is_ascii_digit()) >= 30))
+            || has_pem_private_key
+            || after_bounded("glpat-").any(|i| run(i, key) >= 8)
+            || after_bounded("pypi-").any(|i| run(i, key) >= 12)
+            || has_cli_user_pass(text)
+        {
+            return true;
+        }
+    }
+
+    if has_dot {
+        let is_jwt = after("eyJ").any(|i| {
+            let h = run(i, b64url);
+            if h < 7 || bytes.get(i + h) != Some(&b'.') {
+                return false;
+            }
+            let p_start = i + h + 1;
+            let p = run(p_start, b64url);
+            if p < 8 || bytes.get(p_start + p) != Some(&b'.') {
+                return false;
+            }
+            let s_start = p_start + p + 1;
+            run(s_start, b64url) >= 8
+        });
+        if is_jwt
+            || after_bounded("ya29.").any(|i| run(i, google_tok) >= 20)
+            || after_bounded("hvs.").any(|i| run(i, key) >= 20)
+        {
+            return true;
+        }
+    }
+
+    if has_upper_a
+        && (after_bounded("AKIA")
             .any(|i| run(i, |b| b.is_ascii_digit() || b.is_ascii_uppercase()) >= 16)
-        || after_bounded("ASIA")
-            .any(|i| run(i, |b| b.is_ascii_digit() || b.is_ascii_uppercase()) >= 16)
-        || after_bounded("AIza").any(|i| run(i, key) >= 35)
-        || has_pem_private_key
-        || is_jwt
-        || after_bounded("glpat-").any(|i| run(i, key) >= 8)
-        || after_bounded("npm_").any(|i| run(i, u8::is_ascii_alphanumeric) >= 12)
-        || after_bounded("pypi-").any(|i| run(i, key) >= 12)
-        || has_http_auth_secret(text)
-        || has_url_credentials(text)
-        || has_cli_user_pass(text)
+            || after_bounded("ASIA")
+                .any(|i| run(i, |b| b.is_ascii_digit() || b.is_ascii_uppercase()) >= 16)
+            || after_bounded("AIza").any(|i| run(i, key) >= 35))
+    {
+        return true;
+    }
+
+    (has_b && bytes.len() >= 26 && has_http_auth_secret(text))
+        || (has_colon && has_at && has_url_credentials(text))
         || has_aws_secret_key(text)
-        || has_kv_secret(text)
+        || ((has_colon || has_eq) && has_kv_secret(text))
 }
 
 /// Catches case-insensitive `Bearer` and `Basic` auth tokens separated by one or more
@@ -538,7 +641,13 @@ fn has_url_credentials(text: &str) -> bool {
 
 /// Catches `-u user:pass`, `--user user:pass`, and `--user=user:pass` CLI credentials.
 fn has_cli_user_pass(text: &str) -> bool {
+    if !text.contains("-u") {
+        return false;
+    }
     for line in text.lines() {
+        if !line.contains("-u") {
+            continue;
+        }
         let tokens: Vec<&str> = line.split_whitespace().collect();
         for (idx, &tok) in tokens.iter().enumerate() {
             let candidate = if tok == "-u" || tok == "--user" {
@@ -572,9 +681,14 @@ fn has_cli_user_pass(text: &str) -> bool {
 /// Catches 40-char AWS secret access key shapes (and 40..=44 base64 secret tokens)
 /// without flagging normal filesystem paths or CamelCase module paths.
 fn has_aws_secret_key(text: &str) -> bool {
+    if text.len() < 40 {
+        return false;
+    }
     for line in text.lines() {
-        let lower = line.to_ascii_lowercase();
-        let has_context = lower.contains("aws") || lower.contains("secret");
+        if line.len() < 40 {
+            continue;
+        }
+        let mut has_context: Option<bool> = None;
         for raw in line.split(|c: char| {
             c.is_whitespace()
                 || matches!(
@@ -619,7 +733,13 @@ fn has_aws_secret_key(text: &str) -> bool {
             if unique < 18 {
                 continue;
             }
-            if has_plus || has_context || has_random_case_segment(body) {
+            if has_plus
+                || *has_context.get_or_insert_with(|| {
+                    let lower = line.to_ascii_lowercase();
+                    lower.contains("aws") || lower.contains("secret")
+                })
+                || has_random_case_segment(body)
+            {
                 return true;
             }
         }
@@ -992,6 +1112,10 @@ fn is_secret_kv_value(val: &str, quoted: bool, sep: char) -> bool {
 }
 
 #[cfg(test)]
+#[path = "tests/ingest_batch.rs"]
+mod batch_tests;
+
+#[cfg(test)]
 mod tests {
     use zeroize::Zeroizing;
 
@@ -1109,8 +1233,7 @@ mod tests {
             None,
             None,
         )
-        .err()
-        .expect("embedded NUL must be rejected");
+        .expect_err("embedded NUL must be rejected");
         assert_eq!(err.code, "field_invalid");
         assert_eq!(err.field, Some(("text", Issue::Control)));
 
