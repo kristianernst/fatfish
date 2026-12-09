@@ -59,6 +59,10 @@ pub fn error(code: &str) -> &'static str {
             "Window images are off. Run fatfish source enable window --images"
         }
         "invalid_image" => "Image failed validation (bad format, metadata or size); nothing stored",
+        "ocr_required" => "Image requires verified on-device OCR before storage; kept text only",
+        "ocr_unavailable" => {
+            "On-device OCR provider is unavailable on this machine; nothing stored"
+        }
         "image_not_found" => "This item has no retained image",
         "view_exists" => "Output path already exists; choose a new --out path",
         "view_unsafe" => "Refused unsafe output path or symlink",
@@ -100,6 +104,8 @@ pub fn rejected(reject: &Reject) -> String {
             "window images are off. Run fatfish source enable window --images"
         }
         "invalid_image" => "image failed validation (bad format, metadata or size)",
+        "ocr_required" => "image requires verified on-device OCR before storage",
+        "ocr_unavailable" => "on-device OCR provider is unavailable on this machine",
         "storage_quota_exceeded" => "storage quota exceeded; free space or forget old items",
         _ => return reject.field.map_or_else(|| error("internal").into(), field),
     };

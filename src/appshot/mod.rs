@@ -2,6 +2,9 @@
 //! zero-alloc WebP validator + stripped PNG fallback, and 512 MiB ring eviction.
 
 pub mod dhash;
+pub mod import;
+pub mod ocr;
+pub mod provider;
 pub mod redact;
 pub mod ring;
 pub mod webp;
@@ -20,7 +23,7 @@ pub use redact::{
 pub use ring::{DEFAULT_IMAGE_RING_BYTES, RingEntry, select_evictions};
 pub use webp::{
     MAX_ORIGINAL_PIXELS, MAX_PNG_BYTES, MAX_STORED_LONG_EDGE, MAX_WEBP_BYTES, WebpError, WebpInfo,
-    downscale_rgba_if_needed, encode_stripped_png, validate_webp,
+    downscale_rgba_if_needed, encode_stored, encode_stripped_png, validate_webp,
 };
 
 /// Projection version tags written into paired appshot envelopes.

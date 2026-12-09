@@ -87,12 +87,14 @@ pub enum Forget {
     All,
 }
 
-/// Read filters, pushed into SQL: captured at or after `since` (RFC 3339), and
-/// from any of `feeders` (empty means every feeder).
+/// Read filters, pushed into SQL: captured at or after `since` (RFC 3339),
+/// from any of `feeders` (empty means every feeder), and optionally only items
+/// with a retained live image payload (`images_only`).
 #[derive(Clone, Debug, Default)]
 pub struct Filter {
     pub since: Option<String>,
     pub feeders: Vec<Feeder>,
+    pub images_only: bool,
 }
 
 /// A stored coverage gap. Content-free by schema: `feeder` names the feeder or none.

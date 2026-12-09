@@ -4,6 +4,8 @@ mod common;
 mod fatfish_cli;
 mod feed_git;
 mod feed_sync;
+mod image_ingest;
 mod key_file;
 mod onboard_e2e;
+mod recall_images;
 mod sqlcipher_cold_init;

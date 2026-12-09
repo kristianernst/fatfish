@@ -4,9 +4,11 @@
 
 mod consent;
 mod context;
+mod import;
 mod ingest;
 mod keyfile;
 mod lens;
+mod media;
 mod moments;
 mod secret;
 mod status;
@@ -197,6 +199,8 @@ pub struct Query {
     pub feeders: Vec<Feeder>,
     /// 40 to 2000.
     pub snippet_bytes: usize,
+    /// When true, return only items with a live retained image payload.
+    pub images_only: bool,
 }
 
 impl Default for Query {
@@ -206,6 +210,7 @@ impl Default for Query {
             since: None,
             feeders: Vec::new(),
             snippet_bytes: 240,
+            images_only: false,
         }
     }
 }
@@ -263,6 +268,8 @@ pub struct Brief {
     pub since: Option<String>,
     /// Empty means every feeder.
     pub feeders: Vec<Feeder>,
+    /// Maximum images materialized beneath selected bullets (`0` = text only, `1..=8` with `--with-images`).
+    pub max_images: usize,
 }
 
 impl Default for Brief {
@@ -271,6 +278,7 @@ impl Default for Brief {
             budget: 800,
             since: None,
             feeders: Vec::new(),
+            max_images: 0,
         }
     }
 }
@@ -1378,6 +1386,7 @@ pub trait Reads {
                 .map(|s| since(self.journal(), s))
                 .transpose()?,
             feeders: brief.feeders.clone(),
+            images_only: false,
         };
         let journal = self.journal();
         let terms = (!words.is_empty()).then_some(terms);
@@ -1908,6 +1917,7 @@ fn filter_with_max_limit(
     Ok(Filter {
         since,
         feeders: query.feeders.clone(),
+        images_only: query.images_only,
     })
 }
 

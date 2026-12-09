@@ -148,6 +148,7 @@ pub(super) fn start(
                     budget: 400,
                     since: Some("2h".to_owned()),
                     feeders: Vec::new(),
+                    max_images: 0,
                 },
             )
             .ok()
