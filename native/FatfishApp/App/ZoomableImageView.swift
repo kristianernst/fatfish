@@ -240,6 +240,15 @@ struct ZoomableImageView: View {
                 stepZoom(direction: 1, fittedSize: fittedSize, viewportSize: viewportSize)
             }
             .keyboardShortcut("+", modifiers: .command)
+            .background {
+                Button("") {
+                    stepZoom(direction: 1, fittedSize: fittedSize, viewportSize: viewportSize)
+                }
+                .keyboardShortcut("=", modifiers: .command)
+                .opacity(0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
 
             Button("Fit") {
                 resetZoom()

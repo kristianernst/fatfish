@@ -188,11 +188,15 @@ enum ReadingEntry: Identifiable {
         var detachedByTarget: [String: [MomentItem]] = [:]
 
         for item in items where item.nearDuplicateOf != nil {
-            if let anchor = inMomentAnchor(for: item), anchor != item.id {
+            if let anchor = inMomentAnchor(for: item),
+                anchor != item.id,
+                byID[anchor]?.nearDuplicateOf == nil
+            {
                 attached[anchor, default: []].append(item)
                 attachedIDs.insert(item.id)
             } else if let target = item.nearDuplicateOf {
-                detachedByTarget[target, default: []].append(item)
+                let rootTarget = inMomentAnchor(for: item).flatMap { byID[$0]?.nearDuplicateOf } ?? target
+                detachedByTarget[rootTarget, default: []].append(item)
             }
         }
 

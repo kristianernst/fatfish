@@ -131,7 +131,10 @@ struct LightboxView: View {
     }
 
     private var activeImageHighlightIndex: Int? {
-        guard totalMatches > 0, !imageHighlightBoxes.isEmpty else { return nil }
+        guard totalMatches > 0,
+            !imageHighlightBoxes.isEmpty,
+            imageHighlightBoxes.count == pictureMatchRanges.count
+        else { return nil }
         let idx = clampedMatchIndex - appMatchRanges.count
         guard idx >= 0, idx < imageHighlightBoxes.count else { return nil }
         return idx
@@ -185,6 +188,7 @@ struct LightboxView: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
         .accessibilityLabel("Lightbox: \(item.title)")
         .onAppear {
@@ -466,7 +470,7 @@ struct LightboxView: View {
                 if !sections.fromApp.isEmpty {
                     textGroup(
                         id: "from-app",
-                        label: "From the app",
+                        label: item.kind == .note ? "Note" : "From the app",
                         text: sections.fromApp,
                         matches: appMatchRanges,
                         globalMatchOffset: 0,
