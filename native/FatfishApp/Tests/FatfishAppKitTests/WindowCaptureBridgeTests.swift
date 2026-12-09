@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import FatfishCore
 import Foundation
@@ -113,5 +114,64 @@ import Testing
         // Front-most fallback when neither frame nor title matches; nil on empty.
         #expect(WindowCaptureBridge.selectWindowIndex(candidates: candidates, targetFrame: nil, targetTitle: "") == 0)
         #expect(WindowCaptureBridge.selectWindowIndex(candidates: [], targetFrame: nil, targetTitle: "Any") == nil)
+    }
+
+    @Test func shouldReadValueSkipsOnlyPureNonTextContainersAndPreservesSecurityInvariants() {
+        let skippedContainerRoles = [
+            "AXWindow",
+            "AXApplication",
+            "AXToolbar",
+            "AXMenuBar",
+            "AXMenu",
+            "AXScrollBar",
+            "AXTabGroup",
+            "AXScrollArea",
+            "AXSplitGroup",
+            "AXSplitter",
+            "AXImage",
+            "AXTable",
+            "AXColumn",
+            "AXWebArea",
+            "AXSheet",
+            "AXDrawer",
+            "AXPopover",
+        ]
+        for role in skippedContainerRoles {
+            #expect(!WindowCaptureBridge.shouldReadValue(role: role), "expected \(role) to skip kAXValueAttribute")
+        }
+
+        let readableRoles: [String?] = [
+            "AXStaticText",
+            "AXTextField",
+            "AXTextArea",
+            "AXComboBox",
+            "AXLink",
+            "AXHeading",
+            "AXButton",
+            "AXCell",
+            "AXRow",
+            "AXGroup",
+            "AXCheckBox",
+            "AXRadioButton",
+            "AXPopUpButton",
+            "AXMenuButton",
+            "AXList",
+            "AXOutline",
+            "AXUnknown",
+            "AXCustomControl",
+            "",
+            nil,
+        ]
+        for role in readableRoles {
+            #expect(WindowCaptureBridge.shouldReadValue(role: role), "expected \(String(describing: role)) to read kAXValueAttribute")
+        }
+
+        // Security invariants: secure fields are NEVER read for value (defense-in-depth), and
+        // AXHelper.isSecure fails closed on BOTH role and subrole regardless of container role.
+        #expect(!WindowCaptureBridge.shouldReadValue(role: "AXSecureTextField"))
+        #expect(AXHelper.isSecure(role: "AXSecureTextField" as CFString, subrole: nil))
+        #expect(AXHelper.isSecure(role: "AXTextField" as CFString, subrole: kAXSecureTextFieldSubrole as CFString))
+        #expect(AXHelper.isSecure(role: "AXWindow" as CFString, subrole: kAXSecureTextFieldSubrole as CFString))
+        #expect(!AXHelper.isSecure(role: "AXTextField" as CFString, subrole: nil))
     }
 }
