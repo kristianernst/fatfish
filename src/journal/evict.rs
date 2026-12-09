@@ -16,10 +16,18 @@ pub(super) const LAST_EXPIRY_KEY: &str = "last_expiry_at";
 pub(super) const FEED_EPOCH_KEY: &str = "feed_epoch";
 pub(super) const TOMBSTONE_PREFIX: &str = "tombstone:";
 
-/// Live image payload total driven from the refs covering index, reading `length(data)` from
-/// the record header instead of walking overflow pages for `encoded_bytes`.
+/// Unpinned live image payload total driven from the refs covering index, excluding any
+/// payload with a live pinned reference (matching `select_evictions` so pinned images
+/// never cause repeated no-op ring scans), reading `length(data)` from the record header.
 pub(super) const RING_SIZE_SQL: &str = "SELECT COALESCE(SUM(length(p.data)),0) \
-     FROM (SELECT DISTINCT r.payload_id AS pid FROM observation_payloads r WHERE r.modality='image' AND r.expires_at_utc>?1) d \
+     FROM (\
+       SELECT r.payload_id AS pid \
+       FROM observation_payloads r \
+       LEFT JOIN appshot_meta m ON m.observation_id=r.observation_id \
+       WHERE r.modality='image' AND r.expires_at_utc>?1 \
+       GROUP BY r.payload_id \
+       HAVING MAX(COALESCE(m.pinned, 0))=0\
+     ) d \
      CROSS JOIN payloads p ON p.payload_id=d.pid";
 
 /// Keyset-paged live image refs ordered by `(wall_start_utc, device_sequence, observation_id)`.
@@ -48,8 +56,7 @@ pub(super) const EXPIRED_SESSION_FRAMES_SQL: &str =
 
 /// Primary-key range probe for expired 30-day forget tombstones in `schema_meta`.
 /// `';'` is ASCII `':' + 1`, so `key >= 'tombstone:' AND key < 'tombstone;'` seeks the PK index.
-pub(super) const EXPIRED_TOMBSTONES_SQL: &str =
-    "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key>='tombstone:' AND key<'tombstone;' AND value<=?1)";
+pub(super) const EXPIRED_TOMBSTONES_SQL: &str = "SELECT EXISTS(SELECT 1 FROM schema_meta WHERE key>='tombstone:' AND key<'tombstone;' AND value<=?1)";
 
 /// Bounded deletion of expired 30-day forget tombstones via `schema_meta` PK range seek.
 pub(super) const DELETE_EXPIRED_TOMBSTONES_SQL: &str = "DELETE FROM schema_meta WHERE key IN (\

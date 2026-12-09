@@ -11,6 +11,7 @@ use std::fs::{self, OpenOptions};
 #[cfg(feature = "embed-ort")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -1226,16 +1227,6 @@ pub(crate) fn backfill_installed(
     backfill_installed_clocked(directory, key, model, None)
 }
 
-/// Encodes missing text payloads using the installed model and `clock` for expiry and timestamps.
-pub fn backfill_installed_at(
-    directory: &Path,
-    key: &[u8],
-    model: &Path,
-    clock: Rc<dyn WallClock>,
-) -> Result<u64, String> {
-    backfill_installed_clocked(directory, key, model, Some(&clock))
-}
-
 #[cfg(any(feature = "embed-ort", test))]
 pub(super) trait EncoderHandle {
     fn as_encoder(&self) -> &dyn Encoder;
@@ -1280,6 +1271,7 @@ pub(crate) fn backfill_installed_with<Err: From<String>>(
     }
 }
 
+#[cfg(test)]
 fn backfill_installed_clocked(
     directory: &Path,
     key: &[u8],

@@ -343,7 +343,10 @@ impl Journal {
         });
         let more = rows.len() as i64 > CONTEXT_ROWS;
         let kept_len = rows.len().min(CONTEXT_ROWS as usize);
-        Ok((self.read_records(workspace, &mut rows[..kept_len], &now)?, more))
+        Ok((
+            self.read_records(workspace, &mut rows[..kept_len], &now)?,
+            more,
+        ))
     }
 
     /// Oldest retained observation with at least one retained payload (wall start, canonical).
@@ -516,7 +519,11 @@ impl Journal {
             return Ok(Vec::new());
         }
         if stored_rows.len() == 1 {
-            return Ok(vec![self.read_record(workspace, &mut stored_rows[0], now)?]);
+            return Ok(vec![self.read_record(
+                workspace,
+                &mut stored_rows[0],
+                now,
+            )?]);
         }
         let mut records = Vec::with_capacity(stored_rows.len());
         let mut ids = Vec::with_capacity(stored_rows.len());

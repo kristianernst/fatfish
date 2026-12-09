@@ -290,7 +290,8 @@ pub(super) fn expand(envelope: &mut Value, c: &Columns<'_>) {
     }
 
     let need_root_time = !root.contains_key("time");
-    let need_rep_time = lone_representation_ref(root).is_some_and(|only| !only.contains_key("time"));
+    let need_rep_time =
+        lone_representation_ref(root).is_some_and(|only| !only.contains_key("time"));
     if need_root_time || need_rep_time {
         let time = c.time_value();
         if need_root_time && need_rep_time {

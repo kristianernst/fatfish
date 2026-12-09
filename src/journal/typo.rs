@@ -687,19 +687,31 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let rw_exp_stripe =
-            expand_fts_query(engine.journal().db(), ws.as_str(), "sqlcypher amalgamation", " AND ")
-                .unwrap();
-        let rw_exp_oauth =
-            expand_fts_query(engine.journal().db(), ws.as_str(), "oath token refesh", " AND ")
-                .unwrap();
+        let rw_exp_stripe = expand_fts_query(
+            engine.journal().db(),
+            ws.as_str(),
+            "sqlcypher amalgamation",
+            " AND ",
+        )
+        .unwrap();
+        let rw_exp_oauth = expand_fts_query(
+            engine.journal().db(),
+            ws.as_str(),
+            "oath token refesh",
+            " AND ",
+        )
+        .unwrap();
         drop(engine);
 
         // 1. Read-only Reader (`open_read_with_views` -> `Snapshot`) pre-registers temp._ff_vocab
         // before PRAGMA query_only=ON so it takes the fast fts5vocab path while staying read-only.
         let reader = Reader::open(&paths, clock.clone(), Duration::ZERO).unwrap();
         assert_eq!(
-            reader.journal().db().scalar("PRAGMA query_only", &[]).unwrap(),
+            reader
+                .journal()
+                .db()
+                .scalar("PRAGMA query_only", &[])
+                .unwrap(),
             Cell::Integer(1)
         );
         assert!(
@@ -715,13 +727,23 @@ mod tests {
             "read-only Reader must use pre-registered temp._ff_vocab"
         );
         assert_eq!(
-            expand_fts_query(reader.journal().db(), ws.as_str(), "sqlcypher amalgamation", " AND ")
-                .unwrap(),
+            expand_fts_query(
+                reader.journal().db(),
+                ws.as_str(),
+                "sqlcypher amalgamation",
+                " AND "
+            )
+            .unwrap(),
             rw_exp_stripe
         );
         assert_eq!(
-            expand_fts_query(reader.journal().db(), ws.as_str(), "oath token refesh", " AND ")
-                .unwrap(),
+            expand_fts_query(
+                reader.journal().db(),
+                ws.as_str(),
+                "oath token refesh",
+                " AND "
+            )
+            .unwrap(),
             rw_exp_oauth
         );
         let ro_hits = reader
@@ -786,8 +808,13 @@ mod tests {
             "persistent read-only Journal must use pre-registered temp._ff_vocab"
         );
         assert_eq!(
-            expand_fts_query(persistent.db(), ws.as_str(), "sqlcypher amalgamation", " AND ")
-                .unwrap(),
+            expand_fts_query(
+                persistent.db(),
+                ws.as_str(),
+                "sqlcypher amalgamation",
+                " AND "
+            )
+            .unwrap(),
             rw_exp_stripe
         );
         let p_hits = persistent

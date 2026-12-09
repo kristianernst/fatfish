@@ -547,7 +547,11 @@ fn indexed_forget_item_preview_deduplicates_self_link_and_filters_expired_childr
         j.db.execute(
             "INSERT INTO session_links(session_id,item_id,anchor,relation,caption,created_at) \
              VALUES('sess-prev-1',?1,NULL,?2,'cap',?3)",
-            &[Param::Text(item_id), Param::Text(rel), Param::Text(brief_at)],
+            &[
+                Param::Text(item_id),
+                Param::Text(rel),
+                Param::Text(brief_at),
+            ],
         )
         .unwrap();
     }
@@ -668,7 +672,18 @@ fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_th
         let item = Item::new(Some(reference), Some("repo")).unwrap();
         let now = j.wall_now_ns();
         let sub = j
-            .agent_text_submission(&ws, &src_of(feeder), feeder, sub_id, text, &item, now, now + 1, 1, 2)
+            .agent_text_submission(
+                &ws,
+                &src_of(feeder),
+                feeder,
+                sub_id,
+                text,
+                &item,
+                now,
+                now + 1,
+                1,
+                2,
+            )
             .unwrap();
         commit(j, sub).0
     };
@@ -679,7 +694,12 @@ fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_th
     let _shell_id = store_ref(&mut j, Feeder::Shell, "shell-ref-1", "shell cmd canary");
     let _tx_id = store_ref(&mut j, Feeder::Transcript, "tx-ref-1", "claude tx canary");
     let _codex_id = store_ref(&mut j, Feeder::Codex, "codex-ref-1", "codex prompt canary");
-    let _cursor_id = store_ref(&mut j, Feeder::Cursor, "cursor-ref-1", "cursor prompt canary");
+    let _cursor_id = store_ref(
+        &mut j,
+        Feeder::Cursor,
+        "cursor-ref-1",
+        "cursor prompt canary",
+    );
     assert_eq!(j.sync_token().unwrap(), (owner.clone(), 8, 1));
 
     // 1. Forget::Item on git records a 30-day tombstone and bumps feed_epoch.
@@ -692,7 +712,10 @@ fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_th
         1
     );
     assert_eq!(j.sync_token().unwrap(), (owner.clone(), 8, 2));
-    assert!(j.is_ref_tombstoned(&src_of(Feeder::Git), Feeder::Git, "sha-git-1").unwrap());
+    assert!(
+        j.is_ref_tombstoned(&src_of(Feeder::Git), Feeder::Git, "sha-git-1")
+            .unwrap()
+    );
 
     // 2. Forget::Item on note and window must NOT create tombstones, but still bump feed_epoch.
     assert_eq!(
@@ -712,8 +735,14 @@ fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_th
         1
     );
     assert_eq!(j.sync_token().unwrap(), (owner.clone(), 8, 4));
-    assert!(!j.is_ref_tombstoned(&src_of(Feeder::Note), Feeder::Note, "note-ref-1").unwrap());
-    assert!(!j.is_ref_tombstoned(&src_of(Feeder::Window), Feeder::Window, "win-ref-1").unwrap());
+    assert!(
+        !j.is_ref_tombstoned(&src_of(Feeder::Note), Feeder::Note, "note-ref-1")
+            .unwrap()
+    );
+    assert!(
+        !j.is_ref_tombstoned(&src_of(Feeder::Window), Feeder::Window, "win-ref-1")
+            .unwrap()
+    );
 
     // 3. Forget::Source on codex and Forget::Ref on shell both record tombstones.
     assert_eq!(
@@ -732,17 +761,27 @@ fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_th
         .unwrap(),
         1
     );
-    assert!(j.is_ref_tombstoned(&src_of(Feeder::Codex), Feeder::Codex, "codex-ref-1").unwrap());
-    assert!(j.is_ref_tombstoned(&src_of(Feeder::Shell), Feeder::Shell, "shell-ref-1").unwrap());
+    assert!(
+        j.is_ref_tombstoned(&src_of(Feeder::Codex), Feeder::Codex, "codex-ref-1")
+            .unwrap()
+    );
+    assert!(
+        j.is_ref_tombstoned(&src_of(Feeder::Shell), Feeder::Shell, "shell-ref-1")
+            .unwrap()
+    );
 
     // 4. Advance 10 days, then Forget::All records tombstones for remaining transcript & cursor
     // items with a 10-day-later expiry (day 40) while preserving earlier day-30 tombstones.
     clock.advance(10 * DAY_NS);
     assert_eq!(j.forget(&Forget::All).unwrap(), 2);
     assert!(
-        j.is_ref_tombstoned(&src_of(Feeder::Transcript), Feeder::Transcript, "tx-ref-1").unwrap()
+        j.is_ref_tombstoned(&src_of(Feeder::Transcript), Feeder::Transcript, "tx-ref-1")
+            .unwrap()
     );
-    assert!(j.is_ref_tombstoned(&src_of(Feeder::Cursor), Feeder::Cursor, "cursor-ref-1").unwrap());
+    assert!(
+        j.is_ref_tombstoned(&src_of(Feeder::Cursor), Feeder::Cursor, "cursor-ref-1")
+            .unwrap()
+    );
     let tombstone_rows = |j: &Journal| -> i64 {
         integer(
             j.db.scalar(
@@ -756,16 +795,21 @@ fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_th
     assert_eq!(tombstone_rows(&j), 5);
 
     // Tombstone keys in schema_meta must contain zero raw ref text (only opaque keyed UUIDs).
-    let keys = j
-        .db
-        .query(
+    let keys =
+        j.db.query(
             "SELECT key FROM schema_meta WHERE key>='tombstone:' AND key<'tombstone;'",
             &[],
         )
         .unwrap();
     for row in &keys {
         let k = text(&row[0]).unwrap();
-        for raw_ref in ["sha-git-1", "shell-ref-1", "tx-ref-1", "codex-ref-1", "cursor-ref-1"] {
+        for raw_ref in [
+            "sha-git-1",
+            "shell-ref-1",
+            "tx-ref-1",
+            "codex-ref-1",
+            "cursor-ref-1",
+        ] {
             assert!(!k.contains(raw_ref), "raw ref leaked in tombstone key: {k}");
         }
     }
@@ -773,13 +817,26 @@ fn forget_records_30_day_feeder_tombstones_bumps_feed_epoch_and_expiry_sweeps_th
     // 5. Advance to day 31: the 3 day-0 tombstones (git, codex, shell) are logically expired
     // immediately and physically swept by `expire_if_due`, while the 2 day-10 tombstones survive.
     clock.advance(21 * DAY_NS);
-    assert!(!j.is_ref_tombstoned(&src_of(Feeder::Git), Feeder::Git, "sha-git-1").unwrap());
-    assert!(!j.is_ref_tombstoned(&src_of(Feeder::Codex), Feeder::Codex, "codex-ref-1").unwrap());
-    assert!(!j.is_ref_tombstoned(&src_of(Feeder::Shell), Feeder::Shell, "shell-ref-1").unwrap());
     assert!(
-        j.is_ref_tombstoned(&src_of(Feeder::Transcript), Feeder::Transcript, "tx-ref-1").unwrap()
+        !j.is_ref_tombstoned(&src_of(Feeder::Git), Feeder::Git, "sha-git-1")
+            .unwrap()
     );
-    assert!(j.is_ref_tombstoned(&src_of(Feeder::Cursor), Feeder::Cursor, "cursor-ref-1").unwrap());
+    assert!(
+        !j.is_ref_tombstoned(&src_of(Feeder::Codex), Feeder::Codex, "codex-ref-1")
+            .unwrap()
+    );
+    assert!(
+        !j.is_ref_tombstoned(&src_of(Feeder::Shell), Feeder::Shell, "shell-ref-1")
+            .unwrap()
+    );
+    assert!(
+        j.is_ref_tombstoned(&src_of(Feeder::Transcript), Feeder::Transcript, "tx-ref-1")
+            .unwrap()
+    );
+    assert!(
+        j.is_ref_tombstoned(&src_of(Feeder::Cursor), Feeder::Cursor, "cursor-ref-1")
+            .unwrap()
+    );
 
     let now_day31 = wall_utc(clock.wall_ns());
     j.expire_if_due(&now_day31).unwrap();

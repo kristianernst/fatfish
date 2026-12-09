@@ -476,3 +476,71 @@ fn image_ring_eviction_pages_past_1000_live_images() {
     assert_eq!(victim_rec.image_availability, "expired");
     assert_eq!(victim_rec.text_availability, "retained");
 }
+
+#[test]
+fn ring_size_sql_excludes_pinned_and_shared_pinned_payloads() {
+    use super::super::evict::RING_SIZE_SQL;
+
+    let f = Fixture::new();
+    let mut j = f.create();
+    j.set_image_ring_cap(u64::MAX);
+
+    let pinned_only_png = tiny_2x2_png([1, 2, 3]);
+    let shared_png = tiny_2x2_png([4, 5, 6]);
+    let unpinned_png = tiny_2x2_png([7, 8, 9]);
+
+    let make_img = |j: &Journal, label: &str, bytes: &[u8], pinned: bool| -> JournalSubmission {
+        let mut s = submitted(j, label, "personal", DATE, true);
+        s.payloads[1].bytes = Zeroizing::new(bytes.to_vec());
+        s.payloads[1].keyed_digest = j.digest(&s.workspace, &s.payloads[1]);
+        let rep = &mut s.metadata["representations"][1];
+        rep["encoded_bytes"] = json!(bytes.len());
+        rep["original_width"] = json!(2);
+        rep["original_height"] = json!(2);
+        rep["stored_width"] = json!(2);
+        rep["stored_height"] = json!(2);
+        rep["crop_in_source_pixels"] = json!({"x": 0, "y": 0, "width": 2, "height": 2});
+        rep["opaque_masks_in_stored_pixels"] = json!([{"x": 0, "y": 0, "width": 1, "height": 1}]);
+        s.appshot_meta = Some(AppshotMeta {
+            tiled_dhash: None,
+            pinned,
+        });
+        s
+    };
+
+    let s1 = make_img(&j, "pinned-only", &pinned_only_png, true);
+    register(&mut j, &s1);
+    commit(&mut j, s1);
+
+    // Pinned-only payload contributes 0 unpinned bytes so ring eviction never scans unnecessarily.
+    let now = canonical(&j.now()).unwrap();
+    let total = integer(j.db.scalar(RING_SIZE_SQL, &[Param::Text(&now)]).unwrap()).unwrap() as u64;
+    assert_eq!(
+        total, 0,
+        "pinned-only image must not count toward ring size"
+    );
+
+    // A deduplicated payload referenced by both a pinned and an unpinned observation is still
+    // protected by the pinned reference, so RING_SIZE_SQL must exclude it too.
+    let s2 = make_img(&j, "shared-pinned", &shared_png, true);
+    commit(&mut j, s2);
+    let s3 = make_img(&j, "shared-unpinned", &shared_png, false);
+    commit(&mut j, s3);
+    let total = integer(j.db.scalar(RING_SIZE_SQL, &[Param::Text(&now)]).unwrap()).unwrap() as u64;
+    assert_eq!(
+        total, 0,
+        "shared payload with a live pinned ref must not count toward unpinned ring size"
+    );
+
+    // Purely unpinned payload counts exactly its own byte length.
+    let s4 = make_img(&j, "unpinned-only", &unpinned_png, false);
+    let (unpinned_id, _) = commit(&mut j, s4);
+    let total = integer(j.db.scalar(RING_SIZE_SQL, &[Param::Text(&now)]).unwrap()).unwrap() as u64;
+    assert_eq!(total, unpinned_png.len() as u64);
+
+    // Evicting down to 0 removes ONLY the purely unpinned observation's image.
+    let evicted = j.evict_image_ring(0).unwrap();
+    assert_eq!(evicted, vec![unpinned_id]);
+    let after = integer(j.db.scalar(RING_SIZE_SQL, &[Param::Text(&now)]).unwrap()).unwrap() as u64;
+    assert_eq!(after, 0);
+}

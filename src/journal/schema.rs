@@ -1013,7 +1013,10 @@ impl<'de> Deserialize<'de> for TrustedTextStream {
         impl<'de> de::DeserializeSeed<'de> for BlocksSeed {
             type Value = TrustedTextStream;
 
-            fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+            fn deserialize<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
                 deserializer.deserialize_seq(BlocksVisitor)
             }
         }
