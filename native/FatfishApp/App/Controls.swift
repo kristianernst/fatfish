@@ -1,10 +1,12 @@
 import FatfishCore
 import SwiftUI
 
-/// A squircle icon: an app's own icon (or its initial until loaded) or an SF Symbol glyph.
+/// A squircle icon: an app's own macOS icon, a first-class supported app/source vector mark,
+/// an SF Symbol glyph, or an initial fallback for unknown apps.
 struct ItemIcon: View {
     enum Mark {
-        case app(String)
+        case app(String, bundleID: String? = nil)
+        case glyph(SupportedAppGlyph)
         case symbol(String, scale: Image.Scale = .small)
     }
 
@@ -19,9 +21,16 @@ struct ItemIcon: View {
         self.size = size
         self.label = item.app.name
         self.mark = switch item.kind {
-        case .appshot: .app(item.app.name)
-        case .note: .symbol("note.text", scale: .medium)
-        case .code: .symbol("chevron.left.forwardslash.chevron.right", scale: .small)
+        case .appshot: .app(item.app.name, bundleID: item.app.bundleID)
+        case .note: .glyph(.note)
+        case .code:
+            if let feeder = item.feeder {
+                .glyph(SupportedApps.glyph(for: feeder))
+            } else if let glyph = SupportedApps.glyph(forAppName: item.app.name, bundleID: item.app.bundleID) {
+                .glyph(glyph)
+            } else {
+                .symbol("chevron.left.forwardslash.chevron.right", scale: .small)
+            }
         }
     }
 
@@ -37,8 +46,13 @@ struct ItemIcon: View {
         Group {
             if let icon = appName.flatMap({ model.icons[$0] }) {
                 Image(nsImage: icon).resizable().interpolation(.high)
+            } else if let brandImage = officialBrandImage {
+                Image(nsImage: brandImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
             } else {
-                glyph
+                fallbackGlyph
                     .font(.tile(size))
                     .foregroundStyle(palette.icon.color)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -54,13 +68,37 @@ struct ItemIcon: View {
     }
 
     private var appName: String? {
-        if case .app(let name) = mark { name } else { nil }
+        switch mark {
+        case .app(let name, _): name
+        case .glyph(.cursor): "Cursor"
+        case .glyph, .symbol: nil
+        }
     }
 
-    @ViewBuilder private var glyph: some View {
+    private var officialBrandImage: NSImage? {
         switch mark {
-        case .app(let name): Text(name.prefix(1))
-        case .symbol(let symbol, let scale): Image(systemName: symbol).imageScale(scale)
+        case .app(let name, let bundleID):
+            SupportedApps.glyph(forAppName: name, bundleID: bundleID)
+                .flatMap(OfficialBrandIcon.image(for:))
+        case .glyph(let supported):
+            OfficialBrandIcon.image(for: supported)
+        case .symbol:
+            nil
+        }
+    }
+
+    @ViewBuilder private var fallbackGlyph: some View {
+        switch mark {
+        case .app(let name, let bundleID):
+            if let supported = SupportedApps.glyph(forAppName: name, bundleID: bundleID) {
+                Image(systemName: supported.fallbackSymbol).imageScale(.small)
+            } else {
+                Text(name.prefix(1))
+            }
+        case .glyph(let supported):
+            Image(systemName: supported.fallbackSymbol).imageScale(.small)
+        case .symbol(let symbol, let scale):
+            Image(systemName: symbol).imageScale(scale)
         }
     }
 }

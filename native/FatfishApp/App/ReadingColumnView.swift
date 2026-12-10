@@ -12,6 +12,7 @@ struct ReadingColumn: View {
     let highlightsItem: Bool
     let takeKeyboard: () -> Void
     @State private var expandedDuplicateGroups: Set<String> = []
+    @State private var expandedBodyItems: Set<String> = []
 
     var body: some View {
         // ZStack + Color.clear ensures ReadingColumn always claims its remaining horizontal width
@@ -35,6 +36,7 @@ struct ReadingColumn: View {
         .clipped()
         .onChange(of: model.selection) { _, _ in
             expandedDuplicateGroups.removeAll()
+            expandedBodyItems.removeAll()
         }
         .onChange(of: model.itemSelection) { _, selectedID in
             guard let selectedID, let moment = model.selected else { return }
@@ -94,6 +96,7 @@ struct ReadingColumn: View {
                     ItemEntry(
                         item: item,
                         highlighted: highlightsItem && item.id == model.itemSelection,
+                        bodyExpanded: bodyExpandedBinding(for: item.id),
                         takeKeyboard: takeKeyboard
                     )
                     .onTapGesture {
@@ -105,6 +108,7 @@ struct ReadingColumn: View {
                         NearDuplicateDisclosure(
                             duplicates: nearDuplicates,
                             expanded: expandedBinding(for: entry.id),
+                            bodyExpanded: bodyExpandedBinding,
                             highlightsItem: highlightsItem,
                             indented: true,
                             takeKeyboard: takeKeyboard
@@ -116,12 +120,26 @@ struct ReadingColumn: View {
                 NearDuplicateDisclosure(
                     duplicates: duplicates,
                     expanded: expandedBinding(for: entry.id),
+                    bodyExpanded: bodyExpandedBinding,
                     highlightsItem: highlightsItem,
                     indented: false,
                     takeKeyboard: takeKeyboard
                 )
             }
         }
+    }
+
+    private func bodyExpandedBinding(for id: String) -> Binding<Bool> {
+        Binding(
+            get: { expandedBodyItems.contains(id) },
+            set: { isExpanded in
+                if isExpanded {
+                    expandedBodyItems.insert(id)
+                } else {
+                    expandedBodyItems.remove(id)
+                }
+            }
+        )
     }
 
     private func expandedBinding(for id: String) -> Binding<Bool> {
@@ -227,6 +245,7 @@ private struct NearDuplicateDisclosure: View {
 
     let duplicates: [MomentItem]
     @Binding var expanded: Bool
+    let bodyExpanded: (String) -> Binding<Bool>
     let highlightsItem: Bool
     let indented: Bool
     let takeKeyboard: () -> Void
@@ -271,6 +290,7 @@ private struct NearDuplicateDisclosure: View {
                         ItemEntry(
                             item: duplicate,
                             highlighted: highlightsItem && duplicate.id == model.itemSelection,
+                            bodyExpanded: bodyExpanded(duplicate.id),
                             takeKeyboard: takeKeyboard
                         )
                         .onTapGesture {
@@ -295,6 +315,7 @@ private struct ItemEntry: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: MomentItem
     let highlighted: Bool
+    @Binding var bodyExpanded: Bool
     let takeKeyboard: () -> Void
     @State private var rowHovered = false
     @State private var pictureHovered = false
@@ -334,12 +355,15 @@ private struct ItemEntry: View {
                     pictureThumbnail(palette: palette)
                 }
                 if !item.body.isEmpty {
-                    Text(item.body)
-                        .font(item.kind == .code ? .readingCode : .readingBody)
-                        .lineSpacing(Metric.bodyLineSpacing)
-                        .foregroundStyle(palette.ink2.color)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .modifier(SelectableText())
+                    CollapsibleBodyText(
+                        text: item.body,
+                        isCode: item.kind == .code,
+                        expanded: $bodyExpanded,
+                        onSelect: {
+                            model.itemSelection = item.id
+                            takeKeyboard()
+                        }
+                    )
                 }
                 if let provenance = item.provenance {
                     HStack(spacing: 4) {
@@ -396,6 +420,109 @@ private struct ItemEntry: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel("Picture of \(item.title)")
             .accessibilityAction { openLightbox() }
+    }
+}
+
+/// Renders short item bodies inline without clutter, and folds long/raw bodies behind a calm
+/// semi-visible gradient fade that expands in place on click.
+private struct CollapsibleBodyText: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let text: String
+    let isCode: Bool
+    @Binding var expanded: Bool
+    let onSelect: () -> Void
+    @State private var hovered = false
+
+    private var collapsible: Bool {
+        BodyCollapsePolicy.shouldCollapse(text)
+    }
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        if !collapsible {
+            plainText(palette: palette)
+        } else if expanded {
+            VStack(alignment: .leading, spacing: 4) {
+                plainText(palette: palette)
+                Button {
+                    withAnimation(reduceMotion ? Motion.reduced : Motion.quick) {
+                        expanded = false
+                    }
+                    onSelect()
+                } label: {
+                    disclosureLabel("Show less", chevron: "chevron.up", palette: palette)
+                }
+                .buttonStyle(.plain)
+                .onHover { hovered = $0 }
+                .accessibilityLabel("Show less text")
+                .accessibilityValue("Expanded")
+            }
+        } else {
+            Button {
+                withAnimation(reduceMotion ? Motion.reduced : Motion.quick) {
+                    expanded = true
+                }
+                onSelect()
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(text)
+                        .font(isCode ? .readingCode : .readingBody)
+                        .lineSpacing(Metric.bodyLineSpacing)
+                        .foregroundStyle(palette.ink2.color)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, maxHeight: isCode ? 72 : 76, alignment: .topLeading)
+                        .clipped()
+                        .opacity(hovered ? 0.96 : 0.78)
+                        .mask {
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .black, location: 0.0),
+                                    .init(color: .black.opacity(0.90), location: 0.34),
+                                    .init(color: .black.opacity(0.36), location: 0.76),
+                                    .init(color: .clear, location: 1.0),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        }
+                    disclosureLabel(BodyCollapsePolicy.showFullLabel(for: text), chevron: "chevron.down", palette: palette)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+            .help("Click to show full text")
+            .accessibilityLabel(BodyCollapsePolicy.showFullLabel(for: text))
+            .accessibilityValue("Collapsed")
+        }
+    }
+
+    private func plainText(palette: AppPalette) -> some View {
+        Text(text)
+            .font(isCode ? .readingCode : .readingBody)
+            .lineSpacing(Metric.bodyLineSpacing)
+            .foregroundStyle(palette.ink2.color)
+            .fixedSize(horizontal: false, vertical: true)
+            .modifier(SelectableText())
+    }
+
+    private func disclosureLabel(_ title: String, chevron: String, palette: AppPalette) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
+                .font(.quiet)
+            Image(systemName: chevron)
+                .font(.badge)
+                .accessibilityHidden(true)
+        }
+        .foregroundStyle(hovered ? palette.ink.color : palette.ink3.color)
+        .padding(.horizontal, 7)
+        .frame(height: 20)
+        .background(hovered ? palette.quietFill : .clear, in: .capsule)
+        .padding(.leading, -7)
     }
 }
 

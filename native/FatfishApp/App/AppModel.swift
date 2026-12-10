@@ -395,6 +395,14 @@ final class AppModel {
         itemSelection = nil
     }
 
+    func setSyntheticMoments(_ moments: [Moment]) {
+        guard isSynthetic else { return }
+        timelineError = nil
+        sections = MomentDaySection.sections(of: moments, calendar: SyntheticFatfishData.calendar)
+        selection = sections.first?.moments.first?.id
+        itemSelection = nil
+    }
+
     func setSyntheticUpdateState(_ state: UpdateCheckState) {
         guard isSynthetic else { return }
         updateState = state
@@ -469,8 +477,15 @@ final class AppModel {
             var apps: [String] = []
             for section in sections {
                 for moment in section.moments {
-                    for item in moment.items where item.kind == .appshot && seen.insert(item.app.name).inserted {
-                        apps.append(item.app.name)
+                    for item in moment.items {
+                        let lookupName: String? = switch item.kind {
+                        case .appshot: item.app.name
+                        case .code where item.feeder == .cursor: "Cursor"
+                        case .code, .note: nil
+                        }
+                        if let lookupName, seen.insert(lookupName).inserted {
+                            apps.append(lookupName)
+                        }
                     }
                 }
             }

@@ -79,9 +79,19 @@ private func item(_ id: String, _ time: String, _ kind: ItemKind = .appshot, _ a
         // An app called Notes and a note are not the same source.
         let both = try #require(Moment(items: [item("a", "09:00", .appshot, "Notes"), item("b", "09:01", .note, "Notes")]))
         #expect(both.leadItems.count == 2)
-        // A commit and a prompt are both code: one glyph says so.
-        let code = try #require(Moment(items: [item("a", "09:00", .code, "Git"), item("b", "09:01", .code, "Claude Code")]))
-        #expect(code.leadItems.map(\.id) == ["b"])
+        // Two commits from Git share one glyph; distinct sources (Git + Claude Code) stack separately.
+        let sameCode = try #require(Moment(items: [
+            item("a", "09:00", .code, "Git"),
+            item("b", "09:01", .code, "Git"),
+        ]))
+        #expect(sameCode.leadItems.map(\.id) == ["b"])
+        let distinctCode = try #require(Moment(items: [
+            MomentItem(id: "a", kind: .code, app: AppIdentity(name: "Git"), title: "Git a", capturedAt: at(7, "09:00"), feeder: .git),
+            MomentItem(id: "b", kind: .code, app: AppIdentity(name: "Claude Code"), title: "Claude b", capturedAt: at(7, "09:01"), feeder: .transcript),
+            MomentItem(id: "c", kind: .code, app: AppIdentity(name: "Codex"), title: "Codex c", capturedAt: at(7, "09:02"), feeder: .codex),
+            MomentItem(id: "d", kind: .code, app: AppIdentity(name: "Cursor"), title: "Cursor d", capturedAt: at(7, "09:03"), feeder: .cursor),
+        ]))
+        #expect(distinctCode.leadItems.map(\.id) == ["d", "c", "b"])
     }
 
     @Test(arguments: SyntheticFatfishData.moments)

@@ -457,7 +457,8 @@ extension MomentItem {
             id: hit.id, kind: kind, app: AppIdentity(name: app), place: kind == .appshot ? nil : hit.locator,
             title: lines.first.map { $0.trimmingCharacters(in: .whitespaces) } ?? app,
             body: lines.count > 1 ? lines[1].trimmingCharacters(in: .whitespacesAndNewlines) : "",
-            capturedAt: capturedAt, hasImage: hit.resolvedHasImage, nearDuplicateOf: hit.nearDuplicateOf)
+            capturedAt: capturedAt, hasImage: hit.resolvedHasImage, nearDuplicateOf: hit.nearDuplicateOf,
+            feeder: feeder)
     }
 }
 
@@ -531,7 +532,7 @@ struct MomentsReply: Decodable {
                     return MomentItem(
                         id: item.id, kind: item.kind, app: item.app, place: item.place,
                         title: item.title, body: item.body, capturedAt: item.capturedAt, hasImage: true,
-                        nearDuplicateOf: item.nearDuplicateOf)
+                        nearDuplicateOf: item.nearDuplicateOf, feeder: item.feeder)
                 }
             }
             return Moment(

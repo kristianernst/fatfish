@@ -24,7 +24,10 @@ targets:
     deploymentTarget: "26.0"
     sources:
       - path: App
-        excludes: ["Info.plist"]
+        excludes: ["Info.plist", "AppIcons"]
+      - path: App/AppIcons
+        type: folder
+        buildPhase: resources
       - path: ../AppIcon.icns
         buildPhase: resources
       - path: ../MenuBarIcon.png
