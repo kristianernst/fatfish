@@ -4,7 +4,7 @@ import Foundation
 import Observation
 
 /// Bounded LRU caches for downsampled moment thumbnails, confirmed missing pictures, and
-/// rasterized 36x36 app icons, loaded asynchronously off `@MainActor`.
+/// rasterized Retina 64x64 app icons, loaded asynchronously off `@MainActor`.
 @MainActor
 @Observable
 public final class MediaCache {
@@ -18,7 +18,7 @@ public final class MediaCache {
     /// Items whose image lookup confirmed no picture exists (prevents stuck placeholders in mixed moments).
     /// Strictly bounded via `missingPictureCache` so memory stays capped across long sessions.
     public private(set) var missingPictures: Set<MomentItem.ID> = []
-    /// Rasterized 36x36 app icons.
+    /// Rasterized 64x64 Retina app icons.
     public private(set) var icons: [String: NSImage] = [:]
 
     @ObservationIgnored private let viewsDirectory: URL
@@ -152,7 +152,7 @@ public final class MediaCache {
         return decoded
     }
 
-    /// Asynchronously resolves and caches 36x36 rasterized icons for `apps` in one batch off MainActor.
+    /// Asynchronously resolves and caches 64x64 Retina rasterized icons for `apps` in one batch off MainActor.
     /// Guarded by `iconGeneration` (not `Task.isCancelled`) so a scrolled-away row still delivers
     /// its decoded icons without poisoning `iconAttempted`. Tracks misses in LRU order so
     /// `iconAttempted` stays strictly bounded to `maxCachedIcons`.
@@ -185,16 +185,25 @@ public final class MediaCache {
         let safe = missing.filter { iconAttempted.contains($0) && SecureImageLoader.isSafeAppName($0) }
         guard !safe.isEmpty else { return }
         let safeSet = Set(safe)
-        var runningBundles: [String: URL] = [:]
+        var runningByName: [String: URL] = [:]
+        var runningByBundleID: [String: URL] = [:]
         for running in NSWorkspace.shared.runningApplications {
-            if let name = running.localizedName, safeSet.contains(name), runningBundles[name] == nil, let url = running.bundleURL {
-                runningBundles[name] = url
+            guard let url = running.bundleURL else { continue }
+            if let name = running.localizedName, safeSet.contains(name), runningByName[name] == nil {
+                runningByName[name] = url
+            }
+            if let bundleID = running.bundleIdentifier?.lowercased(), runningByBundleID[bundleID] == nil {
+                runningByBundleID[bundleID] = url
             }
         }
 
         var loaded: [(String, NSImage)] = []
         for app in safe {
-            if let image = await SecureImageLoader.loadAppIcon(named: app, runningBundleURL: runningBundles[app]) {
+            let runningURL = runningByName[app]
+                ?? SupportedApps.bundleIDs(forAppName: app)
+                    .compactMap { runningByBundleID[$0.lowercased()] }
+                    .first
+            if let image = await SecureImageLoader.loadAppIcon(named: app, runningBundleURL: runningURL) {
                 loaded.append((app, image))
             }
         }

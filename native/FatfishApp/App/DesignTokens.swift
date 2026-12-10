@@ -97,7 +97,7 @@ enum Metric {
     /// The ring in the row's own colour that keeps stacked tiles apart.
     static let iconRing: CGFloat = 1.25
     /// How far a stacked icon tucks under the one before it.
-    static let iconOverlap: CGFloat = -6
+    static let iconOverlap: CGFloat = -3.5
 
     static let pillRadius: CGFloat = 28
     static let cardRadius: CGFloat = 12

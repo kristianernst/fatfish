@@ -15,6 +15,8 @@ public struct AppIdentity: Hashable, Sendable {
 public struct MomentItem: Identifiable, Hashable, Sendable {
     public let id: String
     public let kind: ItemKind
+    /// Which capture source stored this item, when known (`git`, `shell`, `transcript`, `codex`, `cursor`, `note`, `window`).
+    public let feeder: Feeder?
     /// The app a window belonged to. For a note or code, what stored it.
     public let app: AppIdentity
     /// The repo folder a commit or a note belongs to.
@@ -28,10 +30,11 @@ public struct MomentItem: Identifiable, Hashable, Sendable {
 
     public init(
         id: String, kind: ItemKind, app: AppIdentity, place: String? = nil, title: String, body: String = "",
-        capturedAt: Date, hasImage: Bool = false, nearDuplicateOf: String? = nil
+        capturedAt: Date, hasImage: Bool = false, nearDuplicateOf: String? = nil, feeder: Feeder? = nil
     ) {
         self.id = id
         self.kind = kind
+        self.feeder = feeder
         self.app = app
         self.place = place
         self.title = title
@@ -39,6 +42,15 @@ public struct MomentItem: Identifiable, Hashable, Sendable {
         self.capturedAt = capturedAt
         self.hasImage = hasImage
         self.nearDuplicateOf = nearDuplicateOf
+    }
+
+    /// Distinct identity used to deduplicate stacked icons on a timeline row.
+    var stackKey: String {
+        switch kind {
+        case .appshot: "app \(app.name)"
+        case .note: "note"
+        case .code: "code \(feeder?.rawValue ?? app.name)"
+        }
     }
 }
 
@@ -65,12 +77,12 @@ public struct Moment: Identifiable, Hashable, Sendable {
         self.startedAt = startedAt ?? oldest.capturedAt
     }
 
-    /// The icons a row stacks: one item per app, then one per other kind of thing, three at most.
+    /// The icons a row stacks: one item per app, then one per distinct source, three at most.
     /// The rest are not shown and not counted.
     public var leadItems: [MomentItem] {
         var seen: Set<String> = []
         let windowsFirst = items.filter { $0.kind == .appshot } + items.filter { $0.kind != .appshot }
-        return Array(windowsFirst.filter { seen.insert($0.kind == .appshot ? "app \($0.app.name)" : "\($0.kind)").inserted }.prefix(Self.maxStackedApps))
+        return Array(windowsFirst.filter { seen.insert($0.stackKey).inserted }.prefix(Self.maxStackedApps))
     }
 }
 

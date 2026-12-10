@@ -310,6 +310,157 @@ enum QACapture {
                     model.voiceNotesEnabled = true
                 },
             ]
+            + both("19-reading-collapsed-raw-1080x720", size: Metric.window, view: AnyView(WindowStandIn(size: Metric.window))) {
+                model.closeLightbox()
+                model.clearSearch()
+                model.voiceNotesEnabled = false
+                let now = SyntheticFatfishData.now
+                let rawDump = """
+                    Search index rebuild · 14,820 items indexed in 182 ms
+                    ## Visible screen text
+                    Sidebar · Timeline · Reading Column · Search
+                    Filter: All · Windows · Notes · Code · Pictures
+                    src/journal/read.rs:418 — hybrid RRF fusion (BM25 + dense vectors)
+                    src/engine/lens.rs:142 — app bundle lookup for Ghostty, Zed, Cursor, Linear
+                    tests/search_eval.rs — recall@10 = 0.94, MRR = 0.89, 0 regressions
+                    Status: local journal encrypted · zero network · capture live
+                    """
+                let longDiff = """
+                    src/appshot/ocr.rs      | 84 ++++++++++++++++++++++-----
+                    src/journal/read.rs     | 42 +++++++++++---
+                    src/engine/lens.rs      | 19 ++++++
+                    native/AppGlyph.swift   | 210 ++++++++++++++++++++++++++++++++++++
+                    native/Controls.swift   | 31 +++++++---
+                    5 files changed, 355 insertions(+), 31 deletions(-)
+                    """
+                let showcase = [
+                    Moment(
+                        id: "qa-raw-1",
+                        title: "App icons & semi-visible raw text",
+                        items: [
+                            MomentItem(
+                                id: "qa-raw-claude",
+                                kind: .code,
+                                app: AppIdentity(name: "Claude Code"),
+                                place: "fatfish",
+                                title: "Add first-class icons for supported apps and collapse long raw captures",
+                                body: "Keep short notes expanded inline and fold long dumps behind a subtle fade.",
+                                capturedAt: now,
+                                feeder: .transcript
+                            ),
+                            MomentItem(
+                                id: "qa-raw-ghostty",
+                                kind: .appshot,
+                                app: AppIdentity(name: "Ghostty"),
+                                title: "cargo test --workspace — Ghostty",
+                                body: rawDump,
+                                capturedAt: now.addingTimeInterval(-90)
+                            ),
+                            MomentItem(
+                                id: "qa-raw-git",
+                                kind: .code,
+                                app: AppIdentity(name: "Git"),
+                                place: "fatfish",
+                                title: "feat(app): first-class icons and collapsible raw text",
+                                body: longDiff,
+                                capturedAt: now.addingTimeInterval(-180),
+                                feeder: .git
+                            ),
+                        ],
+                        startedAt: now.addingTimeInterval(-180)
+                    )!,
+                    Moment(
+                        id: "qa-raw-2",
+                        title: "Linear · Codex · Cursor triage",
+                        items: [
+                            MomentItem(
+                                id: "qa-raw-linear",
+                                kind: .appshot,
+                                app: AppIdentity(name: "Linear"),
+                                title: "Search quality & Liquid Glass menus",
+                                body: "Triage open polish items before release.",
+                                capturedAt: now.addingTimeInterval(-3600)
+                            ),
+                            MomentItem(
+                                id: "qa-raw-codex",
+                                kind: .code,
+                                app: AppIdentity(name: "Codex"),
+                                place: "fatfish",
+                                title: "Audit bundle ID resolution for macOS apps",
+                                capturedAt: now.addingTimeInterval(-3660),
+                                feeder: .codex
+                            ),
+                            MomentItem(
+                                id: "qa-raw-cursor",
+                                kind: .code,
+                                app: AppIdentity(name: "Cursor"),
+                                place: "fatfish",
+                                title: "Verify WCAG AA contrast on dark graphite",
+                                capturedAt: now.addingTimeInterval(-3720),
+                                feeder: .cursor
+                            ),
+                        ],
+                        startedAt: now.addingTimeInterval(-3720)
+                    )!,
+                    Moment(
+                        id: "qa-raw-3",
+                        title: "Chrome · Figma · Slack · VS Code",
+                        items: [
+                            MomentItem(
+                                id: "qa-raw-chrome",
+                                kind: .appshot,
+                                app: AppIdentity(name: "Google Chrome"),
+                                title: "RFC 0042 — Google Chrome",
+                                capturedAt: now.addingTimeInterval(-7200)
+                            ),
+                            MomentItem(
+                                id: "qa-raw-figma",
+                                kind: .appshot,
+                                app: AppIdentity(name: "Figma"),
+                                title: "Menu icons & Liquid Glass tokens",
+                                capturedAt: now.addingTimeInterval(-7240)
+                            ),
+                            MomentItem(
+                                id: "qa-raw-slack",
+                                kind: .appshot,
+                                app: AppIdentity(name: "Slack"),
+                                title: "#design-review — Slack",
+                                capturedAt: now.addingTimeInterval(-7280)
+                            ),
+                        ],
+                        startedAt: now.addingTimeInterval(-7280)
+                    )!,
+                    Moment(
+                        id: "qa-raw-4",
+                        title: "VS Code · Obsidian · Zed",
+                        items: [
+                            MomentItem(
+                                id: "qa-raw-vscode",
+                                kind: .appshot,
+                                app: AppIdentity(name: "Visual Studio Code"),
+                                title: "ReadingColumnView.swift",
+                                capturedAt: now.addingTimeInterval(-10800)
+                            ),
+                            MomentItem(
+                                id: "qa-raw-obsidian",
+                                kind: .appshot,
+                                app: AppIdentity(name: "Obsidian"),
+                                title: "Release checklist",
+                                capturedAt: now.addingTimeInterval(-10840)
+                            ),
+                            MomentItem(
+                                id: "qa-raw-zed",
+                                kind: .appshot,
+                                app: AppIdentity(name: "Zed"),
+                                title: "lens.rs — Zed",
+                                capturedAt: now.addingTimeInterval(-10880)
+                            ),
+                        ],
+                        startedAt: now.addingTimeInterval(-10880)
+                    )!,
+                ]
+                model.setSyntheticMoments(showcase)
+            }
 
         let status = await Snapshot.render(cases: cases, model: model, to: directory, okPrefix: "QA OK ", failPrefix: "QA FAIL: ")
         model.voiceNotesEnabled = false

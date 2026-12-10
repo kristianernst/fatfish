@@ -220,25 +220,56 @@ public enum SecureImageLoader {
         return NSImage(cgImage: cgImage, size: NSSize(width: CGFloat(cgImage.width) / 2, height: CGFloat(cgImage.height) / 2))
     }
 
-    /// Resolves and rasterizes an installed app's icon to a tiny `36x36` px bitmap off `@MainActor`,
-    /// rejecting any traversal characters in `app`.
-    public static func loadAppIcon(named app: String, runningBundleURL: URL?) async -> NSImage? {
+    /// Resolves and rasterizes an installed app's icon to a crisp Retina `64x64` px bitmap off
+    /// `@MainActor`, rejecting any traversal characters in `app`. Resolution order:
+    /// 1. `runningBundleURL` (already matched from `NSWorkspace.shared.runningApplications`)
+    /// 2. LaunchServices lookup (`NSWorkspace.shared.urlForApplication(withBundleIdentifier:)`)
+    ///    across canonical bundle IDs in `SupportedApps` (covers CoreServices like `Finder`,
+    ///    aliased `.app` names like `Code` -> `Visual Studio Code.app`, `iTerm2` -> `iTerm.app`,
+    ///    and apps installed in custom directories)
+    /// 3. Direct `<folder>/<app>.app` probe across standard Applications directories.
+    public static func loadAppIcon(
+        named app: String,
+        runningBundleURL: URL?,
+        bundleID: String? = nil
+    ) async -> NSImage? {
         guard isSafeAppName(app) else { return nil }
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
-                let homeApps = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Applications").path
-                let folders = ["/Applications", "/System/Applications", "/System/Applications/Utilities", homeApps]
-                let bundleURL = runningBundleURL ?? folders
-                    .map { URL(fileURLWithPath: $0).appendingPathComponent(app + ".app") }
-                    .first { FileManager.default.fileExists(atPath: $0.path) }
+                let bundleURL = runningBundleURL
+                    ?? resolveInstalledBundleURL(forAppName: app, bundleID: bundleID)
                 guard let bundleURL else {
                     continuation.resume(returning: nil)
                     return
                 }
                 let raw = NSWorkspace.shared.icon(forFile: bundleURL.path)
-                continuation.resume(returning: rasterizeIcon(raw, pixels: 36))
+                continuation.resume(returning: rasterizeIcon(raw, pixels: 64))
             }
         }
+    }
+
+    /// Resolves an installed macOS `.app` bundle URL via explicit `bundleID`, `SupportedApps`
+    /// bundle IDs, or standard Applications folder lookup.
+    public static func resolveInstalledBundleURL(forAppName app: String, bundleID: String? = nil) -> URL? {
+        guard isSafeAppName(app) else { return nil }
+        let workspace = NSWorkspace.shared
+        var candidateIDs: [String] = []
+        if let bundleID, !bundleID.isEmpty {
+            candidateIDs.append(bundleID)
+        }
+        for knownID in SupportedApps.bundleIDs(forAppName: app) where !candidateIDs.contains(knownID) {
+            candidateIDs.append(knownID)
+        }
+        for candidateID in candidateIDs {
+            if let url = workspace.urlForApplication(withBundleIdentifier: candidateID) {
+                return url
+            }
+        }
+        let homeApps = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Applications").path
+        let folders = ["/Applications", "/System/Applications", "/System/Applications/Utilities", homeApps]
+        return folders
+            .map { URL(fileURLWithPath: $0).appendingPathComponent(app + ".app") }
+            .first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     /// Rejects path separators, NUL bytes, `.` and `..` before probing `/Applications`.

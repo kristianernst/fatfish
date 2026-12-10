@@ -570,8 +570,9 @@ extension View {
 /// How far a setting that belongs to the one above it is set in: aligned with the parent's label.
 let subIndent: CGFloat = Metric.settingIconWidth + 10
 
-/// A row of settings: a quiet leading icon, its name, a smaller muted detail line only when
-/// helpful, and its control at the trailing edge, which never truncates.
+/// A row of settings: a quiet leading icon (an SF Symbol or a first-class source/app glyph), its
+/// name, a smaller muted detail line only when helpful, and its control at the trailing edge,
+/// which never truncates.
 struct SettingRow<Control: View>: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -580,6 +581,7 @@ struct SettingRow<Control: View>: View {
     var detail: String? = nil
     var detailFont: Font = .quiet
     var symbol: String? = nil
+    var glyph: SupportedAppGlyph? = nil
     var help: String? = nil
     var indent: CGFloat = 0
     var compact = false
@@ -588,7 +590,12 @@ struct SettingRow<Control: View>: View {
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
         let row = HStack(spacing: 10) {
-            if let symbol {
+            if let glyph {
+                AppGlyphView(glyph: glyph, side: compact ? 13 : 16)
+                    .foregroundStyle(hovered ? palette.icon.color : palette.ink3.color)
+                    .frame(width: Metric.settingIconWidth, alignment: .center)
+                    .accessibilityHidden(true)
+            } else if let symbol {
                 Image(systemName: symbol)
                     .font(compact ? .compactControl : .rowIcon)
                     .foregroundStyle(hovered ? palette.icon.color : palette.ink3.color)
@@ -621,20 +628,6 @@ struct SettingRow<Control: View>: View {
     }
 }
 
-private extension Feeder {
-    var symbol: String {
-        switch self {
-        case .git: "arrow.triangle.branch"
-        case .note: "note.text"
-        case .window: "macwindow"
-        case .shell: "terminal"
-        case .transcript: "sparkles"
-        case .codex: "chevron.left.forwardslash.chevron.right"
-        case .cursor: "cursorarrow.rays"
-        }
-    }
-}
-
 struct SourceRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
@@ -650,7 +643,12 @@ struct SourceRow: View {
             ? "The text of the front window, when you press \(model.captureShortcut.displayLabel)"
             : source.feeder.summary
         let showGitHookPrompt = source.feeder == .git && source.isOn && !model.isGlobalGitHookInstalled
-        SettingRow(name: source.feeder.label, detail: hotkeyWarning, symbol: source.feeder.symbol, help: help) {
+        SettingRow(
+            name: source.feeder.label,
+            detail: hotkeyWarning,
+            glyph: SupportedApps.glyph(for: source.feeder),
+            help: help
+        ) {
             if showGitHookPrompt {
                 Text("Hook off").font(.quiet).foregroundStyle(palette.ink3.color)
                 Button(model.isInstallingGitHook ? "Installing…" : "Install hook") {
