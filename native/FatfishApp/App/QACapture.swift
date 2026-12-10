@@ -87,12 +87,21 @@ enum QACapture {
         }
         let scopeHost = NSHostingView(rootView: ScopeBar().environment(model))
         let scopeFit = scopeHost.fittingSize
-        guard scopeFit.width <= Metric.timelineWidth else {
-            print("QA FAIL: ScopeBar width \(scopeFit.width) overflows timeline rail width \(Metric.timelineWidth)")
+        guard scopeFit.width <= Metric.minTimelineWidth else {
+            print("QA FAIL: ScopeBar width \(scopeFit.width) overflows minTimelineWidth \(Metric.minTimelineWidth)")
             return 1
         }
         guard scopeFit.height <= Metric.compactControlHeight + 16 else {
             print("QA FAIL: ScopeBar height \(scopeFit.height) wrapped awkwardly onto multiple lines")
+            return 1
+        }
+        // Verify resizable sidebar clamping stays safe across min, default, and wide windows.
+        guard Metric.clampedTimelineWidth(120, windowWidth: Metric.minWindow.width) == Metric.minTimelineWidth,
+            Metric.clampedTimelineWidth(600, windowWidth: Metric.minWindow.width) == Metric.minWindow.width - Metric.minReadingWidth,
+            Metric.clampedTimelineWidth(600, windowWidth: Metric.window.width) == Metric.maxTimelineWidth,
+            Metric.clampedTimelineWidth(Metric.timelineWidth, windowWidth: Metric.window.width) == Metric.timelineWidth
+        else {
+            print("QA FAIL: sidebar width clamping invariants failed")
             return 1
         }
         window.setContentSize(wideSize)

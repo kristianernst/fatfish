@@ -265,9 +265,11 @@ struct ToolbarStandIn: View {
         // The timeline's tonal surface runs up under the toolbar only when the split is shown.
         .background {
             if model.showsTimelineSplit {
-                HStack(spacing: 0) {
-                    palette.surface.color.frame(width: Metric.timelineWidth)
-                    palette.canvas.color
+                GeometryReader { proxy in
+                    HStack(spacing: 0) {
+                        palette.surface.color.frame(width: Metric.clampedTimelineWidth(model.sidebarWidth, windowWidth: proxy.size.width))
+                        palette.canvas.color
+                    }
                 }
             } else {
                 palette.canvas.color
