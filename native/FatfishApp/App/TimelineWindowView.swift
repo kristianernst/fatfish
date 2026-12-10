@@ -1,3 +1,4 @@
+import AppKit
 import FatfishCore
 import SwiftUI
 
@@ -150,6 +151,7 @@ struct TimelineContent: View {
 
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isSnapshot) private var isSnapshot
     let searchActive: Bool
     @State private var pane = Pane.timeline
     @FocusState private var hasKeyboard: Bool
@@ -157,17 +159,38 @@ struct TimelineContent: View {
     var body: some View {
         Group {
             if model.showsTimelineSplit {
-                HStack(spacing: 0) {
-                    TimelineColumn(searchActive: searchActive) {
-                        pane = .timeline
-                        hasKeyboard = true
+                GeometryReader { proxy in
+                    let sidebarWidth = Metric.clampedTimelineWidth(model.sidebarWidth, windowWidth: proxy.size.width)
+                    HStack(spacing: 0) {
+                        TimelineColumn(searchActive: searchActive) {
+                            pane = .timeline
+                            hasKeyboard = true
+                        }
+                        .frame(width: sidebarWidth)
+                        .background { WindowBackdrop(surface: .sidebar).ignoresSafeArea() }
+                        .overlay(alignment: .trailing) {
+                            if !isSnapshot {
+                                SidebarResizeHandle(
+                                    width: sidebarWidth,
+                                    windowWidth: proxy.size.width,
+                                    onChange: { model.sidebarWidth = $0 },
+                                    onCommit: { model.saveSidebarWidth() },
+                                    onReset: {
+                                        withAnimation(reduceMotion ? Motion.reduced : Motion.quick) {
+                                            model.resetSidebarWidth()
+                                        }
+                                    }
+                                )
+                                .offset(x: 4)
+                            }
+                        }
+                        .zIndex(1)
+                        ReadingColumn(highlightsItem: pane == .reading) {
+                            pane = .reading
+                            hasKeyboard = true
+                        }
                     }
-                    .frame(width: Metric.timelineWidth)
-                    .background { WindowBackdrop(surface: .sidebar).ignoresSafeArea() }
-                    ReadingColumn(highlightsItem: pane == .reading) {
-                        pane = .reading
-                        hasKeyboard = true
-                    }
+                    .coordinateSpace(name: "timelineSplit")
                 }
             } else if model.status == nil && !model.isSynthetic {
                 // The bare ground while the first status returns, so no empty state flashes by.
@@ -369,8 +392,8 @@ private struct MomentRow: View {
             IconStack(items: moment.leadItems, ring: ring)
                 .frame(width: IconStack.width(Metric.icon), alignment: .leading)
             Text(moment.title)
-                .font(.rowTitle)
-                .foregroundStyle(palette.ink.color)
+                .font(selected ? .rowTitleSelected : .rowTitle)
+                .foregroundStyle(selected || hovered ? palette.ink.color : palette.ink2.color)
                 .lineLimit(1)
             Spacer(minLength: 0)
         }
@@ -381,6 +404,84 @@ private struct MomentRow: View {
         .onHover { hovered = $0 }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+    }
+}
+
+/// Invisible seam handle that lets a person drag the timeline rail wider or narrower within
+/// comfortable bounds, with a quiet centered grabber pill only while hovering or dragging.
+private struct SidebarResizeHandle: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let width: CGFloat
+    let windowWidth: CGFloat
+    let onChange: (CGFloat) -> Void
+    let onCommit: () -> Void
+    let onReset: () -> Void
+
+    @State private var hovered = false
+    @State private var dragStartWidth: CGFloat?
+    @State private var cursorPushed = false
+
+    private var active: Bool { hovered || dragStartWidth != nil }
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        ZStack {
+            Color.clear
+            Capsule()
+                .fill(palette.ink3.color.opacity(dragStartWidth != nil ? 0.65 : hovered ? 0.35 : 0))
+                .frame(width: 2, height: 36)
+        }
+        .frame(width: 8)
+        .frame(maxHeight: .infinity)
+        .contentShape(.rect)
+        .onHover { isHovering in
+            hovered = isHovering
+            syncCursor()
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .named("timelineSplit"))
+                .onChanged { value in
+                    if dragStartWidth == nil {
+                        dragStartWidth = width
+                        syncCursor()
+                    }
+                    let origin = dragStartWidth ?? width
+                    onChange(Metric.clampedTimelineWidth(origin + value.translation.width, windowWidth: windowWidth))
+                }
+                .onEnded { _ in
+                    dragStartWidth = nil
+                    syncCursor()
+                    onCommit()
+                }
+        )
+        .onTapGesture(count: 2) {
+            onReset()
+        }
+        .onDisappear {
+            if cursorPushed {
+                NSCursor.pop()
+                cursorPushed = false
+            }
+        }
+        .accessibilityElement()
+        .accessibilityLabel("Resize timeline sidebar")
+        .accessibilityValue("\(Int(width)) points")
+        .accessibilityAdjustableAction { direction in
+            let step: CGFloat = direction == .increment ? 20 : -20
+            onChange(Metric.clampedTimelineWidth(width + step, windowWidth: windowWidth))
+            onCommit()
+        }
+    }
+
+    private func syncCursor() {
+        if active && !cursorPushed {
+            NSCursor.resizeLeftRight.push()
+            cursorPushed = true
+        } else if !active && cursorPushed {
+            NSCursor.pop()
+            cursorPushed = false
+        }
     }
 }
 

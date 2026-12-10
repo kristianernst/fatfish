@@ -32,9 +32,10 @@ extension AppPalette {
 
 extension Font {
     /// A timeline row: its title and its real time.
-    static let rowTitle = Font.system(size: 13, weight: .medium)
+    static let rowTitle = Font.system(size: 13, weight: .regular)
+    static let rowTitleSelected = Font.system(size: 13, weight: .medium)
     static let rowTime = Font.system(size: 11).monospacedDigit()
-    static let dayHeader = Font.system(size: 11, weight: .semibold)
+    static let dayHeader = Font.system(size: 11, weight: .medium)
     /// A group's header, Linear style, in ink3.
     static let sectionLabel = Font.system(size: 11, weight: .medium)
 
@@ -77,6 +78,15 @@ enum Metric {
     static let window = CGSize(width: 1080, height: 720)
     static let minWindow = CGSize(width: 820, height: 520)
     static let timelineWidth: CGFloat = 320
+    static let minTimelineWidth: CGFloat = 290
+    static let maxTimelineWidth: CGFloat = 440
+    static let minReadingWidth: CGFloat = 420
+
+    /// Clamps a proposed sidebar width within comfortable bounds while reserving room for reading.
+    static func clampedTimelineWidth(_ proposed: CGFloat, windowWidth: CGFloat) -> CGFloat {
+        let maxAllowed = max(minTimelineWidth, min(maxTimelineWidth, windowWidth - minReadingWidth))
+        return min(maxAllowed, max(minTimelineWidth, proposed.rounded()))
+    }
     static let rowHeight: CGFloat = 36
     static let rowRadius: CGFloat = 8
     static let rowInset: CGFloat = 10

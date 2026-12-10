@@ -178,7 +178,11 @@ final class AppModel {
         }
     }
 
+    /// Resizable timeline sidebar width (clamped to `Metric.minTimelineWidth...Metric.maxTimelineWidth`).
+    var sidebarWidth: CGFloat = Metric.timelineWidth
+
     private static let voiceNotesEnabledKey = "org.fatfish.voiceNotesEnabled"
+    private static let sidebarWidthKey = "org.fatfish.sidebarWidth"
     private static let feederSyncInterval: Duration = .seconds(120)
     private static let manualFeederSyncCooldown: Duration = .seconds(10)
 
@@ -223,10 +227,27 @@ final class AppModel {
             setupStep = SetupProgressStore.load()
             automaticUpdateChecksEnabled = UpdatePreferencesStore.isAutomaticCheckEnabled()
             voiceNotesEnabled = UserDefaults.standard.bool(forKey: Self.voiceNotesEnabledKey)
+            let savedSidebarWidth = UserDefaults.standard.double(forKey: Self.sidebarWidthKey)
+            if savedSidebarWidth > 0 {
+                sidebarWidth = min(Metric.maxTimelineWidth, max(Metric.minTimelineWidth, CGFloat(savedSidebarWidth).rounded()))
+            }
             let savedShortcuts = ShortcutPreferencesStore.loadPair()
             captureShortcut = savedShortcuts.capture
             onboardShortcut = savedShortcuts.onboard
         }
+    }
+
+    func saveSidebarWidth() {
+        guard !isSynthetic else { return }
+        let clamped = min(Metric.maxTimelineWidth, max(Metric.minTimelineWidth, sidebarWidth.rounded()))
+        sidebarWidth = clamped
+        UserDefaults.standard.set(Double(clamped), forKey: Self.sidebarWidthKey)
+    }
+
+    func resetSidebarWidth() {
+        sidebarWidth = Metric.timelineWidth
+        guard !isSynthetic else { return }
+        UserDefaults.standard.removeObject(forKey: Self.sidebarWidthKey)
     }
 
     var appVersionString: String { currentAppVersion.description }
