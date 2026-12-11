@@ -16,6 +16,34 @@ struct TimelineWindowView: View {
                 idealWidth: Metric.window.width,
                 minHeight: Metric.minWindow.height,
                 idealHeight: Metric.window.height)
+            .overlay {
+                LiquidGlassMenuHost()
+            }
+            .overlay(alignment: .bottom) {
+                if let toast = model.toast {
+                    QuietToastBanner(message: toast)
+                        .padding(.bottom, 18)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+            }
+            .animation(Motion.quick, value: model.toast)
+            .confirmationDialog(
+                model.pendingForgetTarget?.confirmationTitle ?? "Forget capture?",
+                isPresented: Binding(
+                    get: { model.pendingForgetTarget != nil },
+                    set: { if !$0 { model.pendingForgetTarget = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Forget for good", role: .destructive) {
+                    Task { await model.executePendingForget() }
+                }
+                Button("Cancel", role: .cancel) {
+                    model.pendingForgetTarget = nil
+                }
+            } message: {
+                Text(model.pendingForgetTarget?.confirmationMessage ?? "")
+            }
             .toolbar { toolbar }
             .sheet(item: $model.sheet) { sheet in
                 Group {
@@ -85,6 +113,11 @@ struct TimelineWindowView: View {
                     .help("Update to \(update.version.description)")
             }
         }
+        if !model.showsFirstRunSetup && !model.isNotInitialized {
+            ToolbarItem(placement: .primaryAction) {
+                SourcesToolbarTrigger()
+            }
+        }
         ToolbarItem(placement: .primaryAction) {
             // With a task open, the same button, filled, goes back to the timeline and returns.
             if model.isShowingOnboard, model.onboard.isOpen {
@@ -139,7 +172,7 @@ extension AppModel {
     /// The timeline and reading column side by side. Not while the first status is on its way, and
     /// not when there is nothing at all to list: then the whole window is one empty canvas.
     var showsTimelineSplit: Bool {
-        !(status == nil && !isSynthetic) && !(sections.isEmpty && !isFiltered)
+        !(status == nil && !isSynthetic) && !(displayedSections.isEmpty && !isFiltered)
     }
 }
 
@@ -229,6 +262,13 @@ struct TimelineContent: View {
     }
 
     private func press(_ press: KeyPress) -> KeyPress.Result {
+        if model.activeMenu != nil {
+            if press.key == .escape {
+                model.dismissMenu()
+                return .handled
+            }
+            return .ignored
+        }
         // Trap navigation keys while LightboxView is open so arrows/j/k/Tab/Return cannot act
         // on the background timeline; allow Command shortcuts (⌘F, ⌘G, ⌘C, ⌘+, ⌘−, ⌘0) through.
         if model.lightboxItem != nil {
@@ -302,7 +342,7 @@ struct TimelineContent: View {
 
     /// As many steps as the focused column has rows: enough to reach either end.
     private var count: Int {
-        pane == .reading ? model.selected?.items.count ?? 0 : model.sections.reduce(0) { $0 + $1.moments.count }
+        pane == .reading ? model.selected?.items.count ?? 0 : model.displayedSections.reduce(0) { $0 + $1.moments.count }
     }
 
     private func step(_ delta: Int) {
@@ -340,22 +380,27 @@ private struct TimelineColumn: View {
 
     @ViewBuilder private var rows: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        if model.sections.isEmpty {
+        let displayed = model.displayedSections
+        if displayed.isEmpty {
             EmptyTimeline()
         } else {
             LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(model.sections) { section in
+                ForEach(displayed) { section in
                     Text(section.title(now: model.clock.now(), calendar: model.clock.calendar))
                         .font(.dayHeader)
                         .foregroundStyle(palette.ink3.color)
                         .padding(.horizontal, Metric.rowInset)
-                        .padding(.top, section.id == model.sections.first?.id ? 10 : 20)
+                        .padding(.top, section.id == displayed.first?.id ? 10 : 20)
                         .padding(.bottom, 6)
                         .accessibilityAddTraits(.isHeader)
                     ForEach(section.moments) { moment in
                         MomentRow(moment: moment, selected: moment.id == model.selection)
                             .id(moment.id)
                             .onTapGesture { choose(moment) }
+                            .onSecondaryClick { point in
+                                takeKeyboard()
+                                model.openMomentMenu(moment, at: point)
+                            }
                             .accessibilityAction { choose(moment) }
                     }
                 }
@@ -498,29 +543,57 @@ struct ScopeBar: View {
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        HStack(spacing: 0) {
-            GlassEffectContainer {
-                HStack(spacing: 1) {
-                    ForEach(SearchScope.allCases) { scope in
-                        let chosen = scope == model.scope
-                        Button(scope.label) { model.scope = scope }
-                            .buttonStyle(.plain)
-                            .font(.compactControl)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(chosen ? palette.ink.color : palette.ink2.color)
-                            .padding(.horizontal, 8)
-                            .frame(height: Metric.compactControlHeight - 4)
-                            .background(chosen ? palette.selection.color : .clear, in: .capsule)
-                            .contentShape(.capsule)
-                            .accessibilityAddTraits(chosen ? .isSelected : [])
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 0) {
+                GlassEffectContainer {
+                    HStack(spacing: 1) {
+                        ForEach(SearchScope.allCases) { scope in
+                            let chosen = scope == model.scope
+                            Button(scope.label) { model.scope = scope }
+                                .buttonStyle(.plain)
+                                .font(.compactControl)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(chosen ? palette.ink.color : palette.ink2.color)
+                                .padding(.horizontal, 8)
+                                .frame(height: Metric.compactControlHeight - 4)
+                                .background(chosen ? palette.selection.color : .clear, in: .capsule)
+                                .contentShape(.capsule)
+                                .accessibilityAddTraits(chosen ? .isSelected : [])
+                        }
                     }
+                    .padding(2)
+                    .frame(height: Metric.compactControlHeight)
+                    .glassSurface(in: .capsule, style: .subtle)
                 }
-                .padding(2)
-                .frame(height: Metric.compactControlHeight)
-                .glassSurface(in: .capsule, style: .subtle)
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            if !model.selectedAppFilters.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "square.grid.2x2")
+                        .font(.metaIcon)
+                        .foregroundStyle(palette.ink3.color)
+                        .accessibilityHidden(true)
+                    Text(model.activeAppFilterSummary)
+                        .font(.quiet)
+                        .foregroundStyle(palette.ink2.color)
+                        .lineLimit(1)
+                    Button {
+                        model.clearAppFilters()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.badge)
+                            .foregroundStyle(palette.ink3.color)
+                            .frame(width: 16, height: 16)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear app filter")
+                    .accessibilityLabel("Clear app filter")
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(palette.quietFill, in: .capsule)
+            }
         }
         .padding(.horizontal, Metric.gutter)
         .padding(.top, 8)

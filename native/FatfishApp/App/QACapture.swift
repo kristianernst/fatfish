@@ -195,9 +195,60 @@ enum QACapture {
             print("QA FAIL: closeLightbox did not clear lightbox state")
             return 1
         }
+
+        // Verify Liquid Glass context menu placement clamping, submenu left-flip near right edge,
+        // and multi-app filter state transitions.
+        let rightEdgePlacement = MenuPlacement.compute(
+            anchor: CGPoint(x: 980, y: 600),
+            containerSize: Metric.window,
+            primarySize: CGSize(width: Metric.menuWidth, height: 340),
+            submenuSize: CGSize(width: Metric.submenuWidth, height: 280),
+            submenuRowMidY: 60
+        )
+        guard rightEdgePlacement.primaryOrigin.x + Metric.menuWidth <= Metric.window.width - MenuPlacement.margin + 1,
+            rightEdgePlacement.primaryOrigin.y + 340 <= Metric.window.height - MenuPlacement.margin + 1,
+            let flippedSub = rightEdgePlacement.submenuOrigin,
+            flippedSub.x < rightEdgePlacement.primaryOrigin.x,
+            flippedSub.x >= MenuPlacement.margin
+        else {
+            print("QA FAIL: MenuPlacement right-edge clamp/flip invariant failed: \(rightEdgePlacement)")
+            return 1
+        }
         model.clearSearch()
         await Task.yield()
         await model.refreshTimeline()
+        if let firstMoment = model.moments.first, let firstItem = firstMoment.items.first {
+            model.openMomentMenu(firstMoment, at: CGPoint(x: 240, y: 120))
+            guard model.activeMenu?.target == .moment(firstMoment) else {
+                print("QA FAIL: openMomentMenu did not set activeMenu")
+                return 1
+            }
+            model.openCaptureMenu(firstItem, inLightbox: false, at: CGPoint(x: 520, y: 200))
+            guard model.activeMenu?.target == .capture(firstItem, inLightbox: false) else {
+                print("QA FAIL: openCaptureMenu did not set activeMenu")
+                return 1
+            }
+            model.openSourcesDropdown()
+            guard model.activeMenu?.target == .sourcesDropdown else {
+                print("QA FAIL: openSourcesDropdown did not set activeMenu")
+                return 1
+            }
+            model.dismissMenu()
+            guard model.activeMenu == nil else {
+                print("QA FAIL: dismissMenu did not clear activeMenu")
+                return 1
+            }
+            model.toggleAppFilter(firstItem.appFilterKey, displayName: firstItem.appFilterDisplayName)
+            guard model.isFiltered, !model.displayedSections.isEmpty else {
+                print("QA FAIL: toggleAppFilter did not filter displayedSections cleanly")
+                return 1
+            }
+            model.clearAppFilters()
+            guard model.selectedAppFilters.isEmpty else {
+                print("QA FAIL: clearAppFilters did not clear selectedAppFilters")
+                return 1
+            }
+        }
         window.setContentSize(Metric.window)
         window.layoutIfNeeded()
         // Close the live NSWindow before offscreen plate rendering so TimelineWindowView's `.task(id:)`

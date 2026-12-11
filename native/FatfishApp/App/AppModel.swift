@@ -3,6 +3,7 @@ import FatfishAppKit
 import FatfishCore
 import FatfishOnboard
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// How the app was started.
 struct LaunchOptions {
@@ -95,6 +96,50 @@ final class AppModel {
         case done(ForgetResult)
     }
 
+    enum ContextMenuTarget: Equatable {
+        case moment(Moment)
+        case capture(MomentItem, inLightbox: Bool)
+        case sourcesDropdown
+    }
+
+    struct ActiveContextMenu: Identifiable, Equatable {
+        let id: UUID
+        let target: ContextMenuTarget
+        let anchor: CGPoint
+
+        init(id: UUID = UUID(), target: ContextMenuTarget, anchor: CGPoint = .zero) {
+            self.id = id
+            self.target = target
+            self.anchor = anchor
+        }
+    }
+
+    enum ForgetMenuTarget: Identifiable, Equatable {
+        case item(MomentItem)
+        case moment(Moment)
+
+        var id: String {
+            switch self {
+            case .item(let item): "item-\(item.id)"
+            case .moment(let moment): "moment-\(moment.id)"
+            }
+        }
+
+        var confirmationTitle: String {
+            switch self {
+            case .item(let item): "Forget \"\(item.title)\"?"
+            case .moment(let moment):
+                moment.items.count == 1
+                    ? "Forget \"\(moment.title)\"?"
+                    : "Forget \(moment.items.count) items in \"\(moment.title)\"?"
+            }
+        }
+
+        var confirmationMessage: String {
+            "This permanently removes the selected capture from your local encrypted journal."
+        }
+    }
+
     let clock: AppClock
     let isSynthetic: Bool
     let currentAppVersion: AppVersion
@@ -113,6 +158,10 @@ final class AppModel {
     var itemSelection: MomentItem.ID?
     var query = ""
     var scope = SearchScope.all
+    var selectedAppFilters: Set<String> = []
+    var activeMenu: ActiveContextMenu?
+    var pendingForgetTarget: ForgetMenuTarget?
+    private(set) var toast: String?
     var sheet: Sheet?
     var settingsTab = SettingsTab.sources
     private(set) var status: Result<JournalStatus, FatfishError>?
@@ -197,6 +246,7 @@ final class AppModel {
     @ObservationIgnored private var lightboxTask: Task<Void, Never>?
     @ObservationIgnored private var lightboxGeneration = 0
     @ObservationIgnored private var hudTimer: Task<Void, Never>?
+    @ObservationIgnored private var toastTimer: Task<Void, Never>?
     @ObservationIgnored private var forgetArmTask: Task<Void, Never>?
     @ObservationIgnored private var syntheticCaptures = 0
     @ObservationIgnored private var refreshGeneration = 0
@@ -256,7 +306,13 @@ final class AppModel {
     var appVersionString: String { currentAppVersion.description }
 
     var fishState: FishState { FishState(status: status, permissions: permissions) }
-    var moments: [Moment] { sections.flatMap(\.moments) }
+    var displayedSections: [MomentDaySection] {
+        MomentFilter.apply(sections: sections, selectedAppKeys: selectedAppFilters)
+    }
+    var availableAppFilterOptions: [AppFilterOption] {
+        AppFilterOption.catalog(from: sections)
+    }
+    var moments: [Moment] { displayedSections.flatMap(\.moments) }
     var pictures: [MomentItem.ID: NSImage] { media.pictures }
     var icons: [String: NSImage] { media.icons }
 
@@ -283,7 +339,7 @@ final class AppModel {
 
     var selected: Moment? {
         guard let selection else { return nil }
-        for section in sections {
+        for section in displayedSections {
             if let found = section.moments.first(where: { $0.id == selection }) {
                 return found
             }
@@ -291,11 +347,12 @@ final class AppModel {
         return nil
     }
 
-    var isFiltered: Bool { !RPCRequest.words(query).isEmpty || scope != .all }
+    var isFiltered: Bool { !RPCRequest.words(query).isEmpty || scope != .all || !selectedAppFilters.isEmpty }
 
     /// Opens Settings directly onto the requested tab. When the journal isn't initialized yet,
     /// keeps Permissions and Updates reachable instead of silently ignoring menu actions.
     func openSettings(_ tab: SettingsTab = .sources) {
+        dismissMenu()
         notice = nil
         if isNotInitialized && (tab == .sources || tab == .data) {
             settingsTab = .updates
@@ -453,6 +510,8 @@ final class AppModel {
         inspectTask?.cancel()
         lightboxTask?.cancel()
         hudTimer?.cancel()
+        toastTimer?.cancel()
+        toastTimer = nil
         forgetArmTask?.cancel()
         onboard.shutdown()
         transport?.shutdown()
@@ -496,7 +555,7 @@ final class AppModel {
             timelineError = error
             return
         }
-        if selected == nil { selection = sections.first?.moments.first?.id }
+        if selected == nil { selection = displayedSections.first?.moments.first?.id }
         if !isSynthetic {
             var seen: Set<String> = []
             var apps: [String] = []
@@ -620,6 +679,11 @@ final class AppModel {
         sections = []
         media.clearAll()
         sheet = nil
+        activeMenu = nil
+        pendingForgetTarget = nil
+        toast = nil
+        toastTimer?.cancel()
+        toastTimer = nil
         notice = nil
         cancelForget()
         inspect(nil)
@@ -648,6 +712,292 @@ final class AppModel {
     func clearSearch() {
         query = ""
         scope = .all
+        selectedAppFilters.removeAll()
+        if selected == nil { selection = displayedSections.first?.moments.first?.id }
+    }
+
+    // MARK: Liquid Glass Context Menus & Capture Actions
+
+    func openMomentMenu(_ moment: Moment, at point: CGPoint) {
+        selection = moment.id
+        activeMenu = ActiveContextMenu(target: .moment(moment), anchor: point)
+    }
+
+    func openCaptureMenu(_ item: MomentItem, inLightbox: Bool, at point: CGPoint) {
+        itemSelection = item.id
+        activeMenu = ActiveContextMenu(target: .capture(item, inLightbox: inLightbox), anchor: point)
+    }
+
+    func openSourcesDropdown() {
+        activeMenu = ActiveContextMenu(target: .sourcesDropdown, anchor: .zero)
+    }
+
+    func dismissMenu() {
+        activeMenu = nil
+    }
+
+    func showToast(_ message: String) {
+        toast = message
+        AccessibilityNotification.Announcement(message).post()
+        toastTimer?.cancel()
+        toastTimer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.2))
+            guard let self, !Task.isCancelled, self.toast == message else { return }
+            self.toast = nil
+        }
+    }
+
+    func toggleAppFilter(_ key: String, displayName: String? = nil) {
+        let normalized = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return }
+        if selectedAppFilters.contains(normalized) {
+            selectedAppFilters.remove(normalized)
+        } else {
+            selectedAppFilters.insert(normalized)
+        }
+        if selected == nil {
+            selection = displayedSections.first?.moments.first?.id
+        }
+        if selectedAppFilters.isEmpty {
+            showToast("Showing all apps")
+        } else if selectedAppFilters.count == 1, let displayName {
+            showToast("Filtered by \(displayName)")
+        } else {
+            showToast("Filtered · \(selectedAppFilters.count) apps")
+        }
+    }
+
+    func clearAppFilters() {
+        guard !selectedAppFilters.isEmpty else { return }
+        selectedAppFilters.removeAll()
+        if selected == nil {
+            selection = displayedSections.first?.moments.first?.id
+        }
+        showToast("Showing all apps")
+    }
+
+    var activeAppFilterSummary: String {
+        guard !selectedAppFilters.isEmpty else { return "" }
+        let names = availableAppFilterOptions
+            .filter { selectedAppFilters.contains($0.id) }
+            .map(\.name)
+        let resolved = names.isEmpty ? Array(selectedAppFilters.sorted()) : names
+        if resolved.count == 1 { return resolved[0] }
+        if resolved.count == 2 { return "\(resolved[0]), \(resolved[1])" }
+        return "\(resolved[0]), \(resolved[1]) +\(resolved.count - 2)"
+    }
+
+    /// Loads full-resolution picture bytes for clipboard copy or PNG save, always unlinking
+    /// any materialized view file via `MediaCache` / `SecureImageLoader`.
+    private func loadFullPictureForExport(_ item: MomentItem) async -> NSImage? {
+        guard item.hasImage else { return nil }
+        if isSynthetic {
+            return Self.renderSyntheticPicture(for: item)
+        }
+        if lightboxItem?.id == item.id, let existing = lightboxPicture {
+            return existing
+        }
+        return await media.loadFullPicture(for: item, maxPixelSize: 4096) { () async throws(FatfishError) in
+            try await client.image(of: item.id)
+        }
+    }
+
+    private static func pngData(from image: NSImage) -> Data? {
+        var proposed = NSRect(origin: .zero, size: image.size)
+        guard let cgImage = image.cgImage(forProposedRect: &proposed, context: nil, hints: nil) else {
+            guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else { return nil }
+            return rep.representation(using: .png, properties: [:])
+        }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    func copyScreenshot(of item: MomentItem) async {
+        guard let image = await loadFullPictureForExport(item) else {
+            showToast("Screenshot unavailable")
+            return
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let pbItem = NSPasteboardItem()
+        if let png = Self.pngData(from: image) {
+            pbItem.setData(png, forType: .png)
+        }
+        if let tiff = image.tiffRepresentation {
+            pbItem.setData(tiff, forType: .tiff)
+        }
+        if !pasteboard.writeObjects([pbItem]) {
+            _ = pasteboard.writeObjects([image])
+        }
+        showToast("Copied screenshot")
+    }
+
+    func saveScreenshotAs(of item: MomentItem) async {
+        guard !isSynthetic else {
+            showToast("Saved screenshot")
+            return
+        }
+        guard let image = await loadFullPictureForExport(item),
+            let png = Self.pngData(from: image)
+        else {
+            showToast("Screenshot unavailable")
+            return
+        }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.nameFieldStringValue = ItemClipboardFormatter.suggestedScreenshotFilename(for: item, calendar: clock.calendar)
+        let response = panel.runModal()
+        guard response == .OK, let destination = panel.url else { return }
+        do {
+            try png.write(to: destination, options: .atomic)
+            showToast("Saved screenshot")
+        } catch {
+            showToast("Could not save screenshot")
+        }
+    }
+
+    func copyText(of item: MomentItem) async {
+        let resolved: String
+        if let loaded = try? await client.text(of: item.id), !loaded.isEmpty {
+            resolved = loaded
+        } else {
+            resolved = item.body.isEmpty ? item.title : item.body
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(resolved, forType: .string)
+        showToast("Copied text")
+    }
+
+    func copyText(of moment: Moment) async {
+        var parts: [String] = []
+        for item in moment.items {
+            if let loaded = try? await client.text(of: item.id), !loaded.isEmpty {
+                parts.append(loaded)
+            } else if !item.body.isEmpty {
+                parts.append(item.body)
+            } else {
+                parts.append(item.title)
+            }
+        }
+        let joined = parts.joined(separator: "\n\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(joined, forType: .string)
+        showToast("Copied text")
+    }
+
+    func copyVisibleScreenText(of item: MomentItem) async {
+        let raw: String
+        if let loaded = try? await client.text(of: item.id), !loaded.isEmpty {
+            raw = loaded
+        } else {
+            raw = item.body
+        }
+        guard let ocr = ItemClipboardFormatter.visibleScreenText(from: raw) else {
+            showToast("No visible screen text")
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(ocr, forType: .string)
+        showToast("Copied screen text")
+    }
+
+    func copyMarkdown(of item: MomentItem) async {
+        let fullText = (try? await client.text(of: item.id)) ?? item.body
+        let stamp = "\(clock.day(item.capturedAt)) · \(clock.time(item.capturedAt))"
+        let md = ItemClipboardFormatter.markdown(for: item, fullText: fullText, timestamp: stamp)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(md, forType: .string)
+        showToast("Copied Markdown")
+    }
+
+    func copyMarkdown(of moment: Moment) async {
+        var texts: [MomentItem.ID: String] = [:]
+        for item in moment.items {
+            if let loaded = try? await client.text(of: item.id) {
+                texts[item.id] = loaded
+            }
+        }
+        let stamp = "\(clock.day(moment.startedAt)) · \(clock.time(moment.startedAt))"
+        let md = ItemClipboardFormatter.markdown(for: moment, fullTexts: texts, timestamp: stamp)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(md, forType: .string)
+        showToast("Copied Markdown")
+    }
+
+    func copyItemID(_ item: MomentItem) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(item.id, forType: .string)
+        showToast("Copied item ID")
+    }
+
+    func resolvableAppURL(for item: MomentItem) -> URL? {
+        guard !isSynthetic else { return nil }
+        var candidates: [String] = []
+        if let bundleID = item.app.bundleID, !bundleID.isEmpty {
+            candidates.append(bundleID)
+        }
+        candidates.append(contentsOf: SupportedApps.bundleIDs(forAppName: item.app.name))
+        for bundleID in candidates {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    func openResolvedApp(at url: URL, name: String) {
+        guard !isSynthetic else { return }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
+        showToast("Opened \(name)")
+    }
+
+    func explainMoment(_ moment: Moment) async {
+        isShowingOnboard = true
+        guard !onboard.isOpen, !isOpeningOnboard else { return }
+        isOpeningOnboard = true
+        defer { isOpeningOnboard = false }
+        onboard.open(recentWork: [moment])
+    }
+
+    func requestForget(_ target: ForgetMenuTarget) {
+        pendingForgetTarget = target
+    }
+
+    func executePendingForget() async {
+        guard let target = pendingForgetTarget else { return }
+        pendingForgetTarget = nil
+        let ids: [String] = switch target {
+        case .item(let item): [item.id]
+        case .moment(let moment): moment.items.map(\.id)
+        }
+        if isSynthetic {
+            let idSet = Set(ids)
+            if let current = inspected, idSet.contains(current.id) { inspect(nil) }
+            if let current = lightboxItem, idSet.contains(current.id) { closeLightbox() }
+            let keptMoments = sections.flatMap(\.moments).compactMap { moment -> Moment? in
+                let keptItems = moment.items.filter { !idSet.contains($0.id) }
+                return Moment(id: moment.id, title: moment.title, items: keptItems, startedAt: moment.startedAt)
+            }
+            sections = MomentDaySection.sections(of: keptMoments, calendar: clock.calendar)
+            if selected == nil { selection = displayedSections.first?.moments.first?.id }
+            showToast("Forgotten")
+            return
+        }
+        var deleted = 0
+        for id in ids {
+            if let count = try? await client.forget(.item(id)) {
+                deleted += count
+            }
+        }
+        let idSet = Set(ids)
+        if let current = inspected, idSet.contains(current.id) { inspect(nil) }
+        if let current = lightboxItem, idSet.contains(current.id) { closeLightbox() }
+        await refresh()
+        showToast(deleted > 0 ? "Forgotten" : "Could not forget item")
     }
 
     func ensurePicture(for item: MomentItem) async {
@@ -873,6 +1223,8 @@ final class AppModel {
     private func show(_ preview: AppshotPreview?) {
         hud = preview
         hudTimer?.cancel()
+        toastTimer?.cancel()
+        toastTimer = nil
         guard let preview else { return }
         let previewID = preview.id
         hudTimer = Task {

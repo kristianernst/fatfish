@@ -111,6 +111,7 @@ struct DesignTokensGuardTests {
             "native/FatfishApp/Sources/FatfishCore/Palette.swift",
             "native/FatfishApp/App/Controls.swift",
             "native/FatfishApp/App/SettingsSheetView.swift",
+            "native/FatfishApp/App/LiquidGlassMenu.swift",
         ]
         let files = try Self.swiftFiles(under: "native/FatfishApp/App")
             + Self.swiftFiles(under: "native/FatfishApp/Sources")
