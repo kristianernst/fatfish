@@ -248,6 +248,10 @@ enum QACapture {
                 print("QA FAIL: clearAppFilters did not clear selectedAppFilters")
                 return 1
             }
+            guard !model.availableAgentTargets().isEmpty else {
+                print("QA FAIL: synthetic availableAgentTargets returned empty list")
+                return 1
+            }
         }
         window.setContentSize(Metric.window)
         window.layoutIfNeeded()

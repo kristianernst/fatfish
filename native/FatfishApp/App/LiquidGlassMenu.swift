@@ -194,6 +194,7 @@ struct LiquidGlassMenuHost: View {
 
 enum MenuRowIcon {
     case symbol(String)
+    case agentMark
     case appGlyph(SupportedAppGlyph)
     case appIdentity(name: String, bundleID: String?, fallback: SupportedAppGlyph?)
 }
@@ -237,6 +238,9 @@ private struct MenuLeadingIcon: View {
             case .symbol(let name):
                 Image(systemName: name)
                     .font(.rowIcon)
+                    .foregroundStyle(color)
+            case .agentMark:
+                AgentCompanionMark(side: Metric.icon)
                     .foregroundStyle(color)
             case .appGlyph(let glyph):
                 AppGlyphView(glyph: glyph, side: Metric.icon)
@@ -464,6 +468,7 @@ private struct MomentContextMenu: View {
         case filterByApp
         case searchScope
         case captureSources
+        case sendToAgent
     }
 
     @Environment(AppModel.self) private var model
@@ -476,6 +481,7 @@ private struct MomentContextMenu: View {
     @State private var openSubmenu: Submenu? = nil
     @State private var submenuHoverTask: Task<Void, Never>?
     @State private var appSearch = ""
+    @State private var agentTargets: [AppModel.InstalledAgentTarget] = []
     @FocusState private var searchFocused: Bool
 
     private var leadPictureItem: MomentItem? {
@@ -496,7 +502,7 @@ private struct MomentContextMenu: View {
     }
 
     private var estimatedPrimaryHeight: CGFloat {
-        var rows = 10
+        var rows = 11
         if leadPictureItem != nil { rows += 1 }
         if sourceAppTarget != nil { rows += 1 }
         return CGFloat(rows) * (Metric.menuRowHeight + 1) + 3 * 6 + Metric.menuPadding * 2 + 8
@@ -516,15 +522,27 @@ private struct MomentContextMenu: View {
         case .captureSources:
             let h = CGFloat(Feeder.allCases.count) * 32 + 48
             return CGSize(width: 248, height: h)
+        case .sendToAgent:
+            let agentRows = min(agentTargets.count, 7)
+            let copyRows = leadPictureItem != nil ? 3 : 2
+            let h = CGFloat(agentRows + copyRows) * 31 + (agentRows > 0 ? 34 : 0) + 28
+            return CGSize(width: Metric.submenuWidth, height: min(360, h))
         }
     }
 
     private var submenuTriggerMidY: CGFloat? {
         switch openSubmenu {
-        case .filterByApp: Metric.menuPadding + Metric.menuRowHeight * 1.5
-        case .searchScope: Metric.menuPadding + Metric.menuRowHeight * 2.5
-        case .captureSources: Metric.menuPadding + Metric.menuRowHeight * 3.5
-        case nil: nil
+        case .filterByApp:
+            return Metric.menuPadding + Metric.menuRowHeight * 1.5
+        case .searchScope:
+            return Metric.menuPadding + Metric.menuRowHeight * 2.5
+        case .captureSources:
+            return Metric.menuPadding + Metric.menuRowHeight * 3.5
+        case .sendToAgent:
+            let rowsBefore = 7 + (leadPictureItem != nil ? 1 : 0) + (sourceAppTarget != nil ? 1 : 0)
+            return Metric.menuPadding + CGFloat(rowsBefore) * (Metric.menuRowHeight + 1) + 12
+        case nil:
+            return nil
         }
     }
 
@@ -548,6 +566,9 @@ private struct MomentContextMenu: View {
                         .transition(.opacity)
                 }
             }
+        }
+        .onAppear {
+            agentTargets = model.availableAgentTargets()
         }
         .onDisappear {
             submenuHoverTask?.cancel()
@@ -665,6 +686,17 @@ private struct MomentContextMenu: View {
                 }
             }
 
+            LiquidGlassMenuRow(
+                title: "Send to agent",
+                icon: .agentMark,
+                shortcut: "⇧A",
+                hasSubmenu: true,
+                isSelected: openSubmenu == .sendToAgent,
+                onHoverChange: { if $0 { scheduleSubmenu(.sendToAgent) } }
+            ) {
+                openSubmenu = openSubmenu == .sendToAgent ? nil : .sendToAgent
+            }
+
             MenuGroupGap()
 
             LiquidGlassMenuRow(
@@ -731,6 +763,23 @@ private struct MomentContextMenu: View {
                     SourceQuickToggleRow(source: status)
                 }
             }
+        case .sendToAgent:
+            SendToAgentSubmenuPanel(
+                targets: agentTargets,
+                screenshotItem: leadPictureItem,
+                onSelectTarget: { destination in
+                    model.dismissMenu()
+                    Task { await model.sendToAgent(moment: moment, destination: destination) }
+                },
+                onCopyPrompt: {
+                    model.dismissMenu()
+                    Task { await model.copyAgentPrompt(for: moment) }
+                },
+                onCopyRecallCommand: {
+                    model.dismissMenu()
+                    model.copyCLIRecallCommand(for: moment)
+                }
+            )
         }
     }
 
@@ -764,6 +813,10 @@ private struct CaptureContextMenu: View {
     let anchor: CGPoint
     let containerSize: CGSize
 
+    @State private var showSendToAgent = false
+    @State private var hoverTask: Task<Void, Never>?
+    @State private var agentTargets: [AppModel.InstalledAgentTarget] = []
+
     private var hasLiveImage: Bool {
         item.hasImage && !model.media.missingPictures.contains(item.id)
     }
@@ -773,147 +826,330 @@ private struct CaptureContextMenu: View {
     }
 
     private var estimatedHeight: CGFloat {
-        var rows = 7
+        var rows = 8
         if hasLiveImage { rows += inLightbox ? 3 : 4 }
         if appURL != nil { rows += 1 }
         return CGFloat(rows) * (Metric.menuRowHeight + 1) + 3 * 6 + Metric.menuPadding * 2 + 8
     }
 
+    private var sendSubmenuSize: CGSize? {
+        guard showSendToAgent else { return nil }
+        let agentRows = min(agentTargets.count, 7)
+        let copyRows = hasLiveImage ? 3 : 2
+        let h = CGFloat(agentRows + copyRows) * 31 + (agentRows > 0 ? 34 : 0) + 28
+        return CGSize(width: Metric.submenuWidth, height: min(360, h))
+    }
+
+    private var sendRowMidY: CGFloat {
+        var rowsBefore = 4
+        if hasLiveImage { rowsBefore += inLightbox ? 3 : 4 }
+        if !inLightbox { rowsBefore += 1 }
+        return Metric.menuPadding + CGFloat(rowsBefore) * (Metric.menuRowHeight + 1) + 12
+    }
+
     var body: some View {
+        let primaryWidth = Metric.menuWidth + 12
         let placement = MenuPlacement.compute(
             anchor: anchor,
             containerSize: containerSize,
-            primarySize: CGSize(width: Metric.menuWidth + 12, height: estimatedHeight),
-            submenuSize: nil,
-            submenuRowMidY: nil
+            primarySize: CGSize(width: primaryWidth, height: estimatedHeight),
+            submenuSize: sendSubmenuSize,
+            submenuRowMidY: showSendToAgent ? sendRowMidY : nil
         )
 
         GlassEffectContainer(spacing: Metric.menuSubmenuGap) {
-            GlassMenuPanel(width: Metric.menuWidth + 12, style: .menu) {
-                if hasLiveImage {
-                    LiquidGlassMenuRow(
-                        title: "Copy screenshot",
-                        icon: .symbol("photo.on.rectangle"),
-                        shortcut: "⇧⌘C"
-                    ) {
-                        model.dismissMenu()
-                        Task { await model.copyScreenshot(of: item) }
-                    }
+            ZStack(alignment: .topLeading) {
+                GlassMenuPanel(width: primaryWidth, style: .menu) {
+                    if hasLiveImage {
+                        LiquidGlassMenuRow(
+                            title: "Copy screenshot",
+                            icon: .symbol("photo.on.rectangle"),
+                            shortcut: "⇧⌘C",
+                            onHoverChange: { if $0 { scheduleSendSubmenu(false) } }
+                        ) {
+                            model.dismissMenu()
+                            Task { await model.copyScreenshot(of: item) }
+                        }
 
-                    LiquidGlassMenuRow(
-                        title: "Save screenshot as…",
-                        icon: .symbol("square.and.arrow.down"),
-                        shortcut: "⌘S"
-                    ) {
-                        model.dismissMenu()
-                        Task { await model.saveScreenshotAs(of: item) }
+                        LiquidGlassMenuRow(
+                            title: "Save screenshot as…",
+                            icon: .symbol("square.and.arrow.down"),
+                            shortcut: "⌘S",
+                            onHoverChange: { if $0 { scheduleSendSubmenu(false) } }
+                        ) {
+                            model.dismissMenu()
+                            Task { await model.saveScreenshotAs(of: item) }
+                        }
+
+                        if !inLightbox {
+                            LiquidGlassMenuRow(
+                                title: "Open in lightbox",
+                                icon: .symbol("viewfinder"),
+                                shortcut: "Space",
+                                onHoverChange: { if $0 { scheduleSendSubmenu(false) } }
+                            ) {
+                                model.dismissMenu()
+                                model.itemSelection = item.id
+                                model.inspect(nil)
+                                model.openLightbox(for: item)
+                            }
+                        }
+
+                        MenuGroupGap()
                     }
 
                     if !inLightbox {
                         LiquidGlassMenuRow(
-                            title: "Open in lightbox",
-                            icon: .symbol("viewfinder"),
-                            shortcut: "Space"
+                            title: "Inspect full text",
+                            icon: .symbol("doc.text.magnifyingglass"),
+                            shortcut: "I",
+                            onHoverChange: { if $0 { scheduleSendSubmenu(false) } }
                         ) {
                             model.dismissMenu()
                             model.itemSelection = item.id
-                            model.inspect(nil)
-                            model.openLightbox(for: item)
+                            model.inspect(item)
+                        }
+                    }
+
+                    LiquidGlassMenuRow(
+                        title: "Copy text",
+                        icon: .symbol("doc.on.doc"),
+                        shortcut: "⌘C",
+                        onHoverChange: { if $0 { scheduleSendSubmenu(false) } }
+                    ) {
+                        model.dismissMenu()
+                        Task { await model.copyText(of: item) }
+                    }
+
+                    if hasLiveImage {
+                        LiquidGlassMenuRow(
+                            title: "Copy visible screen text",
+                            icon: .symbol("text.viewfinder"),
+                            onHoverChange: { if $0 { scheduleSendSubmenu(false) } }
+                        ) {
+                            model.dismissMenu()
+                            Task { await model.copyVisibleScreenText(of: item) }
+                        }
+                    }
+
+                    LiquidGlassMenuRow(
+                        title: "Copy as Markdown",
+                        icon: .symbol("doc.richtext"),
+                        shortcut: "⌥⌘C",
+                        onHoverChange: { if $0 { scheduleSendSubmenu(false) } }
+                    ) {
+                        model.dismissMenu()
+                        Task { await model.copyMarkdown(of: item) }
+                    }
+
+                    LiquidGlassMenuRow(
+                        title: "Copy item ID",
+                        icon: .symbol("number"),
+                        onHoverChange: { if $0 { scheduleSendSubmenu(false) } }
+                    ) {
+                        model.dismissMenu()
+                        model.copyItemID(item)
+                    }
+
+                    MenuGroupGap()
+
+                    LiquidGlassMenuRow(
+                        title: "Send to agent",
+                        icon: .agentMark,
+                        shortcut: "⇧A",
+                        hasSubmenu: true,
+                        isSelected: showSendToAgent,
+                        onHoverChange: { if $0 { scheduleSendSubmenu(true) } }
+                    ) {
+                        showSendToAgent.toggle()
+                    }
+
+                    let isAppFiltered = model.selectedAppFilters.contains(item.appFilterKey)
+                    LiquidGlassMenuRow(
+                        title: isAppFiltered ? "Show all apps" : "Filter by \(item.appFilterDisplayName)",
+                        icon: .appIdentity(
+                            name: item.appFilterDisplayName,
+                            bundleID: item.app.bundleID,
+                            fallback: item.resolvedGlyph
+                        ),
+                        isChecked: isAppFiltered,
+                        onHoverChange: { if $0 { scheduleSendSubmenu(false) } }
+                    ) {
+                        model.dismissMenu()
+                        if inLightbox { model.closeLightbox() }
+                        model.toggleAppFilter(item.appFilterKey, displayName: item.appFilterDisplayName)
+                    }
+
+                    if let url = appURL {
+                        LiquidGlassMenuRow(
+                            title: "Open \(item.app.name)",
+                            icon: .symbol("arrow.up.forward.app"),
+                            onHoverChange: { if $0 { scheduleSendSubmenu(false) } }
+                        ) {
+                            model.dismissMenu()
+                            model.openResolvedApp(at: url, name: item.app.name)
                         }
                     }
 
                     MenuGroupGap()
-                }
 
-                if !inLightbox {
                     LiquidGlassMenuRow(
-                        title: "Inspect full text",
-                        icon: .symbol("doc.text.magnifyingglass"),
-                        shortcut: "I"
+                        title: "Forget capture…",
+                        icon: .symbol("trash"),
+                        shortcut: "⌘⌫",
+                        isDanger: true,
+                        onHoverChange: { if $0 { scheduleSendSubmenu(false) } }
                     ) {
                         model.dismissMenu()
-                        model.itemSelection = item.id
-                        model.inspect(item)
+                        model.requestForget(.item(item))
                     }
                 }
+                .offset(x: placement.primaryOrigin.x, y: placement.primaryOrigin.y)
 
-                LiquidGlassMenuRow(
-                    title: "Copy text",
-                    icon: .symbol("doc.on.doc"),
-                    shortcut: "⌘C"
-                ) {
-                    model.dismissMenu()
-                    Task { await model.copyText(of: item) }
-                }
-
-                if hasLiveImage {
-                    LiquidGlassMenuRow(
-                        title: "Copy visible screen text",
-                        icon: .symbol("text.viewfinder")
-                    ) {
-                        model.dismissMenu()
-                        Task { await model.copyVisibleScreenText(of: item) }
-                    }
-                }
-
-                LiquidGlassMenuRow(
-                    title: "Copy as Markdown",
-                    icon: .symbol("doc.richtext"),
-                    shortcut: "⌥⌘C"
-                ) {
-                    model.dismissMenu()
-                    Task { await model.copyMarkdown(of: item) }
-                }
-
-                LiquidGlassMenuRow(
-                    title: "Copy item ID",
-                    icon: .symbol("number")
-                ) {
-                    model.dismissMenu()
-                    model.copyItemID(item)
-                }
-
-                MenuGroupGap()
-
-                let isAppFiltered = model.selectedAppFilters.contains(item.appFilterKey)
-                LiquidGlassMenuRow(
-                    title: isAppFiltered ? "Show all apps" : "Filter by \(item.appFilterDisplayName)",
-                    icon: .appIdentity(
-                        name: item.appFilterDisplayName,
-                        bundleID: item.app.bundleID,
-                        fallback: item.resolvedGlyph
-                    ),
-                    isChecked: isAppFiltered
-                ) {
-                    model.dismissMenu()
-                    if inLightbox { model.closeLightbox() }
-                    model.toggleAppFilter(item.appFilterKey, displayName: item.appFilterDisplayName)
-                }
-
-                if let url = appURL {
-                    LiquidGlassMenuRow(
-                        title: "Open \(item.app.name)",
-                        icon: .symbol("arrow.up.forward.app")
-                    ) {
-                        model.dismissMenu()
-                        model.openResolvedApp(at: url, name: item.app.name)
-                    }
-                }
-
-                MenuGroupGap()
-
-                LiquidGlassMenuRow(
-                    title: "Forget capture…",
-                    icon: .symbol("trash"),
-                    shortcut: "⌘⌫",
-                    isDanger: true
-                ) {
-                    model.dismissMenu()
-                    model.requestForget(.item(item))
+                if showSendToAgent, let subOrigin = placement.submenuOrigin {
+                    SendToAgentSubmenuPanel(
+                        targets: agentTargets,
+                        screenshotItem: hasLiveImage ? item : nil,
+                        onSelectTarget: { destination in
+                            model.dismissMenu()
+                            Task { await model.sendToAgent(item: item, destination: destination) }
+                        },
+                        onCopyPrompt: {
+                            model.dismissMenu()
+                            Task { await model.copyAgentPrompt(for: item) }
+                        },
+                        onCopyRecallCommand: {
+                            model.dismissMenu()
+                            model.copyCLIRecallCommand(for: item)
+                        }
+                    )
+                    .offset(x: subOrigin.x, y: subOrigin.y)
+                    .transition(.opacity)
                 }
             }
-            .offset(x: placement.primaryOrigin.x, y: placement.primaryOrigin.y)
         }
+        .onAppear {
+            agentTargets = model.availableAgentTargets()
+        }
+        .onDisappear {
+            hoverTask?.cancel()
+            hoverTask = nil
+        }
+    }
+
+    private func scheduleSendSubmenu(_ open: Bool) {
+        hoverTask?.cancel()
+        if open == showSendToAgent { return }
+        hoverTask = Task {
+            try? await Task.sleep(for: .milliseconds(65))
+            guard !Task.isCancelled else { return }
+            showSendToAgent = open
+        }
+    }
+}
+
+/// Cascading Liquid Glass submenu for handing a moment or capture to a coding agent.
+private struct SendToAgentSubmenuPanel: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let targets: [AppModel.InstalledAgentTarget]
+    let screenshotItem: MomentItem?
+    let onSelectTarget: (AppModel.InstalledAgentTarget) -> Void
+    let onCopyPrompt: () -> Void
+    let onCopyRecallCommand: () -> Void
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        GlassMenuPanel(width: Metric.submenuWidth, style: .submenu) {
+            if !targets.isEmpty {
+                SectionLabel(text: "Open & paste in", inset: 8)
+                    .padding(.top, 2)
+                    .padding(.bottom, 2)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 1) {
+                        ForEach(targets) { target in
+                            AgentTargetRow(target: target, liveColor: palette.live) {
+                                onSelectTarget(target)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 224)
+                .scrollIndicators(.automatic)
+
+                MenuGroupGap()
+            }
+
+            LiquidGlassMenuRow(
+                title: "Copy agent prompt",
+                icon: .agentMark
+            ) {
+                onCopyPrompt()
+            }
+
+            if let screenshotItem {
+                LiquidGlassMenuRow(
+                    title: "Copy screenshot",
+                    icon: .symbol("photo.on.rectangle")
+                ) {
+                    model.dismissMenu()
+                    Task { await model.copyScreenshot(of: screenshotItem) }
+                }
+            }
+
+            LiquidGlassMenuRow(
+                title: "Copy recall command",
+                icon: .symbol("terminal")
+            ) {
+                onCopyRecallCommand()
+            }
+        }
+    }
+}
+
+private struct AgentTargetRow: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let target: AppModel.InstalledAgentTarget
+    let liveColor: RGB
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        Button(action: action) {
+            HStack(spacing: 9) {
+                MenuLeadingIcon(
+                    icon: .appIdentity(
+                        name: target.destination.name,
+                        bundleID: target.destination.bundleIDs.first,
+                        fallback: target.destination.glyph
+                    ),
+                    color: hovered ? palette.ink.color : palette.icon.color
+                )
+                Text(target.destination.name)
+                    .font(.menuItem)
+                    .foregroundStyle(palette.ink.color)
+                    .lineLimit(1)
+                Text(target.destination.category)
+                    .font(.quiet)
+                    .foregroundStyle(palette.ink3.color)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                if target.isRunning {
+                    StatusDot(color: liveColor)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: Metric.menuRowHeight)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(hovered ? palette.hoverFill : .clear, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help("Copy context brief and open \(target.destination.name)")
     }
 }
 
