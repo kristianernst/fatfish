@@ -2,6 +2,14 @@
 
 High-level notes for shipped releases.
 
+## v0.2.6 (2026-12-11)
+
+- **macOS Accessibility permission persistence, live detection & recovery (`fatfish.app`, `scripts/install-bin.sh`, `scripts/build-app.sh`):**
+  - Updated `scripts/install-bin.sh` and `scripts/build-app.sh` to resolve unambiguous 40-hex SHA-1 signing hashes (preventing ambiguous-cert failures when expired and valid certs share a CN) and fall back to valid `Developer ID Application` or `Apple Development` identities on ad-hoc installs/updates so macOS TCC keeps Accessibility, Screen Recording, and Microphone permissions across updates.
+  - Subscribed to macOS's `com.apple.accessibility.api` distributed notification, added short follow-up permission checks on app activate/wake/TCC events, polled while the toolbar permission attention banner is visible, and refreshed permissions after window capture so Accessibility state updates in real time.
+  - Checked `tccutil reset` exit status with a bounded 5 s timeout in `PermissionProbe`: re-prompts via `AXIsProcessTrustedWithOptions` when reset succeeds, and shows explicit `−` removal guidance when macOS blocks non-root reset of system `TCC.db`.
+  - Added duplicate `fatfish.app` detection across `~/Applications` and `/Applications`, a direct `Reset` button for ad-hoc builds in Settings → Permissions, and `Ask macOS to Add fatfish` plus `Quit & Reopen` in the Accessibility troubleshoot menu.
+
 ## v0.2.5 (2026-12-11)
 
 - **Official true-color app icons, collapsible raw text & resizable sidebar (`fatfish.app`):**
