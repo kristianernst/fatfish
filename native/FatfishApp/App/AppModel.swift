@@ -98,7 +98,7 @@ final class AppModel {
 
     enum ContextMenuTarget: Equatable {
         case moment(Moment)
-        case capture(MomentItem, inLightbox: Bool)
+        case capture(MomentItem, surface: CaptureMenuSurface)
         case sourcesDropdown
     }
 
@@ -731,9 +731,27 @@ final class AppModel {
         activeMenu = ActiveContextMenu(target: .moment(moment), anchor: point)
     }
 
-    func openCaptureMenu(_ item: MomentItem, inLightbox: Bool, at point: CGPoint) {
-        itemSelection = item.id
-        activeMenu = ActiveContextMenu(target: .capture(item, inLightbox: inLightbox), anchor: point)
+    func openCaptureMenu(_ item: MomentItem, surface: CaptureMenuSurface, at point: CGPoint) {
+        if surface != .similarHit {
+            itemSelection = item.id
+        }
+        activeMenu = ActiveContextMenu(target: .capture(item, surface: surface), anchor: point)
+    }
+
+    /// Reports whether `item` has on-device OCR text (`## Visible screen text`) available to copy.
+    /// Uses full loaded text when open in Lightbox or Inspect; otherwise checks the item body snippet.
+    func hasVisibleScreenText(for item: MomentItem) -> Bool {
+        if lightboxItem?.id == item.id, let text = lightboxText {
+            return ItemClipboardFormatter.visibleScreenText(from: text) != nil
+        }
+        if inspected?.id == item.id, let text = inspectedText {
+            return ItemClipboardFormatter.visibleScreenText(from: text) != nil
+        }
+        if ItemClipboardFormatter.visibleScreenText(from: item.body) != nil {
+            return true
+        }
+        // Reading-column snippets truncate around 240 bytes, which may cut off before the OCR heading.
+        return item.hasImage && (item.body.hasSuffix("...") || item.body.hasSuffix("…"))
     }
 
     func openSourcesDropdown() {
@@ -822,7 +840,7 @@ final class AppModel {
 
     func copyScreenshot(of item: MomentItem) async {
         guard let image = await loadFullPictureForExport(item) else {
-            showToast("Screenshot unavailable")
+            showToast("Image unavailable")
             return
         }
         let pasteboard = NSPasteboard.general
@@ -837,18 +855,18 @@ final class AppModel {
         if !pasteboard.writeObjects([pbItem]) {
             _ = pasteboard.writeObjects([image])
         }
-        showToast("Copied screenshot")
+        showToast("Copied image")
     }
 
     func saveScreenshotAs(of item: MomentItem) async {
         guard !isSynthetic else {
-            showToast("Saved screenshot")
+            showToast("Saved image")
             return
         }
         guard let image = await loadFullPictureForExport(item),
             let png = Self.pngData(from: image)
         else {
-            showToast("Screenshot unavailable")
+            showToast("Image unavailable")
             return
         }
         let panel = NSSavePanel()
@@ -860,9 +878,9 @@ final class AppModel {
         guard response == .OK, let destination = panel.url else { return }
         do {
             try png.write(to: destination, options: .atomic)
-            showToast("Saved screenshot")
+            showToast("Saved image")
         } catch {
-            showToast("Could not save screenshot")
+            showToast("Could not save image")
         }
     }
 

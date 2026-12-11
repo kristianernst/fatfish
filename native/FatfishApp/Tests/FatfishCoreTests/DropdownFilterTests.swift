@@ -177,4 +177,76 @@ struct DropdownFilterTests {
         #expect(AgentDestination.catalog.contains { $0.id == "t3code" && $0.glyph == .t3code })
         #expect(AgentDestination.catalog.contains { $0.id == "antigravity" && $0.glyph == .antigravity })
     }
+
+    @Test func surfaceAwareMenuPlanAdaptsActionsToClickedSurface() {
+        // Right-clicking an image in Lightbox without OCR shows ONLY image, agent/app, and forget actions.
+        let lightboxImageNoOCR = CaptureMenuPlan.groups(
+            for: .image(inLightbox: true),
+            hasLiveImage: true,
+            hasVisibleScreenText: false,
+            canOpenApp: true
+        ).flatMap { $0 }
+        #expect(lightboxImageNoOCR == [.copyImage, .saveImageAs, .sendToAgent, .filterByApp, .openApp, .forgetCapture])
+        #expect(!lightboxImageNoOCR.contains(.copyText))
+        #expect(!lightboxImageNoOCR.contains(.copyMarkdown))
+        #expect(!lightboxImageNoOCR.contains(.copyItemID))
+        #expect(!lightboxImageNoOCR.contains(.copyTextFromImage))
+
+        // Right-clicking an image with OCR adds Copy text from image, still excluding generic text/markdown/ID.
+        let lightboxImageWithOCR = CaptureMenuPlan.groups(
+            for: .image(inLightbox: true),
+            hasLiveImage: true,
+            hasVisibleScreenText: true,
+            canOpenApp: false
+        ).flatMap { $0 }
+        #expect(lightboxImageWithOCR == [.copyImage, .saveImageAs, .copyTextFromImage, .sendToAgent, .filterByApp, .forgetCapture])
+
+        // Right-clicking a reading-column thumbnail includes Open in lightbox but no text clutter.
+        let thumbImage = CaptureMenuPlan.groups(
+            for: .image(inLightbox: false),
+            hasLiveImage: true,
+            hasVisibleScreenText: false,
+            canOpenApp: false
+        ).flatMap { $0 }
+        #expect(thumbImage == [.copyImage, .saveImageAs, .openInLightbox, .sendToAgent, .filterByApp, .forgetCapture])
+
+        // Right-clicking text body excludes image actions and keeps text actions.
+        let bodyText = CaptureMenuPlan.groups(
+            for: .text(inLightbox: false),
+            hasLiveImage: true,
+            hasVisibleScreenText: true,
+            canOpenApp: true
+        ).flatMap { $0 }
+        #expect(bodyText == [.copyText, .copyMarkdown, .inspectFullText, .copyItemID, .sendToAgent, .filterByApp, .openApp, .forgetCapture])
+        #expect(!bodyText.contains(.copyImage))
+        #expect(!bodyText.contains(.saveImageAs))
+
+        // Right-clicking Lightbox "Seen in the picture" leads with Copy text from image.
+        let screenText = CaptureMenuPlan.groups(
+            for: .text(inLightbox: true, screenTextOnly: true),
+            hasLiveImage: true,
+            hasVisibleScreenText: true,
+            canOpenApp: false
+        ).flatMap { $0 }
+        #expect(screenText == [.copyTextFromImage, .copyAllText, .copyMarkdown, .copyItemID, .sendToAgent, .filterByApp, .forgetCapture])
+        #expect(!screenText.contains(.inspectFullText))
+
+        // Right-clicking card chrome groups secondary copy formats into the Copy submenu.
+        let card = CaptureMenuPlan.groups(
+            for: .card,
+            hasLiveImage: true,
+            hasVisibleScreenText: false,
+            canOpenApp: false
+        ).flatMap { $0 }
+        #expect(card == [.openInLightbox, .inspectFullText, .copySubmenu, .sendToAgent, .filterByApp, .forgetCapture])
+
+        // Right-clicking a "Looks like" similar chip opens or copies THAT hit.
+        let similar = CaptureMenuPlan.groups(
+            for: .similarHit,
+            hasLiveImage: true,
+            hasVisibleScreenText: false,
+            canOpenApp: true
+        ).flatMap { $0 }
+        #expect(similar == [.openInLightbox, .copyImage, .saveImageAs, .sendToAgent, .filterByApp, .openApp, .forgetCapture])
+    }
 }

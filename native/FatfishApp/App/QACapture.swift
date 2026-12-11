@@ -223,9 +223,14 @@ enum QACapture {
                 print("QA FAIL: openMomentMenu did not set activeMenu")
                 return 1
             }
-            model.openCaptureMenu(firstItem, inLightbox: false, at: CGPoint(x: 520, y: 200))
-            guard model.activeMenu?.target == .capture(firstItem, inLightbox: false) else {
-                print("QA FAIL: openCaptureMenu did not set activeMenu")
+            model.openCaptureMenu(firstItem, surface: .image(inLightbox: false), at: CGPoint(x: 520, y: 200))
+            guard model.activeMenu?.target == .capture(firstItem, surface: .image(inLightbox: false)) else {
+                print("QA FAIL: openCaptureMenu (.image) did not set activeMenu")
+                return 1
+            }
+            model.openCaptureMenu(firstItem, surface: .text(inLightbox: true, screenTextOnly: true), at: CGPoint(x: 780, y: 260))
+            guard model.activeMenu?.target == .capture(firstItem, surface: .text(inLightbox: true, screenTextOnly: true)) else {
+                print("QA FAIL: openCaptureMenu (.text) did not set activeMenu")
                 return 1
             }
             model.openSourcesDropdown()

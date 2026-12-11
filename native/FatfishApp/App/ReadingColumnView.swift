@@ -330,6 +330,8 @@ private struct ItemEntry: View {
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
         let fill = highlighted ? palette.selection.color : rowHovered ? palette.hoverFill : .clear
+        let hasLiveImage = item.hasImage && !model.media.missingPictures.contains(item.id)
+        let cardSurface: CaptureMenuSurface = hasLiveImage ? .card : .text(inLightbox: false)
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: Metric.entryIndent - Metric.icon) {
                 ItemIcon(item: item).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 3.5 }
@@ -349,10 +351,19 @@ private struct ItemEntry: View {
                 }
                 Text(model.clock.time(item.capturedAt)).font(.rowTime).foregroundStyle(palette.ink3.color)
             }
+            .contentShape(.rect)
+            .onSecondaryClick { point in
+                takeKeyboard()
+                model.openCaptureMenu(item, surface: cardSurface, at: point)
+            }
             // What the item holds sits under its title, clear of the icon column.
             VStack(alignment: .leading, spacing: 6) {
-                if item.hasImage && !model.media.missingPictures.contains(item.id) {
+                if hasLiveImage {
                     pictureThumbnail(palette: palette)
+                        .onSecondaryClick { point in
+                            takeKeyboard()
+                            model.openCaptureMenu(item, surface: .image(inLightbox: false), at: point)
+                        }
                 }
                 if !item.body.isEmpty {
                     CollapsibleBodyText(
@@ -364,6 +375,10 @@ private struct ItemEntry: View {
                             takeKeyboard()
                         }
                     )
+                    .onSecondaryClick { point in
+                        takeKeyboard()
+                        model.openCaptureMenu(item, surface: .text(inLightbox: false), at: point)
+                    }
                 }
                 if let provenance = item.provenance {
                     HStack(spacing: 4) {
@@ -373,6 +388,11 @@ private struct ItemEntry: View {
                         Text(provenance).font(.quiet)
                     }
                     .foregroundStyle(palette.ink3.color)
+                    .contentShape(.rect)
+                    .onSecondaryClick { point in
+                        takeKeyboard()
+                        model.openCaptureMenu(item, surface: cardSurface, at: point)
+                    }
                 }
             }
             .padding(.leading, Metric.entryIndent)
@@ -383,9 +403,9 @@ private struct ItemEntry: View {
         .background(fill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
         .contentShape(.rect)
         .onHover { rowHovered = $0 }
-        .onSecondaryClick { point in
+        .onSecondaryClick(placement: .background) { point in
             takeKeyboard()
-            model.openCaptureMenu(item, inLightbox: false, at: point)
+            model.openCaptureMenu(item, surface: cardSurface, at: point)
         }
         .accessibilityAction(named: item.hasImage ? "Open in lightbox" : "Open large") {
             if item.hasImage {
@@ -605,7 +625,12 @@ struct InspectOverlay: View {
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        if item.hasImage && !model.media.missingPictures.contains(item.id) { AppshotFrame(item: item, picture: model.inspectedPicture ?? model.pictures[item.id]) }
+                        if item.hasImage && !model.media.missingPictures.contains(item.id) {
+                            AppshotFrame(item: item, picture: model.inspectedPicture ?? model.pictures[item.id])
+                                .onSecondaryClick { point in
+                                    model.openCaptureMenu(item, surface: .image(inLightbox: false), at: point)
+                                }
+                        }
                         if let error = model.inspectedError {
                             HStack(spacing: 8) {
                                 Image(systemName: "exclamationmark.circle")
@@ -629,6 +654,9 @@ struct InspectOverlay: View {
                             .foregroundStyle(palette.ink2.color)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
+                            .onSecondaryClick { point in
+                                model.openCaptureMenu(item, surface: .text(inLightbox: true), at: point)
+                            }
                     }
                 }
                 if let provenance = item.provenance {
