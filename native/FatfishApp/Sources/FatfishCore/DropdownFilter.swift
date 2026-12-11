@@ -330,3 +330,142 @@ public enum ItemClipboardFormatter {
         return "\(slug)-\(stamp).png"
     }
 }
+
+/// Curated coding-agent and workspace apps a person can hand captured context to from a right-click menu.
+public struct AgentDestination: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let glyph: SupportedAppGlyph
+    public let bundleIDs: [String]
+    public let category: String
+
+    public init(id: String, name: String, glyph: SupportedAppGlyph, bundleIDs: [String], category: String) {
+        self.id = id
+        self.name = name
+        self.glyph = glyph
+        self.bundleIDs = bundleIDs
+        self.category = category
+    }
+
+    public static let catalog: [AgentDestination] = [
+        AgentDestination(
+            id: "claude", name: "Claude", glyph: .claude,
+            bundleIDs: ["com.anthropic.claudefordesktop"], category: "Agent"
+        ),
+        AgentDestination(
+            id: "codex", name: "Codex", glyph: .codex,
+            bundleIDs: ["com.openai.codex", "com.openai.chat"], category: "Agent"
+        ),
+        AgentDestination(
+            id: "cursor", name: "Cursor", glyph: .cursor,
+            bundleIDs: ["com.todesktop.230313mzl4w4u92"], category: "Agent"
+        ),
+        AgentDestination(
+            id: "t3code", name: "T3 Code", glyph: .t3code,
+            bundleIDs: ["com.t3tools.t3code"], category: "Agent"
+        ),
+        AgentDestination(
+            id: "antigravity", name: "Antigravity", glyph: .antigravity,
+            bundleIDs: ["com.google.antigravity"], category: "Agent"
+        ),
+        AgentDestination(
+            id: "gemini", name: "Gemini", glyph: .gemini,
+            bundleIDs: ["com.google.GeminiMacOS"], category: "Agent"
+        ),
+        AgentDestination(
+            id: "conductor", name: "Conductor", glyph: .conductor,
+            bundleIDs: ["com.conductor.app"], category: "Agent"
+        ),
+        AgentDestination(
+            id: "vscode", name: "VS Code", glyph: .vscode,
+            bundleIDs: ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders"], category: "Editor"
+        ),
+        AgentDestination(
+            id: "zed", name: "Zed", glyph: .zed,
+            bundleIDs: ["dev.zed.Zed", "dev.zed.Zed-Preview", "dev.zed.Zed-Nightly"], category: "Editor"
+        ),
+        AgentDestination(
+            id: "ghostty", name: "Ghostty", glyph: .ghostty,
+            bundleIDs: ["com.mitchellh.ghostty"], category: "Terminal"
+        ),
+        AgentDestination(
+            id: "warp", name: "Warp", glyph: .warp,
+            bundleIDs: ["dev.warp.Warp-Stable"], category: "Terminal"
+        ),
+        AgentDestination(
+            id: "iterm", name: "iTerm", glyph: .iterm,
+            bundleIDs: ["com.googlecode.iterm2"], category: "Terminal"
+        ),
+    ]
+}
+
+/// Formats captured moments and items into structured, paste-ready context briefs and CLI recall
+/// commands for coding agents (Claude, Codex, Cursor, T3 Code, Antigravity, Gemini, terminal agents).
+public enum AgentHandoffFormatter {
+    /// CLI recall command for one item (`fatfish show <id>` or `fatfish show <id> --image`).
+    public static func cliRecallCommand(for item: MomentItem) -> String {
+        item.hasImage ? "fatfish show \(item.id) --image" : "fatfish show \(item.id)"
+    }
+
+    /// CLI recall command for all items in a moment.
+    public static func cliRecallCommand(for moment: Moment) -> String {
+        let ids = moment.items.map(\.id)
+        guard !ids.isEmpty else { return "fatfish recent" }
+        if ids.count == 1, let only = moment.items.first {
+            return cliRecallCommand(for: only)
+        }
+        return "fatfish show \(ids.joined(separator: " "))"
+    }
+
+    /// Paste-ready context brief for one capture/item.
+    public static func prompt(
+        for item: MomentItem,
+        fullText: String,
+        timestamp: String
+    ) -> String {
+        var meta: [String] = [item.appFilterDisplayName]
+        if let provenance = item.provenance,
+            provenance.caseInsensitiveCompare(item.appFilterDisplayName) != .orderedSame
+        {
+            meta.append(provenance)
+        }
+        if !timestamp.isEmpty {
+            meta.append(timestamp)
+        }
+        var lines: [String] = [
+            "Context from fatfish: \(item.title)",
+            "Source: \(meta.joined(separator: " · "))",
+            "Recall: `\(cliRecallCommand(for: item))`",
+        ]
+        let trimmed = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            lines.append("")
+            lines.append(trimmed)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Paste-ready context brief for a full timeline moment.
+    public static func prompt(
+        for moment: Moment,
+        fullTexts: [MomentItem.ID: String],
+        timestamp: String
+    ) -> String {
+        var lines: [String] = [
+            "Context from fatfish: \(moment.title)",
+        ]
+        if !timestamp.isEmpty {
+            lines.append("Time: \(timestamp)")
+        }
+        lines.append("Recall: `\(cliRecallCommand(for: moment))`")
+        for item in moment.items {
+            let text = (fullTexts[item.id] ?? item.body).trimmingCharacters(in: .whitespacesAndNewlines)
+            lines.append("")
+            lines.append("### \(item.title) (\(item.appFilterDisplayName))")
+            if !text.isEmpty {
+                lines.append(text)
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+}

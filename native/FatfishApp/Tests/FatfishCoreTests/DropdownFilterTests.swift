@@ -139,4 +139,42 @@ struct DropdownFilterTests {
         #expect(fallback.hasPrefix("fatfish-capture-"))
         #expect(fallback.hasSuffix(".png"))
     }
+
+    @Test func formatsAgentHandoffPromptsAndCliRecallCommands() {
+        let pictured = MomentItem(
+            id: "img-42", kind: .appshot, app: AppIdentity(name: "Figma"),
+            title: "Payment screen", body: "Snippet", capturedAt: Self.baseDate, hasImage: true
+        )
+        let note = MomentItem(
+            id: "note-7", kind: .note, app: AppIdentity(name: "Notes"),
+            place: "fatfish", title: "Release checklist", body: "Ship v0.2.7",
+            capturedAt: Self.baseDate.addingTimeInterval(-30), hasImage: false, feeder: .note
+        )
+
+        #expect(AgentHandoffFormatter.cliRecallCommand(for: pictured) == "fatfish show img-42 --image")
+        #expect(AgentHandoffFormatter.cliRecallCommand(for: note) == "fatfish show note-7")
+
+        let moment = Moment(id: "m1", items: [pictured, note])!
+        #expect(AgentHandoffFormatter.cliRecallCommand(for: moment) == "fatfish show img-42 note-7")
+
+        let itemPrompt = AgentHandoffFormatter.prompt(for: pictured, fullText: "Card input + Pay €48", timestamp: "Today · 14:28")
+        #expect(itemPrompt.contains("Context from fatfish: Payment screen"))
+        #expect(itemPrompt.contains("Recall: `fatfish show img-42 --image`"))
+        #expect(itemPrompt.contains("Card input + Pay €48"))
+
+        let momentPrompt = AgentHandoffFormatter.prompt(
+            for: moment,
+            fullTexts: ["img-42": "Card input", "note-7": "Ship v0.2.7"],
+            timestamp: "Today · 14:28"
+        )
+        #expect(momentPrompt.contains("Recall: `fatfish show img-42 note-7`"))
+        #expect(momentPrompt.contains("### Payment screen (Figma)"))
+        #expect(momentPrompt.contains("### Release checklist (Notes)"))
+
+        #expect(AgentDestination.catalog.contains { $0.id == "claude" && $0.glyph == .claude })
+        #expect(AgentDestination.catalog.contains { $0.id == "codex" && $0.glyph == .codex })
+        #expect(AgentDestination.catalog.contains { $0.id == "cursor" && $0.glyph == .cursor })
+        #expect(AgentDestination.catalog.contains { $0.id == "t3code" && $0.glyph == .t3code })
+        #expect(AgentDestination.catalog.contains { $0.id == "antigravity" && $0.glyph == .antigravity })
+    }
 }

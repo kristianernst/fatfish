@@ -114,6 +114,14 @@ final class AppModel {
         }
     }
 
+    struct InstalledAgentTarget: Identifiable, Equatable {
+        let destination: AgentDestination
+        let appURL: URL?
+        let isRunning: Bool
+
+        var id: String { destination.id }
+    }
+
     enum ForgetMenuTarget: Identifiable, Equatable {
         case item(MomentItem)
         case moment(Moment)
@@ -953,6 +961,119 @@ final class AppModel {
         config.activates = true
         NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
         showToast("Opened \(name)")
+    }
+
+    /// Resolves coding-agent apps installed on this Mac (running apps first, then installed in catalog order).
+    func availableAgentTargets() -> [InstalledAgentTarget] {
+        if isSynthetic {
+            return AgentDestination.catalog.prefix(6).enumerated().map { idx, dest in
+                InstalledAgentTarget(destination: dest, appURL: nil, isRunning: idx < 2)
+            }
+        }
+        let runningBundleIDs = Set(
+            NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier?.lowercased() }
+        )
+        var running: [InstalledAgentTarget] = []
+        var installed: [InstalledAgentTarget] = []
+        for dest in AgentDestination.catalog {
+            var matchedURL: URL?
+            var isRunning = false
+            for bundleID in dest.bundleIDs {
+                if runningBundleIDs.contains(bundleID.lowercased()) {
+                    isRunning = true
+                }
+                if matchedURL == nil, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                    matchedURL = url
+                }
+            }
+            guard let matchedURL else { continue }
+            let target = InstalledAgentTarget(destination: dest, appURL: matchedURL, isRunning: isRunning)
+            if isRunning {
+                running.append(target)
+            } else {
+                installed.append(target)
+            }
+        }
+        let combined = running + installed
+        if !combined.isEmpty {
+            let names = combined.map(\.destination.name)
+            Task { await media.ensureIcons(for: names) }
+        }
+        return combined
+    }
+
+    func sendToAgent(item: MomentItem, destination: InstalledAgentTarget) async {
+        let fullText = (try? await client.text(of: item.id)) ?? item.body
+        let stamp = "\(clock.day(item.capturedAt)) · \(clock.time(item.capturedAt))"
+        let brief = AgentHandoffFormatter.prompt(for: item, fullText: fullText, timestamp: stamp)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(brief, forType: .string)
+        if !isSynthetic, let url = destination.appURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
+            showToast("Copied for \(destination.destination.name) · press ⌘V")
+        } else {
+            showToast("Copied for \(destination.destination.name)")
+        }
+    }
+
+    func sendToAgent(moment: Moment, destination: InstalledAgentTarget) async {
+        var texts: [MomentItem.ID: String] = [:]
+        for item in moment.items {
+            if let loaded = try? await client.text(of: item.id) {
+                texts[item.id] = loaded
+            }
+        }
+        let stamp = "\(clock.day(moment.startedAt)) · \(clock.time(moment.startedAt))"
+        let brief = AgentHandoffFormatter.prompt(for: moment, fullTexts: texts, timestamp: stamp)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(brief, forType: .string)
+        if !isSynthetic, let url = destination.appURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
+            showToast("Copied for \(destination.destination.name) · press ⌘V")
+        } else {
+            showToast("Copied for \(destination.destination.name)")
+        }
+    }
+
+    func copyAgentPrompt(for item: MomentItem) async {
+        let fullText = (try? await client.text(of: item.id)) ?? item.body
+        let stamp = "\(clock.day(item.capturedAt)) · \(clock.time(item.capturedAt))"
+        let brief = AgentHandoffFormatter.prompt(for: item, fullText: fullText, timestamp: stamp)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(brief, forType: .string)
+        showToast("Copied agent prompt")
+    }
+
+    func copyAgentPrompt(for moment: Moment) async {
+        var texts: [MomentItem.ID: String] = [:]
+        for item in moment.items {
+            if let loaded = try? await client.text(of: item.id) {
+                texts[item.id] = loaded
+            }
+        }
+        let stamp = "\(clock.day(moment.startedAt)) · \(clock.time(moment.startedAt))"
+        let brief = AgentHandoffFormatter.prompt(for: moment, fullTexts: texts, timestamp: stamp)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(brief, forType: .string)
+        showToast("Copied agent prompt")
+    }
+
+    func copyCLIRecallCommand(for item: MomentItem) {
+        let cmd = AgentHandoffFormatter.cliRecallCommand(for: item)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        showToast("Copied recall command")
+    }
+
+    func copyCLIRecallCommand(for moment: Moment) {
+        let cmd = AgentHandoffFormatter.cliRecallCommand(for: moment)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        showToast("Copied recall command")
     }
 
     func explainMoment(_ moment: Moment) async {
