@@ -82,17 +82,35 @@ if [ -n "$walker" ]; then
   echo "Installed $bindir/fatfish-walker"
 fi
 
-has_signing_identity() {
-  id="$1"
-  security find-identity -p codesigning 2>/dev/null |
-    grep -F "\"$id\"" |
-    grep -vqE 'CSSMERR_TP_CERT_EXPIRED|CSSMERR_TP_CERT_REVOKED'
+# Print the first matching 40-hex SHA-1 identity hash from `security find-identity` so codesign
+# never fails with "ambiguous" when expired and valid certificates share a common name.
+#   exact "<name>"          matches exact quoted CN; allows CSSMERR_TP_NOT_TRUSTED (self-signed local certs).
+#   valid-prefix "<prefix>" matches trusted, non-expired, non-revoked identities with that CN prefix.
+find_signing_identity_hash() {
+  mode="$1"
+  pattern="$2"
+  case "$mode" in
+    exact)
+      security find-identity -p codesigning 2>/dev/null |
+        grep -F "\"$pattern\"" |
+        grep -vE 'CSSMERR_TP_CERT_EXPIRED|CSSMERR_TP_CERT_REVOKED' |
+        sed -n 's/^[[:space:]]*[0-9][0-9]*)[[:space:]]*\([0-9A-Fa-f]\{40\}\)[[:space:]].*/\1/p' |
+        sed -n 1p
+      ;;
+    valid-prefix)
+      security find-identity -v -p codesigning 2>/dev/null |
+        grep -F "\"$pattern" |
+        grep -vE 'CSSMERR_TP_CERT_EXPIRED|CSSMERR_TP_CERT_REVOKED|CSSMERR_TP_NOT_TRUSTED' |
+        sed -n 's/^[[:space:]]*[0-9][0-9]*)[[:space:]]*\([0-9A-Fa-f]\{40\}\)[[:space:]].*/\1/p' |
+        sed -n 1p
+      ;;
+  esac
 }
 
-# Preserve a machine's local code-signing identity (e.g. "fatfish" or Apple Development) when
-# replacing fatfish.app with an ad-hoc release bundle so macOS TCC keeps Accessibility,
-# Screen Recording, and Microphone permissions across updates. Never overwrites a bundle that
-# already carries a certificate signature (e.g. Developer ID).
+# Preserve or upgrade to a stable local code-signing identity (previous bundle authority, local
+# "fatfish" cert, or valid Developer ID / Apple Development cert) when installing an ad-hoc release
+# bundle so macOS TCC keeps Accessibility, Screen Recording, and Microphone permissions across
+# updates. Never overwrites a bundle that already carries a certificate signature.
 preserve_macos_codesign() {
   [ "$os" = Darwin ] || return 0
   [ "${FATFISH_SKIP_CODESIGN:-0}" = 1 ] && return 0
@@ -104,12 +122,18 @@ preserve_macos_codesign() {
     codesign -dvv "$app_new" 2>&1 | grep -q '^Signature=adhoc$' || return 0
     if [ -d "$app_dest" ]; then
       prev_auth="$(codesign -dvv "$app_dest" 2>&1 | sed -n 's/^Authority=//p' | sed -n 1p)"
-      if [ -n "$prev_auth" ] && has_signing_identity "$prev_auth"; then
-        sign_id="$prev_auth"
+      if [ -n "$prev_auth" ]; then
+        sign_id="$(find_signing_identity_hash exact "$prev_auth")"
       fi
     fi
-    if [ -z "$sign_id" ] && has_signing_identity "fatfish"; then
-      sign_id="fatfish"
+    if [ -z "$sign_id" ]; then
+      sign_id="$(find_signing_identity_hash exact "fatfish")"
+    fi
+    if [ -z "$sign_id" ]; then
+      sign_id="$(find_signing_identity_hash valid-prefix "Developer ID Application: ")"
+    fi
+    if [ -z "$sign_id" ]; then
+      sign_id="$(find_signing_identity_hash valid-prefix "Apple Development: ")"
     fi
   fi
   [ -n "$sign_id" ] || return 0

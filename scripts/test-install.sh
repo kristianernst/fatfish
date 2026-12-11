@@ -389,10 +389,15 @@ EOF
 chmod +x "$cs_tmp/stub/uname"
 cat >"$cs_tmp/stub/security" <<'EOF'
 #!/bin/sh
+if [ -n "${STUB_IDENTITIES:-}" ]; then
+  printf '%s\n' "$STUB_IDENTITIES"
+  exit 0
+fi
 cat <<'OUT'
-  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Apple Development: dev@example.com (TEAM123)"
-  2) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB "fatfish" (CSSMERR_TP_NOT_TRUSTED)
-  3) CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC "expired-cert" (CSSMERR_TP_CERT_EXPIRED)
+  1) 0000000000000000000000000000000000000000 "Apple Development: dev@example.com (TEAM123)" (CSSMERR_TP_CERT_EXPIRED)
+  2) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Apple Development: dev@example.com (TEAM123)"
+  3) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB "fatfish" (CSSMERR_TP_NOT_TRUSTED)
+  4) CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC "expired-cert" (CSSMERR_TP_CERT_EXPIRED)
 OUT
 EOF
 chmod +x "$cs_tmp/stub/security"
@@ -424,7 +429,13 @@ case "$1" in
     done
     # Last argument is the bundle path.
     for last in "$@"; do :; done
-    printf 'Authority=%s\nEntitlements=%s\n' "$sign_id" "$ent_seen" >"$last/Contents/sig"
+    auth="$sign_id"
+    case "$sign_id" in
+      AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA) auth="Apple Development: dev@example.com (TEAM123)" ;;
+      BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB) auth="fatfish" ;;
+      DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD) auth="Developer ID Application: Example Corp (DEV999)" ;;
+    esac
+    printf 'Authority=%s\nSignArg=%s\nEntitlements=%s\n' "$auth" "$sign_id" "$ent_seen" >"$last/Contents/sig"
     exit 0
     ;;
   --verify)
@@ -444,26 +455,55 @@ run_cs_install() {
     /bin/sh "$root/scripts/install-bin.sh" "$cs_tmp/pkg" >"$tmp/out" 2>"$tmp/err" || st=$?
 }
 
-# 1. Existing Apple Development authority is preserved on ad-hoc update + entitlements kept.
+# 1. Existing Apple Development authority is preserved via unambiguous SHA-1 (skipping expired duplicate CN) + entitlements kept.
 rm -rf "$cs_tmp/apps/fatfish.app"
 mkdir -p "$cs_tmp/apps/fatfish.app/Contents"
 printf 'Authority=Apple Development: dev@example.com (TEAM123)\n' >"$cs_tmp/apps/fatfish.app/Contents/sig"
 rm -f "$cs_tmp/pkg/fatfish.app/Contents/sig"
 run_cs_install
 if [ "$st" -ne 0 ] || ! grep -qx 'Authority=Apple Development: dev@example.com (TEAM123)' "$cs_tmp/apps/fatfish.app/Contents/sig" ||
+  ! grep -qx 'SignArg=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' "$cs_tmp/apps/fatfish.app/Contents/sig" ||
   ! grep -qx 'Entitlements=yes' "$cs_tmp/apps/fatfish.app/Contents/sig"; then
-  bad "install-bin.sh codesign: want existing Apple Development authority + entitlements preserved (exit $st)"
+  bad "install-bin.sh codesign: want existing Apple Development authority via non-expired SHA-1 + entitlements preserved (exit $st)"
 fi
 
 # 2. Fresh install (no existing app) falls back to local "fatfish" cert when present.
 rm -rf "$cs_tmp/apps/fatfish.app"
 run_cs_install
 if [ "$st" -ne 0 ] || ! grep -qx 'Authority=fatfish' "$cs_tmp/apps/fatfish.app/Contents/sig" ||
+  ! grep -qx 'SignArg=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' "$cs_tmp/apps/fatfish.app/Contents/sig" ||
   ! grep -qx 'Entitlements=yes' "$cs_tmp/apps/fatfish.app/Contents/sig"; then
-  bad "install-bin.sh codesign: want fresh install to sign with local fatfish cert (exit $st)"
+  bad "install-bin.sh codesign: want fresh install to sign with local fatfish cert SHA-1 (exit $st)"
 fi
 
-# 3. Developer ID signed release bundle is NOT overwritten with local self-signed cert.
+# 3. Ad-hoc upgrade with no "fatfish" cert prefers valid Developer ID Application over Apple Development.
+rm -rf "$cs_tmp/apps/fatfish.app"
+mkdir -p "$cs_tmp/apps/fatfish.app/Contents"
+printf 'Signature=adhoc\n' >"$cs_tmp/apps/fatfish.app/Contents/sig"
+run_cs_install STUB_IDENTITIES="$(printf '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Apple Development: dev@example.com (TEAM123)"\n  2) DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD "Developer ID Application: Example Corp (DEV999)"')"
+if [ "$st" -ne 0 ] || ! grep -qx 'Authority=Developer ID Application: Example Corp (DEV999)' "$cs_tmp/apps/fatfish.app/Contents/sig" ||
+  ! grep -qx 'SignArg=DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD' "$cs_tmp/apps/fatfish.app/Contents/sig"; then
+  bad "install-bin.sh codesign: want ad-hoc upgrade to prefer valid Developer ID Application cert (exit $st)"
+fi
+
+# 4. Ad-hoc upgrade with no "fatfish" or Developer ID cert falls back to valid Apple Development cert.
+rm -rf "$cs_tmp/apps/fatfish.app"
+mkdir -p "$cs_tmp/apps/fatfish.app/Contents"
+printf 'Signature=adhoc\n' >"$cs_tmp/apps/fatfish.app/Contents/sig"
+run_cs_install STUB_IDENTITIES='  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Apple Development: dev@example.com (TEAM123)"'
+if [ "$st" -ne 0 ] || ! grep -qx 'Authority=Apple Development: dev@example.com (TEAM123)' "$cs_tmp/apps/fatfish.app/Contents/sig" ||
+  ! grep -qx 'SignArg=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' "$cs_tmp/apps/fatfish.app/Contents/sig"; then
+  bad "install-bin.sh codesign: want ad-hoc upgrade to fall back to valid Apple Development cert (exit $st)"
+fi
+
+# 5. Untrusted or expired Apple Development certs are NOT selected as fallback (bundle stays ad-hoc).
+rm -rf "$cs_tmp/apps/fatfish.app"
+run_cs_install STUB_IDENTITIES="$(printf '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Apple Development: untrusted@example.com (T1)" (CSSMERR_TP_NOT_TRUSTED)\n  2) CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC "Developer ID Application: Expired (T2)" (CSSMERR_TP_CERT_EXPIRED)')"
+if [ "$st" -ne 0 ] || [ -e "$cs_tmp/cs.log" ]; then
+  bad "install-bin.sh codesign: must skip untrusted/expired Apple Development and Developer ID fallbacks (exit $st)"
+fi
+
+# 6. Developer ID signed release bundle is NOT overwritten with local self-signed cert.
 printf 'Authority=Developer ID Application: Example Corp (DEV999)\n' >"$cs_tmp/pkg/fatfish.app/Contents/sig"
 run_cs_install
 if [ "$st" -ne 0 ] || [ -e "$cs_tmp/cs.log" ] ||
@@ -472,7 +512,7 @@ if [ "$st" -ne 0 ] || [ -e "$cs_tmp/cs.log" ] ||
 fi
 rm -f "$cs_tmp/pkg/fatfish.app/Contents/sig"
 
-# 4. Locked keychain / failed codesign falls back cleanly without breaking install.
+# 7. Locked keychain / failed codesign falls back cleanly without breaking install.
 rm -rf "$cs_tmp/apps/fatfish.app"
 run_cs_install STUB_CODESIGN_FAIL=1
 if [ "$st" -ne 0 ] || [ ! -x "$cs_tmp/apps/fatfish.app/Contents/MacOS/fatfish" ]; then

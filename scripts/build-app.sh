@@ -28,8 +28,13 @@ if [ -n "$identity" ]; then
   codesign --force --sign "$identity" --options runtime --timestamp=none --entitlements "$entitlements" "$app"
 else
   identity=-
-  if security find-identity -p codesigning 2>/dev/null | grep '"fatfish"' | grep -vqE 'CSSMERR_TP_CERT_EXPIRED|CSSMERR_TP_CERT_REVOKED'; then
-    if codesign --force --sign fatfish --options runtime --timestamp=none --entitlements "$entitlements" "$app" 2>/dev/null; then
+  fatfish_hash="$(security find-identity -p codesigning 2>/dev/null |
+    grep -F '"fatfish"' |
+    grep -vE 'CSSMERR_TP_CERT_EXPIRED|CSSMERR_TP_CERT_REVOKED' |
+    sed -n 's/^[[:space:]]*[0-9][0-9]*)[[:space:]]*\([0-9A-Fa-f]\{40\}\)[[:space:]].*/\1/p' |
+    sed -n 1p)"
+  if [ -n "$fatfish_hash" ]; then
+    if codesign --force --sign "$fatfish_hash" --options runtime --timestamp=none --entitlements "$entitlements" "$app" 2>/dev/null; then
       identity=fatfish
     fi
   fi

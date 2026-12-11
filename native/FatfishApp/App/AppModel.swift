@@ -118,6 +118,7 @@ final class AppModel {
     private(set) var status: Result<JournalStatus, FatfishError>?
     private(set) var timelineError: FatfishError?
     private(set) var permissions = PermissionStatus(accessibility: false, screenRecording: false)
+    private(set) var duplicateAppBundles: [URL] = []
     private(set) var captureShortcut: ShortcutBinding = .defaultCapture
     private(set) var onboardShortcut: ShortcutBinding = .defaultOnboard
     private(set) var captureHotkeyRegistered = true
@@ -188,6 +189,7 @@ final class AppModel {
 
     @ObservationIgnored private var hotkeyRegistrar: ((ShortcutBinding, ShortcutBinding) -> (capture: Bool, onboard: Bool))?
     @ObservationIgnored private var statusTask: Task<Void, Never>?
+    @ObservationIgnored private var permissionRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var feederSyncTask: Task<Void, Never>?
     @ObservationIgnored private var updatePollTask: Task<Void, Never>?
     @ObservationIgnored private var updateActionTask: Task<Void, Never>?
@@ -224,6 +226,7 @@ final class AppModel {
             client = FatfishClient(backend: live)
             onboard = OnboardModel(transport: live)
             permissions = PermissionProbe.read()
+            duplicateAppBundles = PermissionProbe.duplicateAppBundleURLs()
             setupStep = SetupProgressStore.load()
             automaticUpdateChecksEnabled = UpdatePreferencesStore.isAutomaticCheckEnabled()
             voiceNotesEnabled = UserDefaults.standard.bool(forKey: Self.voiceNotesEnabledKey)
@@ -441,6 +444,8 @@ final class AppModel {
     /// Bounded synchronous cleanup on app exit.
     func shutdown() {
         statusTask?.cancel()
+        permissionRefreshTask?.cancel()
+        permissionRefreshTask = nil
         feederSyncTask?.cancel()
         feederSyncTask = nil
         updatePollTask?.cancel()
@@ -458,8 +463,7 @@ final class AppModel {
     /// Reads permissions and status again: all the fish in the menu bar needs.
     /// Guards assignments so unchanged 60s polls cause zero `@Observable` or status-bar churn.
     func refreshStatus() async {
-        let nextPermissions = isSynthetic ? SyntheticFatfishData.permissions : PermissionProbe.read()
-        if permissions != nextPermissions { permissions = nextPermissions }
+        refreshPermissionsOnly()
         let nextStatus: Result<JournalStatus, FatfishError>
         do {
             nextStatus = .success(try await client.status())
@@ -580,6 +584,8 @@ final class AppModel {
     /// syncs enabled file-backed feeders in the background. The timeline is read only while open.
     func start() {
         statusTask?.cancel()
+        permissionRefreshTask?.cancel()
+        permissionRefreshTask = nil
         statusTask = Task {
             while !Task.isCancelled {
                 await refreshStatus()
@@ -833,6 +839,7 @@ final class AppModel {
             syntheticCaptures += 1
         } else {
             preview = await WindowCaptureBridge.captureFrontWindow(into: client)
+            refreshPermissionsOnly()
         }
         show(preview)
         if preview.outcome.isStored { await refresh() }
@@ -928,22 +935,40 @@ final class AppModel {
         if !isSynthetic { PermissionProbe.openSettings(for: permission) }
     }
 
+    func requestAccessibilityAccess() {
+        guard !isSynthetic else { return }
+        _ = PermissionProbe.requestAccessibilityAccess()
+        schedulePermissionRefresh()
+    }
+
     func requestMicrophoneAccess() async {
         guard !isSynthetic else { return }
         _ = await PermissionProbe.requestMicrophoneAccess()
-        refreshPermissionsOnly()
+        schedulePermissionRefresh()
     }
 
     func resetAccessibilityPermission() async {
         guard !isSynthetic else { return }
-        await PermissionProbe.resetAccessibilityEntry()
-        refreshPermissionsOnly()
+        let outcome = await PermissionProbe.resetAccessibilityEntry()
+        schedulePermissionRefresh()
+        switch outcome {
+        case .resetAndPrompted:
+            notice = "Cleared the old Accessibility entry. Turn on fatfish in System Settings."
+        case .requiresManualRemoval:
+            notice = "Select fatfish in System Settings, click − to remove the old entry, then drag fatfish back in."
+        }
     }
 
     func resetScreenRecordingPermission() async {
         guard !isSynthetic else { return }
-        await PermissionProbe.resetScreenRecordingEntry()
-        refreshPermissionsOnly()
+        let outcome = await PermissionProbe.resetScreenRecordingEntry()
+        schedulePermissionRefresh()
+        switch outcome {
+        case .resetAndPrompted:
+            notice = "Cleared the old Screen Recording entry. Turn on fatfish in System Settings, then Quit & Reopen."
+        case .requiresManualRemoval:
+            notice = "Select fatfish in System Settings, click − to remove the old entry, then drag fatfish back in."
+        }
     }
 
     /// Cleanly quits and reopens `fatfish.app` so macOS applies newly granted Screen Recording TCC
@@ -1086,11 +1111,35 @@ final class AppModel {
         }
     }
 
-    /// Cheap read-only permission poll used while the Settings sheet stays open beside System Settings,
-    /// so dropping `fatfish.app` into a Privacy pane flips its row to Allowed in real time.
+    /// Cheap read-only permission poll used while the Settings sheet or attention banner stays open
+    /// beside System Settings, so granting permission flips the UI to Allowed in real time.
     func refreshPermissionsOnly() {
         let nextPermissions = isSynthetic ? SyntheticFatfishData.permissions : PermissionProbe.read()
         if permissions != nextPermissions { permissions = nextPermissions }
+        if !isSynthetic {
+            let nextDuplicates = PermissionProbe.duplicateAppBundleURLs()
+            if duplicateAppBundles != nextDuplicates { duplicateAppBundles = nextDuplicates }
+        }
+    }
+
+    /// Reads permissions immediately and re-checks briefly afterward so macOS TCC writes (which
+    /// can lag activation or `com.apple.accessibility.api` by ~150-300 ms) flip UI state cleanly
+    /// without steady-state polling.
+    func schedulePermissionRefresh() {
+        refreshPermissionsOnly()
+        guard !isSynthetic else { return }
+        permissionRefreshTask?.cancel()
+        permissionRefreshTask = Task { [weak self] in
+            for delay in [Duration.milliseconds(250), Duration.milliseconds(750)] {
+                try? await Task.sleep(for: delay)
+                guard let self, !Task.isCancelled else { return }
+                self.refreshPermissionsOnly()
+            }
+        }
+    }
+
+    func revealBundleInFinder(_ url: URL) {
+        if !isSynthetic { PermissionProbe.revealAppInFinder(appURL: url) }
     }
 
     var draggableAppURL: URL? {
