@@ -253,13 +253,15 @@ struct LightboxView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onSecondaryClick { point in
+                let hasLiveImage = model.lightboxPicture != nil || (item.hasImage && !model.media.missingPictures.contains(item.id))
+                let surface: CaptureMenuSurface = hasLiveImage ? .image(inLightbox: true) : .text(inLightbox: true)
+                model.openCaptureMenu(item, surface: surface, at: point)
+            }
 
             if !model.lightboxSimilar.isEmpty {
                 similarStrip(palette: palette)
             }
-        }
-        .onSecondaryClick { point in
-            model.openCaptureMenu(item, inLightbox: true, at: point)
         }
     }
 
@@ -373,6 +375,10 @@ struct LightboxView: View {
         .padding(.horizontal, 18)
         .padding(.top, 16)
         .padding(.bottom, 14)
+        .contentShape(.rect)
+        .onSecondaryClick { point in
+            model.openCaptureMenu(item, surface: .text(inLightbox: true), at: point)
+        }
     }
 
     private var headerSubtitle: String {
@@ -480,6 +486,9 @@ struct LightboxView: View {
                         font: item.kind == .code ? .readingCode : .readingBody,
                         palette: palette
                     )
+                    .onSecondaryClick { point in
+                        model.openCaptureMenu(item, surface: .text(inLightbox: true, screenTextOnly: false), at: point)
+                    }
                 }
 
                 if !sections.fromPicture.isEmpty {
@@ -492,6 +501,9 @@ struct LightboxView: View {
                         font: .readingBody,
                         palette: palette
                     )
+                    .onSecondaryClick { point in
+                        model.openCaptureMenu(item, surface: .text(inLightbox: true, screenTextOnly: true), at: point)
+                    }
                 }
 
                 if sections.fromApp.isEmpty && sections.fromPicture.isEmpty && model.lightboxError == nil {
@@ -499,6 +511,11 @@ struct LightboxView: View {
                         .font(.quiet)
                         .foregroundStyle(palette.ink3.color)
                         .padding(.top, 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(.rect)
+                        .onSecondaryClick { point in
+                            model.openCaptureMenu(item, surface: .text(inLightbox: true, screenTextOnly: false), at: point)
+                        }
                 }
             }
         }
@@ -675,6 +692,9 @@ private struct SimilarHitChip: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
+        .onSecondaryClick { point in
+            model.openCaptureMenu(hit.item, surface: .similarHit, at: point)
+        }
         .task(id: hit.item.id) {
             await model.ensurePicture(for: hit.item)
         }

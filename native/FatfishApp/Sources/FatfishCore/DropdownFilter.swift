@@ -469,3 +469,113 @@ public enum AgentHandoffFormatter {
         return lines.joined(separator: "\n")
     }
 }
+
+/// Specific UI surface under the pointer when a secondary-click opens a capture context menu,
+/// ensuring menu actions adapt strictly to what the user actually clicked.
+public enum CaptureMenuSurface: Equatable, Sendable {
+    /// Directly on an image (Lightbox visual stage, Inspect image, or reading-column thumbnail).
+    case image(inLightbox: Bool)
+    /// Directly on captured text (reading-column body, Lightbox right text pane, or Inspect text).
+    case text(inLightbox: Bool, screenTextOnly: Bool = false)
+    /// On a capture card header or metadata chrome rather than pixels or body text.
+    case card
+    /// On a "Looks like" similar capture chip inside Lightbox.
+    case similarHit
+
+    public var isInLightbox: Bool {
+        switch self {
+        case .image(let inLightbox): inLightbox
+        case .text(let inLightbox, _): inLightbox
+        case .card: false
+        case .similarHit: true
+        }
+    }
+}
+
+/// Discrete menu rows emitted by `CaptureMenuPlan` so surface-specific menus stay testable and
+/// height/submenu placement stays in lockstep with rendered rows.
+public enum CaptureMenuAction: Equatable, Hashable, Sendable {
+    case copyImage
+    case saveImageAs
+    case copyTextFromImage
+    case openInLightbox
+    case inspectFullText
+    case copyText
+    case copyAllText
+    case copyMarkdown
+    case copyItemID
+    case copySubmenu
+    case sendToAgent
+    case filterByApp
+    case openApp
+    case forgetCapture
+}
+
+/// Pure surface-aware menu planner for capture right-click menus.
+public enum CaptureMenuPlan {
+    public static func groups(
+        for surface: CaptureMenuSurface,
+        hasLiveImage: Bool,
+        hasVisibleScreenText: Bool,
+        canOpenApp: Bool
+    ) -> [[CaptureMenuAction]] {
+        var primary: [CaptureMenuAction] = []
+        switch surface {
+        case .image(let inLightbox):
+            if hasLiveImage {
+                primary.append(.copyImage)
+                primary.append(.saveImageAs)
+                if hasVisibleScreenText {
+                    primary.append(.copyTextFromImage)
+                }
+                if !inLightbox {
+                    primary.append(.openInLightbox)
+                }
+            } else {
+                primary.append(.copyText)
+                if !inLightbox {
+                    primary.append(.inspectFullText)
+                }
+            }
+
+        case .text(let inLightbox, let screenTextOnly):
+            if screenTextOnly {
+                primary.append(.copyTextFromImage)
+                primary.append(.copyAllText)
+                primary.append(.copyMarkdown)
+            } else {
+                primary.append(.copyText)
+                primary.append(.copyMarkdown)
+                if !inLightbox {
+                    primary.append(.inspectFullText)
+                }
+            }
+            primary.append(.copyItemID)
+
+        case .card:
+            if hasLiveImage {
+                primary.append(.openInLightbox)
+            }
+            primary.append(.inspectFullText)
+
+        case .similarHit:
+            primary.append(.openInLightbox)
+            if hasLiveImage {
+                primary.append(.copyImage)
+                primary.append(.saveImageAs)
+            }
+        }
+
+        var secondary: [CaptureMenuAction] = []
+        if case .card = surface {
+            secondary.append(.copySubmenu)
+        }
+        secondary.append(.sendToAgent)
+        secondary.append(.filterByApp)
+        if canOpenApp {
+            secondary.append(.openApp)
+        }
+
+        return [primary, secondary, [.forgetCapture]].filter { !$0.isEmpty }
+    }
+}
