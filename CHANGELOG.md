@@ -2,6 +2,14 @@
 
 High-level notes for shipped releases.
 
+## v0.2.8 (2026-12-12)
+
+- **Surface-aware Liquid Glass right-click menus (`fatfish.app`):**
+  - Split right-click menus by the exact surface under the pointer (`CaptureMenuSurface`: `.image`, `.text`, `.card`, `.similarHit`) so clicking an image shows only image actions (**Copy image**, **Save image as…**, conditional **Copy text from image** when OCR text exists, **Open in lightbox** on thumbnails), **Send to agent**, app filter/open, and **Forget capture…** without generic text, Markdown, or item ID clutter.
+  - Added dedicated text-scoped right-click menus on reading-column text bodies, `InspectOverlay` text, and the Lightbox right text pane (including **Copy text from image** first when right-clicking **Seen in the picture**).
+  - Bound each Lightbox **Looks like** similar capture card to its own right-click menu targeting that specific capture.
+  - Folded secondary copy formats on capture card headers and timeline moments into a compact cascading **Copy >** submenu and tightened vertical alignment for non-searchable submenus.
+
 ## v0.2.7 (2026-12-11)
 
 - **First-class Liquid Glass right-click menus, capture screenshot actions & toolbar Sources dropdown (`fatfish.app`):**
