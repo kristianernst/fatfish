@@ -2,8 +2,12 @@
 
 High-level notes for shipped releases.
 
-## Unreleased
+## v0.2.5 (2026-12-11)
 
+- **Official true-color app icons, collapsible raw text & resizable sidebar (`fatfish.app`):**
+  - Added canonical supported-app lookup (`SupportedApps.swift`) covering every macOS bundle ID and coding agent in `src/engine/lens.rs` plus all feeders, upgraded LaunchServices Retina 64×64 `.app` icon resolution in `SecureImageLoader` and `MediaCache`, and bundled 42 authentic full-color brand icons (`AppIcons/`) for Chrome, Claude, OpenAI Codex, Cursor, Git, Figma, Linear, VS Code, Ghostty, Zed, Obsidian, Notion, Slack, Safari, Firefox, Arc, Discord, Gemini, Antigravity, and more (with native SF Symbols for generic sources and distinct per-feeder icon stacking).
+  - Collapsed long/raw item bodies (`> 4` lines, `> 280` chars, or `## Visible screen text` blocks) behind a calm semi-visible gradient fade in `ReadingColumnView` with click-to-expand (`Show full text` / `Show less`), keeping short notes inline without clutter.
+  - Lightened sidebar row and day-header typography (regular `13 pt` secondary ink at rest, medium primary ink only on selection, `11 pt` medium day headers) and added a divider-free draggable sidebar resize seam (`290`–`440 pt`, double-click to reset to `320 pt`, persisted in `UserDefaults`).
 - **On-device Apple Vision OCR, user image notes & fail-closed secret gates (`fatfish.app`, `src/appshot`, `src/onboard`):**
   - Added canonical white-flattened sRGB `RedactedBitmap` (`<= 1568 px`, `#080808` masks painted before OCR/PNG/dHash, in-place `memset_s` scrubbing via `ScrubbedData`), bit-for-bit Swift `TiledDhash`, and on-device macOS Vision OCR rev 3 (`VNRecognizeTextRequest`, ~`108 ms` p50 warm on `1568x1045`, background Neural Engine warm-up at launch, headless `fatfish.app --ocr-stdin` CLI mode).
   - Added structured OCR wire ingest (`src/appshot/ocr.rs`) with pre- and post-filter wrapped-secret scanning (2–4 line sliding windows, split auth headers, junk/low-confidence/AX-dedup adjacency checks), icon-glyph filtering, raw-AX sidebar deduplication, fail-closed `ocr_required` (missing or non-`ok` OCR drops pixels to text-only), and a zero-decode stripped PNG validator with slice-by-8 IEEE CRC-32 (`3.17 MiB` `prepare_appshot` `15.05 ms` -> `1.999 ms`, **7.5× faster**).

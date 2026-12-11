@@ -206,7 +206,7 @@ enum QACapture {
         window.close()
 
         // 2. Render every critical layout at real window dimensions for visual QA inspection.
-        let nextRelease = ReleaseUpdate(version: AppVersion(major: 0, minor: 2, patch: 5)!)
+        let nextRelease = ReleaseUpdate(version: AppVersion(major: 0, minor: 2, patch: 6)!)
         let minSetup = AnyView(FirstRunSetupView().frame(width: Metric.minWindow.width, height: Metric.minWindow.height))
 
         func both(
