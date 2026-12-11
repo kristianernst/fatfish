@@ -1,6 +1,6 @@
 {
   "name": "fatfish",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Recall your recent work from the local, encrypted fatfish journal, and leave notes for the next session.",
   "author": {
     "name": "Kristian Ernst"
