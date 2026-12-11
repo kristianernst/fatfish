@@ -123,6 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var orb: OnboardHUDPanel?
     private var screenObserver: (any NSObjectProtocol)?
     private var wakeObserver: (any NSObjectProtocol)?
+    private var accessibilityObserver: (any NSObjectProtocol)?
     private var orbShrinkTask: Task<Void, Never>?
     private var edgeGlowTeardownTask: Task<Void, Never>?
 
@@ -153,9 +154,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [model] _ in
             Task { @MainActor in
-                model.refreshPermissionsOnly()
+                model.schedulePermissionRefresh()
                 await model.checkForUpdatesIfStale()
                 await model.syncEnabledFeeders(force: false)
+            }
+        }
+        if !LaunchOptions.current.synthetic {
+            accessibilityObserver = DistributedNotificationCenter.default().addObserver(
+                forName: PermissionProbe.accessibilityNotificationName, object: nil, queue: .main
+            ) { [model] _ in
+                Task { @MainActor in
+                    model.schedulePermissionRefresh()
+                }
             }
         }
 
@@ -191,7 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_: Notification) {
-        model.refreshPermissionsOnly()
+        model.schedulePermissionRefresh()
     }
 
     /// A quit that would lose an uncommitted draft is held once: the window says so, and asks.
@@ -207,6 +217,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
+        }
+        if let accessibilityObserver {
+            DistributedNotificationCenter.default().removeObserver(accessibilityObserver)
+            self.accessibilityObserver = nil
         }
         hud?.hide()
         hud = nil

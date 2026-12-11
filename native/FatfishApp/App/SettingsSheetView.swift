@@ -526,14 +526,44 @@ struct PermissionsGroup: View {
                     name: "Microphone", detail: "Dictation in /onboard, New Note", symbol: "mic",
                     allowed: model.permissions.microphone, permission: .microphone)
             }
+            if !model.isSynthetic && !model.permissions.allCaptureAllowed,
+                let duplicate = model.duplicateAppBundles.first
+            {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.metaIcon)
+                        .accessibilityHidden(true)
+                    Text("Another copy exists at \(PermissionProbe.displayPath(for: duplicate)). Remove it so System Settings grants permission to this copy.")
+                        .font(.quiet)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("Show") { model.revealBundleInFinder(duplicate) }
+                        .buttonStyle(PillButtonStyle(compact: true))
+                        .help("Show the duplicate fatfish.app in Finder")
+                }
+                .foregroundStyle(AppPalette.of(scheme, contrast: contrast).ink2.color)
+                .padding(.horizontal, 10)
+            }
             if !model.isSynthetic && PermissionProbe.isAdHocSigned && !model.permissions.allCaptureAllowed {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
                     Image(systemName: "info.circle")
                         .font(.metaIcon)
                         .accessibilityHidden(true)
-                    Text("Ad-hoc builds reset macOS permissions on update. If a switch already looks on in System Settings, use ··· → Reset.")
+                    Text("If fatfish already looks on in System Settings, select it, click − to remove the old entry, then drag fatfish back in.")
                         .font(.quiet)
                         .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("Reset") {
+                        Task {
+                            if !model.permissions.accessibility {
+                                await model.resetAccessibilityPermission()
+                            } else {
+                                await model.resetScreenRecordingPermission()
+                            }
+                        }
+                    }
+                    .buttonStyle(PillButtonStyle(compact: true))
+                    .help("Try clearing the old macOS permission entry and open System Settings")
                 }
                 .foregroundStyle(AppPalette.of(scheme, contrast: contrast).ink3.color)
                 .padding(.horizontal, 10)
@@ -546,23 +576,24 @@ private struct PermissionPollingModifier: ViewModifier {
     @Environment(AppModel.self) private var model
     @Environment(\.isSnapshot) private var isSnapshot
     let active: Bool
+    let interval: Duration
 
     func body(content: Content) -> some View {
         content.task(id: active) {
-            // While visible beside System Settings, poll read-only so dropping fatfish.app into
-            // a Privacy list flips its row to Allowed in real time.
+            // While visible beside System Settings, poll read-only so granting permission in
+            // System Settings flips the UI to Allowed in real time.
             guard active, !isSnapshot, !model.isSynthetic else { return }
             while !Task.isCancelled {
                 model.refreshPermissionsOnly()
-                try? await Task.sleep(for: .seconds(model.permissions.allAllowed ? 5 : 1))
+                try? await Task.sleep(for: model.permissions.allAllowed ? .seconds(5) : interval)
             }
         }
     }
 }
 
 extension View {
-    func pollPermissions(active: Bool = true) -> some View {
-        modifier(PermissionPollingModifier(active: active))
+    func pollPermissions(active: Bool = true, interval: Duration = .seconds(1)) -> some View {
+        modifier(PermissionPollingModifier(active: active, interval: interval))
     }
 }
 
@@ -812,6 +843,8 @@ struct PermissionFixMenu: View {
                 Button("Show in Finder") { model.revealAppInFinder() }
                 switch permission {
                 case .accessibility:
+                    Button("Ask macOS to Add fatfish") { model.requestAccessibilityAccess() }
+                    Button("Quit & Reopen") { model.relaunchApp() }
                     Button("Reset Accessibility") { Task { await model.resetAccessibilityPermission() } }
                 case .screenRecording:
                     Button("Quit & Reopen") { model.relaunchApp() }

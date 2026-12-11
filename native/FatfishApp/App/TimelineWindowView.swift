@@ -42,6 +42,10 @@ struct TimelineWindowView: View {
                 // Back from System Settings, a permission may have changed.
                 Task { await model.refreshStatus() }
             }
+            .pollPermissions(
+                active: !model.showsFirstRunSetup && model.needsPermissionAttention,
+                interval: .seconds(2)
+            )
     }
 
     /// First-run setup or `/onboard` takes the timeline's place when active. `.searchable` is scoped

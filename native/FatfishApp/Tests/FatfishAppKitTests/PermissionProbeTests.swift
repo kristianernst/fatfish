@@ -87,4 +87,71 @@ import Testing
         #expect(!PermissionProbe.isAdHocFlags(0))
         #expect(!PermissionProbe.isAdHocFlags(SecCodeSignatureFlags.runtime.rawValue))
     }
+
+    @Test func detectsDuplicateAppBundleWhenBothApplicationsDirsContainFatfish() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fatfish-dups-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let userApp = home.appendingPathComponent("Applications/fatfish.app", isDirectory: true)
+        let systemApps = root.appendingPathComponent("SystemApps", isDirectory: true)
+        let systemApp = systemApps.appendingPathComponent("fatfish.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: userApp, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: systemApp, withIntermediateDirectories: true)
+
+        let fromUser = PermissionProbe.duplicateAppBundleURLs(
+            bundleURL: userApp,
+            homeDirectory: home,
+            applicationsDirectory: systemApps)
+        #expect(fromUser.map(\.path) == [systemApp.resolvingSymlinksInPath().standardizedFileURL.path])
+
+        let fromSystem = PermissionProbe.duplicateAppBundleURLs(
+            bundleURL: systemApp,
+            homeDirectory: home,
+            applicationsDirectory: systemApps)
+        #expect(fromSystem.map(\.path) == [userApp.resolvingSymlinksInPath().standardizedFileURL.path])
+    }
+
+    @Test func ignoresDuplicateCheckForSingleBundleOrBareBinaryOrSymlinkToSelf() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fatfish-nodups-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let userApp = home.appendingPathComponent("Applications/fatfish.app", isDirectory: true)
+        let systemApps = root.appendingPathComponent("SystemApps", isDirectory: true)
+        try FileManager.default.createDirectory(at: userApp, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: systemApps, withIntermediateDirectories: true)
+
+        // Single installed copy: no duplicates.
+        #expect(PermissionProbe.duplicateAppBundleURLs(
+            bundleURL: userApp,
+            homeDirectory: home,
+            applicationsDirectory: systemApps).isEmpty)
+
+        // Symlink in /Applications pointing to ~/Applications/fatfish.app: same canonical bundle.
+        try FileManager.default.createSymbolicLink(
+            at: systemApps.appendingPathComponent("fatfish.app"),
+            withDestinationURL: userApp)
+        #expect(PermissionProbe.duplicateAppBundleURLs(
+            bundleURL: userApp,
+            homeDirectory: home,
+            applicationsDirectory: systemApps).isEmpty)
+
+        // Bare dev binary (not a .app bundle): never flags installed copies as duplicates.
+        let bare = root.appendingPathComponent("debug/fatfish")
+        #expect(PermissionProbe.duplicateAppBundleURLs(
+            bundleURL: bare,
+            homeDirectory: home,
+            applicationsDirectory: systemApps).isEmpty)
+    }
+
+    @Test func formatsDisplayPathWithTildeForHomeDirectory() {
+        let home = URL(fileURLWithPath: "/Users/example", isDirectory: true)
+        let userApp = home.appendingPathComponent("Applications/fatfish.app", isDirectory: true)
+        let systemApp = URL(fileURLWithPath: "/Applications/fatfish.app", isDirectory: true)
+        #expect(PermissionProbe.displayPath(for: userApp, homeDirectory: home) == "~/Applications/fatfish.app")
+        #expect(PermissionProbe.displayPath(for: systemApp, homeDirectory: home) == "/Applications/fatfish.app")
+    }
+
+    @Test func accessibilityNotificationMatchesSystemDistributedName() {
+        #expect(PermissionProbe.accessibilityNotificationName.rawValue == "com.apple.accessibility.api")
+    }
 }
