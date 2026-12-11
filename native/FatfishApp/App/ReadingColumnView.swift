@@ -383,6 +383,10 @@ private struct ItemEntry: View {
         .background(fill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
         .contentShape(.rect)
         .onHover { rowHovered = $0 }
+        .onSecondaryClick { point in
+            takeKeyboard()
+            model.openCaptureMenu(item, inLightbox: false, at: point)
+        }
         .accessibilityAction(named: item.hasImage ? "Open in lightbox" : "Open large") {
             if item.hasImage {
                 openLightbox()

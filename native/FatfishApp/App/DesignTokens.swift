@@ -48,6 +48,10 @@ extension Font {
     /// Controls, sheets and the HUD.
     static let control = Font.system(size: 13)
     static let controlStrong = Font.system(size: 13, weight: .medium)
+    /// Liquid Glass dropdown and context menu rows.
+    static let menuItem = Font.system(size: 13)
+    static let menuItemStrong = Font.system(size: 13, weight: .medium)
+    static let menuShortcut = Font.system(size: 11.5, design: .monospaced).monospacedDigit()
     /// A compact pill set beside 12.5 pt prose or inside a card.
     static let compactControl = Font.system(size: 12, weight: .medium)
     static let hudAction = Font.system(size: 12, weight: .medium)
@@ -112,6 +116,13 @@ enum Metric {
     static let pillRadius: CGFloat = 28
     static let cardRadius: CGFloat = 12
     static let groupRadius: CGFloat = 10
+    static let menuWidth: CGFloat = 228
+    static let submenuWidth: CGFloat = 240
+    static let sourcesDropdownWidth: CGFloat = 280
+    static let menuRowHeight: CGFloat = 30
+    static let menuPadding: CGFloat = 4
+    static let menuSubmenuGap: CGFloat = 4
+    static let menuSearchHeight: CGFloat = 34
     static let controlHeight: CGFloat = 28
     static let compactControlHeight: CGFloat = 24
     static let dot: CGFloat = 7
@@ -246,6 +257,10 @@ enum GlassStyle {
     /// Lighter, more translucent glass for navigation chrome: tabs, the scope bar, an empty
     /// state's medallion, icon chips.
     case subtle
+    /// Primary Liquid Glass dropdown / right-click context menu panel.
+    case menu
+    /// Elevated cascading submenu panel lifted one tonal step beside a primary menu.
+    case submenu
 }
 
 private struct GlassSurface<S: InsettableShape>: ViewModifier {
@@ -288,6 +303,18 @@ private struct GlassSurface<S: InsettableShape>: ViewModifier {
                         .regular.tint(palette.elevated.color.opacity(scheme == .dark ? 0.34 : 0.45)).interactive(interactive),
                         in: shape)
                     .overlay { rim(dark: (0.14, 0.03), light: 0.07).allowsHitTesting(false) }
+            case .menu:
+                content
+                    .glassEffect(
+                        .regular.tint(palette.elevated.color.opacity(scheme == .dark ? 0.76 : 0.74)).interactive(interactive),
+                        in: shape)
+                    .overlay { rim(dark: (0.20, 0.04), light: 0.11).allowsHitTesting(false) }
+            case .submenu:
+                content
+                    .glassEffect(
+                        .regular.tint((scheme == .dark ? palette.panel : palette.elevated).color.opacity(scheme == .dark ? 0.82 : 0.80)).interactive(interactive),
+                        in: shape)
+                    .overlay { rim(dark: (0.24, 0.05), light: 0.12).allowsHitTesting(false) }
             }
         }
     }

@@ -258,6 +258,9 @@ struct LightboxView: View {
                 similarStrip(palette: palette)
             }
         }
+        .onSecondaryClick { point in
+            model.openCaptureMenu(item, inLightbox: true, at: point)
+        }
     }
 
     private func similarStrip(palette: AppPalette) -> some View {
@@ -566,7 +569,9 @@ struct LightboxView: View {
     }
 
     private func handleEscape() {
-        if showFind {
+        if model.activeMenu != nil {
+            model.dismissMenu()
+        } else if showFind {
             closeFind()
         } else {
             model.closeLightbox()
@@ -579,6 +584,10 @@ struct LightboxView: View {
     }
 
     private func handleKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        if press.modifiers == [.command, .shift], press.characters.lowercased() == "c", item.hasImage {
+            Task { await model.copyScreenshot(of: item) }
+            return .handled
+        }
         if press.modifiers.contains(.command) { return .ignored }
         if press.key == .escape {
             handleEscape()
