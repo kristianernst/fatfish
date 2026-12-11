@@ -2,6 +2,14 @@
 
 High-level notes for shipped releases.
 
+## v0.2.7 (2026-12-11)
+
+- **First-class Liquid Glass right-click menus, capture screenshot actions & toolbar Sources dropdown (`fatfish.app`):**
+  - Added native macOS 26 Liquid Glass dropdown panels (`GlassStyle.menu` and `.submenu` inside `GlassEffectContainer`), smart window-edge clamping with automatic submenu left-flip (`MenuPlacement`), and zero-interference secondary-click handling (`SecondaryClickOverlay`) so right-click works smoothly across the timeline, reading column, and Lightbox without disturbing left-click, scroll, hover, or text selection.
+  - Added right-click context menus on timeline moments with **Open in lightbox / Inspect text**, cascading searchable multi-select **Filter by app** (with official true-color / live macOS app icons, monochrome checkboxes, and an active filter pill in `ScopeBar`), **Search scope**, **Capture source** toggles, **Copy screenshot**, **Copy text**, **Copy as Markdown**, **Open app**, **New note**, **Explain this moment**, and 2-step confirmed **Forget moment**.
+  - Added right-click context menus on captures and screenshots (both in the reading column and inside Lightbox) with **Copy screenshot** (full-resolution PNG + TIFF to pasteboard, unlinking temporary view files immediately), **Save screenshot as…** (`NSSavePanel` with sanitized `.png` filename), **Open in lightbox**, **Inspect full text**, **Copy text**, **Copy visible screen text** (OCR), **Copy as Markdown**, **Copy item ID**, **Filter by app**, **Open app**, and 2-step confirmed **Forget capture**, plus `⇧⌘C` inside Lightbox to copy screenshots directly.
+  - Added a toolbar **Sources** Liquid Glass dropdown showing live source count, searchable `Workspace` and `Coding agents` toggles with official brand icons and status dots, quick capture actions, and a quiet Liquid Glass confirmation toast.
+
 ## v0.2.6 (2026-12-11)
 
 - **macOS Accessibility permission persistence, live detection & recovery (`fatfish.app`, `scripts/install-bin.sh`, `scripts/build-app.sh`):**
