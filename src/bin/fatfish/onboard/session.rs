@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish::clock::MonotonicClock;
-use fatfish::engine::{Brief, Paths, Reader, Reads};
+use fatfish::engine::{Brief, Paths, Reader, Reads, sanitize_egress};
 use fatfish::onboard::detector::DEFAULT_HOLDBACK_MS;
 use fatfish::onboard::hot::{HOLD_24H_MS, HotMeta, HotStore, onboard_root};
 use fatfish::onboard::record::PipeRecorder;
@@ -145,8 +145,8 @@ pub(super) fn start(
             r.context(
                 "",
                 &Brief {
-                    budget: 400,
-                    since: Some("2h".to_owned()),
+                    budget: 800,
+                    since: Some("24h".to_owned()),
                     feeders: Vec::new(),
                     max_images: 0,
                     images_only: false,
@@ -154,6 +154,7 @@ pub(super) fn start(
             )
             .ok()
         })
+        .map(|raw| sanitize_egress(&raw).text)
         .unwrap_or_default();
 
     let now = now_wall_ms();
@@ -198,8 +199,8 @@ pub(super) fn start(
         .collect();
     let safe_context_lines: Vec<&str> = recent_context
         .lines()
-        .filter(|l| !contains_secret_anywhere(&[l]))
-        .take(6)
+        .filter(|l| !l.trim().is_empty() && !contains_secret_anywhere(&[l]))
+        .take(16)
         .collect();
     let safe_repo_root = if contains_secret_anywhere(&[&repo_root]) {
         String::new()

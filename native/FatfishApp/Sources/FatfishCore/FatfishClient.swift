@@ -254,6 +254,39 @@ public actor FatfishClient {
         return state
     }
 
+    /// Lists canonical watched Markdown folders (`fatfish feed-markdown --list --json`).
+    public func watchedMarkdownFolders() async throws(FatfishError) -> [String] {
+        try await run(["feed-markdown", "--list"], as: WatchedFoldersReply.self).roots
+    }
+
+    /// Adds a local Markdown/Obsidian folder to watched folders and ingests it (`fatfish feed-markdown <dir> --watch --json`).
+    public func watchMarkdownFolder(_ path: String) async throws(FatfishError) {
+        guard Self.isSafeAbsolutePath(path) else { throw .usage }
+        _ = try await backend.run(["feed-markdown", path, "--watch", "--json"], stdin: nil)
+    }
+
+    /// Removes a watched Markdown folder (`fatfish feed-markdown <dir> --unwatch --json`).
+    public func unwatchMarkdownFolder(_ path: String) async throws(FatfishError) {
+        guard Self.isSafeAbsolutePath(path) else { throw .usage }
+        _ = try await run(["feed-markdown", path, "--unwatch"], as: Done.self)
+    }
+
+    /// Lists enabled opt-in extra agent adapters (`fatfish feed-sync --list-adapters --json`).
+    public func enabledAgentAdapters() async throws(FatfishError) -> Set<ExtraAgentAdapter> {
+        do throws(FatfishError) {
+            let reply = try await run(["feed-sync", "--list-adapters"], as: AgentAdaptersReply.self)
+            return Set(reply.adapters.compactMap(ExtraAgentAdapter.init(rawValue:)))
+        } catch .usage {
+            return []
+        }
+    }
+
+    /// Enables or disables an opt-in extra agent adapter (`fatfish feed-sync --enable-adapter|--disable-adapter <name> --json`).
+    public func setAgentAdapter(_ adapter: ExtraAgentAdapter, enabled: Bool) async throws(FatfishError) {
+        let flag = enabled ? "--enable-adapter" : "--disable-adapter"
+        _ = try await run(["feed-sync", flag, adapter.rawValue], as: Done.self)
+    }
+
     /// What `forget` would delete, deleting nothing.
     public func forgetPreview(_ selector: ForgetSelector) async throws(FatfishError) -> ForgetPreview {
         if case .item(let id) = selector, !Self.isValidID(id) { throw .usage }

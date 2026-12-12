@@ -508,7 +508,7 @@ extension MomentItem {
     /// agent replies from user prompts without changing the underlying journal schema.
     public var agentReply: AgentReplyPresentation? {
         guard kind == .code else { return nil }
-        for agent in ["Claude", "Codex", "Cursor"] {
+        for agent in ["Claude", "Codex", "Cursor", "Gemini", "OpenCode"] {
             let prefix = "\(agent): "
             if title.hasPrefix(prefix) {
                 let strippedTitle = String(title.dropFirst(prefix.count))

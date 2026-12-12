@@ -1,0 +1,134 @@
+import FatfishCore
+import Foundation
+import Testing
+
+@Suite("AutoCapturePolicy")
+struct AutoCapturePolicyTests {
+    private let baseTime = Date(timeIntervalSince1970: 1_760_000_000)
+
+    @Test func respectsConsentIdleLockAndOnboardGates() {
+        let state = AutoCaptureGateState()
+        let candidate = AutoCaptureCandidate(bundleID: "com.google.Chrome", appName: "Google Chrome", windowTitle: "Linear · Payment flow")
+
+        #expect(state.evaluate(
+            candidate: candidate, now: baseTime, idleSeconds: 1, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: false, onboardRecording: false
+        ) == .skip(.autoCaptureOff))
+
+        #expect(state.evaluate(
+            candidate: candidate, now: baseTime, idleSeconds: 1, screenLocked: false,
+            windowSourceOn: false, autoCaptureEnabled: true, onboardRecording: false
+        ) == .skip(.windowSourceOff))
+
+        #expect(state.evaluate(
+            candidate: candidate, now: baseTime, idleSeconds: 1, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: true
+        ) == .skip(.onboardRecording))
+
+        #expect(state.evaluate(
+            candidate: candidate, now: baseTime, idleSeconds: 1, screenLocked: true,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false
+        ) == .skip(.screenLocked))
+
+        #expect(state.evaluate(
+            candidate: candidate, now: baseTime, idleSeconds: 75, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false
+        ) == .skip(.userIdle))
+
+        #expect(state.evaluate(
+            candidate: candidate, now: baseTime, idleSeconds: 3, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false
+        ) == .capture)
+    }
+
+    @Test func blocksExcludedAppsAndPrivateWindowsBeforeCapture() {
+        let state = AutoCaptureGateState()
+        let onePass = AutoCaptureCandidate(bundleID: "com.1password.1password", appName: "1Password", windowTitle: "Vault")
+        let incognito = AutoCaptureCandidate(bundleID: "com.google.Chrome", appName: "Google Chrome", windowTitle: "Docs - Incognito")
+
+        #expect(state.evaluate(
+            candidate: onePass, now: baseTime, idleSeconds: 0, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false
+        ) == .skip(.excludedApp))
+
+        #expect(state.evaluate(
+            candidate: incognito, now: baseTime, idleSeconds: 0, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false
+        ) == .skip(.privateWindow))
+    }
+
+    @Test func enforcesGlobalSameWindowAndRefusalCooldowns() {
+        var state = AutoCaptureGateState()
+        let chromeA = AutoCaptureCandidate(bundleID: "com.google.Chrome", appName: "Google Chrome", windowTitle: "Linear · Payment flow")
+        let chromeB = AutoCaptureCandidate(bundleID: "com.google.Chrome", appName: "Google Chrome", windowTitle: "Figma · Checkout")
+        let login = AutoCaptureCandidate(bundleID: "com.google.Chrome", appName: "Google Chrome", windowTitle: "Sign in")
+
+        state.recordCaptured(chromeA, at: baseTime)
+
+        // Switching to a different tab inside 8s respects global cooldown.
+        #expect(state.evaluate(
+            candidate: chromeB, now: baseTime.addingTimeInterval(4), idleSeconds: 0, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false
+        ) == .skip(.globalCooldown))
+
+        // After 10s, switching to a different tab captures cleanly.
+        #expect(state.evaluate(
+            candidate: chromeB, now: baseTime.addingTimeInterval(10), idleSeconds: 0, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false
+        ) == .capture)
+
+        // Staying on the exact same tab skips for 120s, then refreshes cleanly.
+        #expect(state.evaluate(
+            candidate: chromeA, now: baseTime.addingTimeInterval(45), idleSeconds: 0, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false
+        ) == .skip(.sameWindowCooldown))
+
+        #expect(state.evaluate(
+            candidate: chromeA, now: baseTime.addingTimeInterval(125), idleSeconds: 0, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false
+        ) == .capture)
+
+        // A refused window (e.g. password field) cools down for 60s without blocking other tabs.
+        state.recordRefused(login, at: baseTime.addingTimeInterval(20))
+        #expect(state.evaluate(
+            candidate: login, now: baseTime.addingTimeInterval(40), idleSeconds: 0, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false
+        ) == .skip(.refusalCooldown))
+        #expect(state.evaluate(
+            candidate: chromeB, now: baseTime.addingTimeInterval(40), idleSeconds: 0, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false
+        ) == .capture)
+    }
+
+    @Test func parsesGeminiAndOpenCodeAssistantReplies() {
+        let now = Date()
+        let gemini = MomentItem(
+            id: "g1", kind: .code, app: AppIdentity(name: "Claude Code"),
+            title: "Gemini: Updated the schema migration cleanly.", body: "", capturedAt: now
+        )
+        let opencode = MomentItem(
+            id: "o1", kind: .code, app: AppIdentity(name: "Claude Code"),
+            title: "OpenCode: Uses FTS5 unicode61 tokenizer.", body: "", capturedAt: now
+        )
+        #expect(gemini.agentReply?.agentName == "Gemini")
+        #expect(gemini.agentReply?.title == "Updated the schema migration cleanly.")
+        #expect(opencode.agentReply?.agentName == "OpenCode")
+        #expect(opencode.agentReply?.title == "Uses FTS5 unicode61 tokenizer.")
+    }
+
+    @Test func syntheticClientManagesWatchedFoldersAndAdapters() async throws {
+        let client = FatfishClient(backend: SyntheticBackend())
+        #expect(try await client.watchedMarkdownFolders().isEmpty)
+        try await client.watchMarkdownFolder("/tmp/obsidian-vault")
+        #expect(try await client.watchedMarkdownFolders() == ["/tmp/obsidian-vault"])
+        try await client.unwatchMarkdownFolder("/tmp/obsidian-vault")
+        #expect(try await client.watchedMarkdownFolders().isEmpty)
+
+        #expect(try await client.enabledAgentAdapters().isEmpty)
+        try await client.setAgentAdapter(.gemini, enabled: true)
+        try await client.setAgentAdapter(.opencode, enabled: true)
+        #expect(try await client.enabledAgentAdapters() == [.gemini, .opencode])
+        try await client.setAgentAdapter(.gemini, enabled: false)
+        #expect(try await client.enabledAgentAdapters() == [.opencode])
+    }
+}

@@ -29,8 +29,10 @@ use super::cache::{
 use super::claude;
 use super::codex;
 use super::cursor;
+use super::gemini;
 use super::jsonl::{DirListingCache, FileStat, JsonlReader, open_regular_nofollow};
 use super::markdown;
+use super::opencode;
 use super::shell;
 use super::{MAX_CHUNK_BYTES, MAX_CHUNK_LINES};
 use crate::{Cli, Fail, Ordered, emit, say};
@@ -47,7 +49,11 @@ const ALL_FILE_FEEDERS: [Feeder; 5] = [
     Feeder::Note,
 ];
 
-const KNOWN_ADAPTERS: &[&str] = &[aider::ADAPTER_NAME];
+const KNOWN_ADAPTERS: &[&str] = &[
+    aider::ADAPTER_NAME,
+    gemini::ADAPTER_NAME,
+    opencode::ADAPTER_NAME,
+];
 
 #[derive(Clone, Debug)]
 pub(crate) struct SyncOptions {
@@ -156,6 +162,8 @@ struct ReadSnapshot {
     covers_all_consented: bool,
     feed_roots: Vec<String>,
     aider_enabled: bool,
+    gemini_enabled: bool,
+    opencode_enabled: bool,
 }
 
 fn read_snapshot(
@@ -203,6 +211,8 @@ fn read_snapshot(
             Vec::new()
         };
         let aider_enabled = adapters.iter().any(|a| a == aider::ADAPTER_NAME);
+        let gemini_enabled = adapters.iter().any(|a| a == gemini::ADAPTER_NAME);
+        let opencode_enabled = adapters.iter().any(|a| a == opencode::ADAPTER_NAME);
         let feed_roots = if consented.contains(&Feeder::Note) || aider_enabled {
             r.feed_roots()?
         } else {
@@ -214,6 +224,8 @@ fn read_snapshot(
             covers_all_consented,
             feed_roots,
             aider_enabled,
+            gemini_enabled,
+            opencode_enabled,
         })
     };
 
@@ -260,6 +272,16 @@ enum DirtyWork {
         stat: FileStat,
         path_tag: Option<[u8; 16]>,
     },
+    Gemini {
+        path: PathBuf,
+        stat: FileStat,
+        path_tag: Option<[u8; 16]>,
+    },
+    OpenCode {
+        path: PathBuf,
+        stat: FileStat,
+        path_tag: Option<[u8; 16]>,
+    },
 }
 
 impl DirtyWork {
@@ -270,7 +292,9 @@ impl DirtyWork {
             | Self::Codex { path, stat, .. }
             | Self::Cursor { path, stat, .. }
             | Self::Markdown { path, stat, .. }
-            | Self::Aider { path, stat, .. } => (stat.mtime_sort_key(), path.as_path()),
+            | Self::Aider { path, stat, .. }
+            | Self::Gemini { path, stat, .. }
+            | Self::OpenCode { path, stat, .. } => (stat.mtime_sort_key(), path.as_path()),
         }
     }
 }
@@ -393,6 +417,36 @@ pub(crate) fn run_sync(
                             classify(SLOT_AIDER, &path, &stat, key, stat_cache.as_ref());
                         if !clean {
                             dirty.push(DirtyWork::Aider {
+                                path,
+                                stat,
+                                path_tag: pt,
+                            });
+                        }
+                    }
+                }
+                if snap.gemini_enabled {
+                    let files = gemini::discover_files(sweep_start);
+                    let key = active_key(use_cache, session.as_deref(), owned_key.as_ref());
+                    for (path, stat) in files {
+                        let (clean, pt) =
+                            classify(SLOT_AIDER, &path, &stat, key, stat_cache.as_ref());
+                        if !clean {
+                            dirty.push(DirtyWork::Gemini {
+                                path,
+                                stat,
+                                path_tag: pt,
+                            });
+                        }
+                    }
+                }
+                if snap.opencode_enabled {
+                    let files = opencode::discover_files(sweep_start);
+                    let key = active_key(use_cache, session.as_deref(), owned_key.as_ref());
+                    for (path, stat) in files {
+                        let (clean, pt) =
+                            classify(SLOT_AIDER, &path, &stat, key, stat_cache.as_ref());
+                        if !clean {
+                            dirty.push(DirtyWork::OpenCode {
                                 path,
                                 stat,
                                 path_tag: pt,
@@ -685,6 +739,36 @@ pub(crate) fn run_sync(
                 }
                 pending_lines.extend(res.lines);
             }
+            DirtyWork::Gemini { path, path_tag, .. } => {
+                let Ok(res) = gemini::parse_file(&path, now) else {
+                    continue;
+                };
+                report.skipped_secrets += res.counts.secrets;
+                report.rejected += res.counts.rejected;
+                if let (Some(k), Some(pt)) = (
+                    active_key(use_cache, session.as_deref(), owned_key.as_ref()),
+                    path_tag,
+                ) {
+                    cache_updates.push(gemini::build_cache_entry(k, pt, &res.stat, &res.counts));
+                }
+                pending_lines.extend(res.lines);
+            }
+            DirtyWork::OpenCode { path, path_tag, .. } => {
+                let Ok(res) = opencode::parse_file(&path, now) else {
+                    continue;
+                };
+                report.skipped_secrets += res.counts.secrets;
+                report.rejected += res.counts.rejected;
+                if res.cacheable
+                    && let (Some(k), Some(pt)) = (
+                        active_key(use_cache, session.as_deref(), owned_key.as_ref()),
+                        path_tag,
+                    )
+                {
+                    cache_updates.push(opencode::build_cache_entry(k, pt, &res.stat, &res.counts));
+                }
+                pending_lines.extend(res.lines);
+            }
         }
     }
 
@@ -821,8 +905,35 @@ impl StatCache {
 
 impl Cli {
     pub(crate) fn feed_sync(&self, wait: Duration) -> Result<u8, Fail> {
+        let list_adapters = self.args.has("--list-adapters");
         let enable = self.args.all("--enable-adapter");
         let disable = self.args.all("--disable-adapter");
+        if list_adapters && (!enable.is_empty() || !disable.is_empty()) {
+            return Err(Fail::Usage(
+                "feed-sync --list-adapters cannot be combined with --enable-adapter or --disable-adapter"
+                    .into(),
+            ));
+        }
+        let paths = self.paths.as_ref().expect("feed paths");
+        if list_adapters {
+            let reader = Reader::open(paths, Rc::new(MonotonicClock::default()), wait)?;
+            let adapters = reader.agent_adapters()?;
+            if self.json {
+                emit(Ordered(&[
+                    ("v", json!(1)),
+                    ("ok", json!(true)),
+                    ("adapters", json!(adapters)),
+                    ("available", json!(KNOWN_ADAPTERS)),
+                ]))?;
+            } else if adapters.is_empty() {
+                say("No extra agent adapters enabled.")?;
+            } else {
+                for name in &adapters {
+                    say(name)?;
+                }
+            }
+            return Ok(0);
+        }
         for &name in enable.iter().chain(disable.iter()) {
             if !KNOWN_ADAPTERS.contains(&name) {
                 return Err(Fail::Usage(format!(
@@ -849,7 +960,6 @@ impl Cli {
                 .clamp(MIN_BUDGET_MS, MAX_BUDGET_MS),
         };
         let no_cache = self.args.has("--no-cache");
-        let paths = self.paths.as_ref().expect("feed paths");
 
         if !enable.is_empty() || !disable.is_empty() {
             let mut engine = Engine::open(paths, Rc::new(MonotonicClock::default()), wait)?;

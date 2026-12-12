@@ -243,6 +243,34 @@ public enum WindowCaptureBridge {
         }
     }
 
+    /// Lightweight front-window identity peek used by opt-in smart auto-capture to evaluate
+    /// `AutoCapturePolicy` cooldowns and exclusions BEFORE walking Accessibility or taking pixels.
+    /// Never touches Accessibility for excluded apps or fatfish itself, and never sets `AXManualAccessibility`.
+    @MainActor
+    public static func peekFrontWindowCandidate() async -> AutoCaptureCandidate? {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+            front.processIdentifier != getpid()
+        else { return nil }
+        let bundleID = front.bundleIdentifier
+        let appName = front.localizedName ?? ""
+        if WindowExclusion.isExcludedApp(bundleID: bundleID, appName: appName) {
+            return AutoCaptureCandidate(bundleID: bundleID, appName: appName, windowTitle: "")
+        }
+        guard AXIsProcessTrusted() else { return nil }
+        let pid = front.processIdentifier
+        let title: String = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let application = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(application, 0.35)
+                let window = AXHelper.element(AXHelper.attribute(application, kAXFocusedWindowAttribute))
+                    ?? AXHelper.element(AXHelper.attribute(application, kAXMainWindowAttribute))
+                let rawTitle = window.flatMap { AXHelper.attribute($0, kAXTitleAttribute) as? String } ?? ""
+                continuation.resume(returning: sanitizeText(rawTitle))
+            }
+        }
+        return AutoCaptureCandidate(bundleID: bundleID, appName: appName, windowTitle: title)
+    }
+
     /// Captures the window in front and says what became of it. Consent and Layer-1 exclusions are
     /// checked BEFORE touching Accessibility or ScreenCaptureKit, and permissions are read without prompting.
     @MainActor

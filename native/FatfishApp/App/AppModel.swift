@@ -241,16 +241,30 @@ final class AppModel {
             UserDefaults.standard.set(voiceNotesEnabled, forKey: Self.voiceNotesEnabledKey)
         }
     }
+    /// Opt-in calm passive capture of active macOS windows (strictly default OFF; requires Windows source ON + Accessibility).
+    var autoCaptureEnabled = false {
+        didSet {
+            guard !isSynthetic, autoCaptureEnabled != oldValue else { return }
+            UserDefaults.standard.set(autoCaptureEnabled, forKey: Self.autoCaptureEnabledKey)
+            reconcileAutoCaptureMonitor()
+        }
+    }
+    /// Watched local Markdown / Obsidian folders (`schema_meta['feed_roots']`) and opt-in extra agent adapters.
+    private(set) var watchedFolders: [String] = []
+    private(set) var enabledAdapters: Set<ExtraAgentAdapter> = []
+    private(set) var isUpdatingCollectionConfig = false
 
     /// Resizable timeline sidebar width (clamped to `Metric.minTimelineWidth...Metric.maxTimelineWidth`).
     var sidebarWidth: CGFloat = Metric.timelineWidth
 
     private static let voiceNotesEnabledKey = "org.fatfish.voiceNotesEnabled"
+    private static let autoCaptureEnabledKey = "org.fatfish.autoCaptureEnabled"
     private static let sidebarWidthKey = "org.fatfish.sidebarWidth"
     private static let feederSyncInterval: Duration = .seconds(120)
     private static let manualFeederSyncCooldown: Duration = .seconds(10)
 
     @ObservationIgnored private var hotkeyRegistrar: ((ShortcutBinding, ShortcutBinding) -> (capture: Bool, onboard: Bool))?
+    @ObservationIgnored private var autoCaptureMonitor: AutoCaptureMonitor?
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var permissionRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var feederSyncTask: Task<Void, Never>?
@@ -294,6 +308,7 @@ final class AppModel {
             setupStep = SetupProgressStore.load()
             automaticUpdateChecksEnabled = UpdatePreferencesStore.isAutomaticCheckEnabled()
             voiceNotesEnabled = UserDefaults.standard.bool(forKey: Self.voiceNotesEnabledKey)
+            autoCaptureEnabled = UserDefaults.standard.bool(forKey: Self.autoCaptureEnabledKey)
             let savedSidebarWidth = UserDefaults.standard.double(forKey: Self.sidebarWidthKey)
             if savedSidebarWidth > 0 {
                 sidebarWidth = min(Metric.maxTimelineWidth, max(Metric.minTimelineWidth, CGFloat(savedSidebarWidth).rounded()))
@@ -514,6 +529,8 @@ final class AppModel {
 
     /// Bounded synchronous cleanup on app exit.
     func shutdown() {
+        autoCaptureMonitor?.stop()
+        autoCaptureMonitor = nil
         statusTask?.cancel()
         permissionRefreshTask?.cancel()
         permissionRefreshTask = nil
@@ -546,6 +563,7 @@ final class AppModel {
         }
         guard !Task.isCancelled else { return }
         if status != nextStatus { status = nextStatus }
+        reconcileAutoCaptureMonitor()
     }
 
     /// Reads the timeline matching the current `(query, scope)` with a monotonic generation guard
@@ -680,6 +698,36 @@ final class AppModel {
         }
         if !isSynthetic && automaticUpdateChecksEnabled {
             startAutomaticUpdateLoop(immediate: false)
+        }
+        reconcileAutoCaptureMonitor()
+    }
+
+    private func reconcileAutoCaptureMonitor() {
+        guard !isSynthetic else { return }
+        let shouldRun = autoCaptureEnabled && source(.window).isOn && permissions.accessibility
+        if shouldRun {
+            if autoCaptureMonitor == nil {
+                autoCaptureMonitor = AutoCaptureMonitor(
+                    readContext: { [weak self] in
+                        guard let self else {
+                            return AutoCaptureMonitor.Context(
+                                windowSourceOn: false, autoCaptureEnabled: false, onboardRecording: false
+                            )
+                        }
+                        return AutoCaptureMonitor.Context(
+                            windowSourceOn: self.source(.window).isOn,
+                            autoCaptureEnabled: self.autoCaptureEnabled,
+                            onboardRecording: self.onboard.flow.capture == .running
+                        )
+                    },
+                    onCapture: { [weak self] in
+                        await self?.capture(silent: true)
+                    }
+                )
+            }
+            autoCaptureMonitor?.start()
+        } else {
+            autoCaptureMonitor?.stop()
         }
     }
 
@@ -1306,7 +1354,7 @@ final class AppModel {
         defer { isOpeningOnboard = false }
         let recent = moments.isEmpty ? (try? await client.moments()) ?? [] : moments
         guard !onboard.isOpen else { return }
-        onboard.open(recentWork: Array(recent.prefix(3)))
+        onboard.open(recentWork: Array(recent.prefix(6)))
     }
 
     /// ⌘↩: commits the brief, and goes back to the timeline with it in the journal.
@@ -1333,13 +1381,16 @@ final class AppModel {
     // MARK: Capture
 
     /// Captures the front window and shows what became of it. Coalesces concurrent presses.
-    func capture() async {
-        guard !isCapturing else { return }
+    /// When `silent` is true (opt-in auto-capture), never shows the HUD capsule and refreshes quietly.
+    @discardableResult
+    func capture(silent: Bool = false) async -> CaptureOutcome? {
+        guard !isCapturing else { return nil }
         isCapturing = true
         defer { isCapturing = false }
 
         let preview: AppshotPreview
         if isSynthetic {
+            guard !silent else { return nil }
             // Nothing real is read in synthetic mode: each press shows the next made-up outcome.
             preview = SyntheticFatfishData.hud[syntheticCaptures % SyntheticFatfishData.hud.count]
             syntheticCaptures += 1
@@ -1347,8 +1398,24 @@ final class AppModel {
             preview = await WindowCaptureBridge.captureFrontWindow(into: client)
             refreshPermissionsOnly()
         }
-        show(preview)
-        if preview.outcome.isStored { await refresh() }
+        if !silent {
+            show(preview)
+            if preview.outcome.isStored {
+                autoCaptureMonitor?.noteManualCapture(
+                    bundleID: preview.app.bundleID,
+                    appName: preview.app.name,
+                    windowTitle: preview.windowTitle
+                )
+            }
+        }
+        if preview.outcome.isStored {
+            if !silent || isWindowOpen {
+                await refresh()
+            } else {
+                await refreshStatus()
+            }
+        }
+        return preview.outcome
     }
 
     func perform(_ action: AppshotAction) async {
@@ -1437,6 +1504,77 @@ final class AppModel {
 
     func setWindowImages(_ on: Bool) async {
         await change { try await client.setWindowImages(on) }
+    }
+
+    func refreshCollectionConfig() async {
+        guard !isNotInitialized else { return }
+        let folders = (try? await client.watchedMarkdownFolders()) ?? watchedFolders
+        let adapters = (try? await client.enabledAgentAdapters()) ?? enabledAdapters
+        if watchedFolders != folders { watchedFolders = folders }
+        if enabledAdapters != adapters { enabledAdapters = adapters }
+    }
+
+    func pickAndWatchMarkdownFolder() async {
+        guard !isSynthetic, !isUpdatingCollectionConfig else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.prompt = "Watch folder"
+        panel.message = "Choose a local Markdown or Obsidian folder to sync as notes."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        await watchMarkdownFolder(url.path)
+    }
+
+    func watchMarkdownFolder(_ path: String) async {
+        guard !isUpdatingCollectionConfig else { return }
+        isUpdatingCollectionConfig = true
+        defer { isUpdatingCollectionConfig = false }
+        do {
+            if !source(.note).isOn {
+                try await client.setSource(.note, .enable)
+            }
+            try await client.watchMarkdownFolder(path)
+            notice = nil
+            await refreshCollectionConfig()
+            await refresh()
+        } catch {
+            notice = error.sentence
+        }
+    }
+
+    func unwatchMarkdownFolder(_ path: String) async {
+        guard !isUpdatingCollectionConfig else { return }
+        isUpdatingCollectionConfig = true
+        defer { isUpdatingCollectionConfig = false }
+        do {
+            try await client.unwatchMarkdownFolder(path)
+            notice = nil
+            await refreshCollectionConfig()
+        } catch {
+            notice = error.sentence
+        }
+    }
+
+    func setAgentAdapter(_ adapter: ExtraAgentAdapter, on: Bool) async {
+        guard !isUpdatingCollectionConfig else { return }
+        isUpdatingCollectionConfig = true
+        defer { isUpdatingCollectionConfig = false }
+        do {
+            if on && !source(.transcript).isOn {
+                try await client.setSource(.transcript, .enable)
+            }
+            try await client.setAgentAdapter(adapter, enabled: on)
+            notice = nil
+            await refreshCollectionConfig()
+            await refresh()
+            if on && !isSynthetic {
+                await syncEnabledFeeders(feeders: [.transcript], force: true)
+            }
+        } catch {
+            notice = error.sentence
+        }
     }
 
     func openSettings(for permission: PermissionProbe.Permission) {
@@ -1623,7 +1761,10 @@ final class AppModel {
     /// beside System Settings, so granting permission flips the UI to Allowed in real time.
     func refreshPermissionsOnly() {
         let nextPermissions = isSynthetic ? SyntheticFatfishData.permissions : PermissionProbe.read()
-        if permissions != nextPermissions { permissions = nextPermissions }
+        if permissions != nextPermissions {
+            permissions = nextPermissions
+            reconcileAutoCaptureMonitor()
+        }
         if !isSynthetic {
             let nextDuplicates = PermissionProbe.duplicateAppBundleURLs()
             if duplicateAppBundles != nextDuplicates { duplicateAppBundles = nextDuplicates }
