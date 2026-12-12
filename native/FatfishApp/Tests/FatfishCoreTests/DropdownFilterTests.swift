@@ -151,15 +151,22 @@ struct DropdownFilterTests {
             capturedAt: Self.baseDate.addingTimeInterval(-30), hasImage: false, feeder: .note
         )
 
-        #expect(AgentHandoffFormatter.cliRecallCommand(for: pictured) == "fatfish show img-42 --image")
-        #expect(AgentHandoffFormatter.cliRecallCommand(for: note) == "fatfish show note-7")
+        #expect(FatfishLink.forItem(pictured) == "fatfish://item/img-42")
+        #expect(FatfishLink.forItem(note) == "fatfish://item/note-7")
+        #expect(AgentHandoffFormatter.cliRecallCommand(for: pictured) == "fatfish show fatfish://item/img-42 --image --sanitize")
+        #expect(AgentHandoffFormatter.cliRecallCommand(for: note) == "fatfish show fatfish://item/note-7 --sanitize")
 
         let moment = Moment(id: "m1", items: [pictured, note])!
-        #expect(AgentHandoffFormatter.cliRecallCommand(for: moment) == "fatfish show img-42 note-7")
+        #expect(FatfishLink.forMoment(moment) == "fatfish://items/note-7,img-42")
+        #expect(AgentHandoffFormatter.cliRecallCommand(for: moment) == "fatfish show fatfish://items/note-7,img-42 --sanitize")
+
+        #expect(FatfishLink.parseItemIDs(from: "fatfish://item/img-42") == ["img-42"])
+        #expect(FatfishLink.parseItemIDs(from: "fatfish://items/note-7,img-42,note-7") == ["note-7", "img-42"])
+        #expect(FatfishLink.parseItemIDs(from: "fatfish://unknown/foo").isEmpty)
 
         let itemPrompt = AgentHandoffFormatter.prompt(for: pictured, fullText: "Card input + Pay €48", timestamp: "Today · 14:28")
         #expect(itemPrompt.contains("Context from fatfish: Payment screen"))
-        #expect(itemPrompt.contains("Recall: `fatfish show img-42 --image`"))
+        #expect(itemPrompt.contains("Recall: `fatfish show fatfish://item/img-42 --image --sanitize`"))
         #expect(itemPrompt.contains("Card input + Pay €48"))
 
         let momentPrompt = AgentHandoffFormatter.prompt(
@@ -167,15 +174,9 @@ struct DropdownFilterTests {
             fullTexts: ["img-42": "Card input", "note-7": "Ship v0.2.7"],
             timestamp: "Today · 14:28"
         )
-        #expect(momentPrompt.contains("Recall: `fatfish show img-42 note-7`"))
+        #expect(momentPrompt.contains("Recall: `fatfish show fatfish://items/note-7,img-42 --sanitize`"))
         #expect(momentPrompt.contains("### Payment screen (Figma)"))
         #expect(momentPrompt.contains("### Release checklist (Notes)"))
-
-        #expect(AgentDestination.catalog.contains { $0.id == "claude" && $0.glyph == .claude })
-        #expect(AgentDestination.catalog.contains { $0.id == "codex" && $0.glyph == .codex })
-        #expect(AgentDestination.catalog.contains { $0.id == "cursor" && $0.glyph == .cursor })
-        #expect(AgentDestination.catalog.contains { $0.id == "t3code" && $0.glyph == .t3code })
-        #expect(AgentDestination.catalog.contains { $0.id == "antigravity" && $0.glyph == .antigravity })
     }
 
     @Test func surfaceAwareMenuPlanAdaptsActionsToClickedSurface() {
@@ -186,7 +187,7 @@ struct DropdownFilterTests {
             hasVisibleScreenText: false,
             canOpenApp: true
         ).flatMap { $0 }
-        #expect(lightboxImageNoOCR == [.copyImage, .saveImageAs, .sendToAgent, .filterByApp, .openApp, .forgetCapture])
+        #expect(lightboxImageNoOCR == [.copyImage, .saveImageAs, .copyLink, .filterByApp, .openApp, .forgetCapture])
         #expect(!lightboxImageNoOCR.contains(.copyText))
         #expect(!lightboxImageNoOCR.contains(.copyMarkdown))
         #expect(!lightboxImageNoOCR.contains(.copyItemID))
@@ -199,7 +200,7 @@ struct DropdownFilterTests {
             hasVisibleScreenText: true,
             canOpenApp: false
         ).flatMap { $0 }
-        #expect(lightboxImageWithOCR == [.copyImage, .saveImageAs, .copyTextFromImage, .sendToAgent, .filterByApp, .forgetCapture])
+        #expect(lightboxImageWithOCR == [.copyImage, .saveImageAs, .copyTextFromImage, .copyLink, .filterByApp, .forgetCapture])
 
         // Right-clicking a reading-column thumbnail includes Open in lightbox but no text clutter.
         let thumbImage = CaptureMenuPlan.groups(
@@ -208,7 +209,7 @@ struct DropdownFilterTests {
             hasVisibleScreenText: false,
             canOpenApp: false
         ).flatMap { $0 }
-        #expect(thumbImage == [.copyImage, .saveImageAs, .openInLightbox, .sendToAgent, .filterByApp, .forgetCapture])
+        #expect(thumbImage == [.copyImage, .saveImageAs, .openInLightbox, .copyLink, .filterByApp, .forgetCapture])
 
         // Right-clicking text body excludes image actions and keeps text actions.
         let bodyText = CaptureMenuPlan.groups(
@@ -217,7 +218,7 @@ struct DropdownFilterTests {
             hasVisibleScreenText: true,
             canOpenApp: true
         ).flatMap { $0 }
-        #expect(bodyText == [.copyText, .copyMarkdown, .inspectFullText, .copyItemID, .sendToAgent, .filterByApp, .openApp, .forgetCapture])
+        #expect(bodyText == [.copyText, .copyMarkdown, .inspectFullText, .copyItemID, .copyLink, .filterByApp, .openApp, .forgetCapture])
         #expect(!bodyText.contains(.copyImage))
         #expect(!bodyText.contains(.saveImageAs))
 
@@ -228,7 +229,7 @@ struct DropdownFilterTests {
             hasVisibleScreenText: true,
             canOpenApp: false
         ).flatMap { $0 }
-        #expect(screenText == [.copyTextFromImage, .copyAllText, .copyMarkdown, .copyItemID, .sendToAgent, .filterByApp, .forgetCapture])
+        #expect(screenText == [.copyTextFromImage, .copyAllText, .copyMarkdown, .copyItemID, .copyLink, .filterByApp, .forgetCapture])
         #expect(!screenText.contains(.inspectFullText))
 
         // Right-clicking card chrome groups secondary copy formats into the Copy submenu.
@@ -238,7 +239,7 @@ struct DropdownFilterTests {
             hasVisibleScreenText: false,
             canOpenApp: false
         ).flatMap { $0 }
-        #expect(card == [.openInLightbox, .inspectFullText, .copySubmenu, .sendToAgent, .filterByApp, .forgetCapture])
+        #expect(card == [.openInLightbox, .inspectFullText, .copySubmenu, .copyLink, .filterByApp, .forgetCapture])
 
         // Right-clicking a "Looks like" similar chip opens or copies THAT hit.
         let similar = CaptureMenuPlan.groups(
@@ -247,7 +248,7 @@ struct DropdownFilterTests {
             hasVisibleScreenText: false,
             canOpenApp: true
         ).flatMap { $0 }
-        #expect(similar == [.openInLightbox, .copyImage, .saveImageAs, .sendToAgent, .filterByApp, .openApp, .forgetCapture])
+        #expect(similar == [.openInLightbox, .copyImage, .saveImageAs, .copyLink, .filterByApp, .openApp, .forgetCapture])
     }
 
     @Test func egressSanitizerDeduplicatesScrubsSecretsAndDeidentifiesPII() {

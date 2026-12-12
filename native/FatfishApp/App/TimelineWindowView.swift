@@ -477,8 +477,8 @@ private struct MultiSelectionBar: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hoveredLink = false
     @State private var hoveredCopy = false
-    @State private var hoveredSend = false
     @State private var hoveredClear = false
 
     var body: some View {
@@ -491,6 +491,26 @@ private struct MultiSelectionBar: View {
                 .monospacedDigit()
                 .padding(.leading, 8)
                 .padding(.trailing, 4)
+
+            Button {
+                model.copyLink(for: moments)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "link")
+                        .font(.metaIcon)
+                        .accessibilityHidden(true)
+                    Text("Copy link")
+                        .font(.compactControl)
+                }
+                .foregroundStyle(palette.ink.color)
+                .padding(.horizontal, 10)
+                .frame(height: Metric.compactControlHeight)
+                .background(hoveredLink ? palette.selection.color : palette.quietFill, in: .capsule)
+                .contentShape(.capsule)
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveredLink = $0 }
+            .help("Copy fatfish:// link for selected moments (⇧⌘L)")
 
             Button {
                 Task { await model.copyAgentPrompt(for: moments) }
@@ -511,24 +531,6 @@ private struct MultiSelectionBar: View {
             .buttonStyle(.plain)
             .onHover { hoveredCopy = $0 }
             .help("Copy combined, chronologically ordered sanitized context for selected moments")
-
-            Button {
-                model.openSendToAgentMenu(.moments(moments), at: MenuAnchor.currentPointer())
-            } label: {
-                HStack(spacing: 5) {
-                    AgentCompanionMark(side: 13)
-                    Text("Send to agent")
-                        .font(.compactControl)
-                }
-                .foregroundStyle(palette.ink.color)
-                .padding(.horizontal, 10)
-                .frame(height: Metric.compactControlHeight)
-                .background(hoveredSend ? palette.selection.color : palette.quietFill, in: .capsule)
-                .contentShape(.capsule)
-            }
-            .buttonStyle(.plain)
-            .onHover { hoveredSend = $0 }
-            .help("Send combined sanitized moments to a coding agent")
 
             Button {
                 model.clearMultiSelection()

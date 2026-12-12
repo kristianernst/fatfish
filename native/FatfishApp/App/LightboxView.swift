@@ -364,26 +364,56 @@ struct LightboxView: View {
                 }
             }
 
-            HStack(spacing: 6) {
-                QuietInlineActionButton(
-                    title: "Copy",
-                    tooltip: "Copy sanitized context brief for this capture"
-                ) {
-                    Task { await model.copyAgentPrompt(for: item) }
-                } icon: {
-                    Image(systemName: "doc.on.doc")
-                        .font(.metaIcon)
-                        .accessibilityHidden(true)
-                }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    QuietInlineActionButton(
+                        title: "Copy link",
+                        tooltip: "Copy fatfish:// link for CLI, MCP, or opening in fatfish (⇧⌘L)"
+                    ) {
+                        model.copyLink(for: item)
+                    } icon: {
+                        Image(systemName: "link")
+                            .font(.metaIcon)
+                            .accessibilityHidden(true)
+                    }
 
-                QuietInlineActionButton(
-                    title: "Send",
-                    tooltip: "Send sanitized context to an agent (⇧A)"
-                ) {
-                    model.openSendToAgentMenu(.item(item), at: MenuAnchor.currentPointer())
-                } icon: {
-                    AgentCompanionMark(side: 13)
+                    QuietInlineActionButton(
+                        title: "Copy context",
+                        tooltip: "Copy sanitized context brief for this capture"
+                    ) {
+                        Task { await model.copyAgentPrompt(for: item) }
+                    } icon: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.metaIcon)
+                            .accessibilityHidden(true)
+                    }
                 }
+                .fixedSize(horizontal: true, vertical: false)
+
+                HStack(spacing: 6) {
+                    QuietInlineActionButton(
+                        title: "Copy link",
+                        tooltip: "Copy fatfish:// link for CLI, MCP, or opening in fatfish (⇧⌘L)"
+                    ) {
+                        model.copyLink(for: item)
+                    } icon: {
+                        Image(systemName: "link")
+                            .font(.metaIcon)
+                            .accessibilityHidden(true)
+                    }
+
+                    QuietInlineActionButton(
+                        title: "Copy",
+                        tooltip: "Copy sanitized context brief for this capture"
+                    ) {
+                        Task { await model.copyAgentPrompt(for: item) }
+                    } icon: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.metaIcon)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
         .padding(.horizontal, 18)

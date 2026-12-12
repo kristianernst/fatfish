@@ -60,6 +60,9 @@ struct FatfishApp: App {
                             delegate.model.focusSearch()
                         }
                     }.keyboardShortcut("k")
+                    Button("Copy Link") {
+                        delegate.model.copyCurrentLink()
+                    }.keyboardShortcut("l", modifiers: [.command, .shift])
                 }
                 CommandMenu("Capture") {
                     captureCommandButton(
@@ -274,6 +277,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
         showTimeline()
         return false
+    }
+
+    func application(_: NSApplication, open urls: [URL]) {
+        guard let url = urls.first(where: { $0.scheme?.lowercased() == "fatfish" }) else { return }
+        showTimeline()
+        Task { await model.openFatfishURL(url) }
     }
 
     func showTimeline() {

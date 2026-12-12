@@ -96,17 +96,9 @@ final class AppModel {
         case done(ForgetResult)
     }
 
-    enum SendToAgentSubject: Equatable {
-        case moment(Moment)
-        case moments([Moment])
-        case item(MomentItem)
-        case brief(title: String, markdown: String)
-    }
-
     enum ContextMenuTarget: Equatable {
         case moment(Moment)
         case capture(MomentItem, surface: CaptureMenuSurface)
-        case sendToAgent(SendToAgentSubject)
         case sourcesDropdown
     }
 
@@ -120,14 +112,6 @@ final class AppModel {
             self.target = target
             self.anchor = anchor
         }
-    }
-
-    struct InstalledAgentTarget: Identifiable, Equatable {
-        let destination: AgentDestination
-        let appURL: URL?
-        let isRunning: Bool
-
-        var id: String { destination.id }
     }
 
     enum ForgetMenuTarget: Identifiable, Equatable {
@@ -877,10 +861,6 @@ final class AppModel {
         activeMenu = ActiveContextMenu(target: .sourcesDropdown, anchor: .zero)
     }
 
-    func openSendToAgentMenu(_ subject: SendToAgentSubject, at point: CGPoint) {
-        activeMenu = ActiveContextMenu(target: .sendToAgent(subject), anchor: point)
-    }
-
     func dismissMenu() {
         activeMenu = nil
     }
@@ -1081,6 +1061,104 @@ final class AppModel {
         showToast("Copied item ID")
     }
 
+    func copyLink(for item: MomentItem) {
+        let link = FatfishLink.forItem(item)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(link, forType: .string)
+        showToast("Copied link")
+    }
+
+    func copyLink(for moment: Moment) {
+        let link = FatfishLink.forMoment(moment)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(link, forType: .string)
+        showToast("Copied link")
+    }
+
+    func copyLink(for moments: [Moment]) {
+        guard !moments.isEmpty else { return }
+        let link = FatfishLink.forMoments(moments)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(link, forType: .string)
+        let suffix = moments.count == 1 ? "" : " (\(moments.count) moments)"
+        showToast("Copied link\(suffix)")
+    }
+
+    func copyCurrentLink() {
+        if let item = lightboxItem {
+            copyLink(for: item)
+        } else if let item = inspected {
+            copyLink(for: item)
+        } else if hasMultiSelection {
+            copyLink(for: selectedMoments)
+        } else if let moment = selected {
+            copyLink(for: moment)
+        }
+    }
+
+    /// Resolves an incoming `fatfish://item/<id>` or `fatfish://items/<id1>,<id2>` URI by focusing
+    /// the matching moment(s) and opening the targeted capture in the timeline.
+    func openFatfishURL(_ url: URL) async {
+        let targetIDs = FatfishLink.parseItemIDs(from: url)
+        guard !targetIDs.isEmpty else { return }
+        isShowingOnboard = false
+        dismissMenu()
+        sheet = nil
+        if sections.isEmpty && !isSynthetic {
+            await refreshTimeline()
+        }
+        let targetSet = Set(targetIDs)
+        var allMoments = sections.flatMap(\.moments)
+        var matchedMoments = allMoments.filter { moment in
+            moment.items.contains { targetSet.contains($0.id) }
+        }
+        if matchedMoments.isEmpty && !isSynthetic {
+            await refreshTimeline()
+            allMoments = sections.flatMap(\.moments)
+            matchedMoments = allMoments.filter { moment in
+                moment.items.contains { targetSet.contains($0.id) }
+            }
+        }
+        guard !matchedMoments.isEmpty else {
+            showToast("Capture not in recent timeline · use fatfish show")
+            return
+        }
+        // Clear active filters if they would hide the opened capture.
+        let visibleIDs = Set(displayedSections.flatMap(\.moments).map(\.id))
+        if matchedMoments.contains(where: { !visibleIDs.contains($0.id) }) {
+            query = ""
+            scope = .all
+            selectedAppFilters.removeAll()
+        }
+        if matchedMoments.count > 1 {
+            closeLightbox()
+            inspect(nil)
+            selectedMomentIDs = Set(matchedMoments.map(\.id))
+            selection = matchedMoments.first?.id
+            itemSelection = matchedMoments.first?.items.first(where: { targetSet.contains($0.id) })?.id
+            return
+        }
+        let moment = matchedMoments[0]
+        selectedMomentIDs.removeAll()
+        selection = moment.id
+        if targetIDs.count == 1,
+            let targetItem = moment.items.first(where: { $0.id == targetIDs[0] })
+        {
+            itemSelection = targetItem.id
+            if targetItem.hasImage && !media.missingPictures.contains(targetItem.id) {
+                inspect(nil)
+                openLightbox(for: targetItem)
+            } else {
+                closeLightbox()
+                inspect(targetItem)
+            }
+        } else {
+            closeLightbox()
+            inspect(nil)
+            itemSelection = moment.items.first(where: { targetSet.contains($0.id) })?.id
+        }
+    }
+
     func resolvableAppURL(for item: MomentItem) -> URL? {
         guard !isSynthetic else { return nil }
         var candidates: [String] = []
@@ -1104,105 +1182,9 @@ final class AppModel {
         showToast("Opened \(name)")
     }
 
-    /// Resolves coding-agent apps installed on this Mac (running apps first, then installed in catalog order).
-    func availableAgentTargets() -> [InstalledAgentTarget] {
-        if isSynthetic {
-            return AgentDestination.catalog.prefix(6).enumerated().map { idx, dest in
-                InstalledAgentTarget(destination: dest, appURL: nil, isRunning: idx < 2)
-            }
-        }
-        let runningBundleIDs = Set(
-            NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier?.lowercased() }
-        )
-        var running: [InstalledAgentTarget] = []
-        var installed: [InstalledAgentTarget] = []
-        for dest in AgentDestination.catalog {
-            var matchedURL: URL?
-            var isRunning = false
-            for bundleID in dest.bundleIDs {
-                if runningBundleIDs.contains(bundleID.lowercased()) {
-                    isRunning = true
-                }
-                if matchedURL == nil, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                    matchedURL = url
-                }
-            }
-            guard let matchedURL else { continue }
-            let target = InstalledAgentTarget(destination: dest, appURL: matchedURL, isRunning: isRunning)
-            if isRunning {
-                running.append(target)
-            } else {
-                installed.append(target)
-            }
-        }
-        let combined = running + installed
-        if !combined.isEmpty {
-            let names = combined.map(\.destination.name)
-            Task { await media.ensureIcons(for: names) }
-        }
-        return combined
-    }
-
     private static func redactionSuffix(_ sanitized: SanitizedContext) -> String {
         guard sanitized.redactionCount > 0 else { return "" }
         return " (\(sanitized.redactionCount) redacted)"
-    }
-
-    func sendToAgent(item: MomentItem, destination: InstalledAgentTarget) async {
-        let fullText = (try? await client.text(of: item.id)) ?? item.body
-        let stamp = "\(clock.day(item.capturedAt)) · \(clock.time(item.capturedAt))"
-        let brief = AgentHandoffFormatter.sanitizedPrompt(for: item, fullText: fullText, timestamp: stamp)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(brief.text, forType: .string)
-        let suffix = Self.redactionSuffix(brief)
-        if !isSynthetic, let url = destination.appURL {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
-            showToast("Copied for \(destination.destination.name)\(suffix) · press ⌘V")
-        } else {
-            showToast("Copied for \(destination.destination.name)\(suffix)")
-        }
-    }
-
-    func sendToAgent(moment: Moment, destination: InstalledAgentTarget) async {
-        var texts: [MomentItem.ID: String] = [:]
-        for item in moment.items {
-            if let loaded = try? await client.text(of: item.id) {
-                texts[item.id] = loaded
-            }
-        }
-        let stamp = "\(clock.day(moment.startedAt)) · \(clock.time(moment.startedAt))"
-        let brief = AgentHandoffFormatter.sanitizedPrompt(for: moment, fullTexts: texts, timestamp: stamp)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(brief.text, forType: .string)
-        let suffix = Self.redactionSuffix(brief)
-        if !isSynthetic, let url = destination.appURL {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
-            showToast("Copied for \(destination.destination.name)\(suffix) · press ⌘V")
-        } else {
-            showToast("Copied for \(destination.destination.name)\(suffix)")
-        }
-    }
-
-    func sendToAgent(moments: [Moment], destination: InstalledAgentTarget) async {
-        guard !moments.isEmpty else { return }
-        let (texts, stamps) = await loadTextsAndTimestamps(for: moments)
-        let brief = AgentHandoffFormatter.sanitizedPrompt(for: moments, fullTexts: texts, timestamps: stamps)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(brief.text, forType: .string)
-        let suffix = Self.redactionSuffix(brief)
-        let countLabel = moments.count == 1 ? "" : " (\(moments.count) moments)"
-        if !isSynthetic, let url = destination.appURL {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
-            showToast("Copied\(countLabel) for \(destination.destination.name)\(suffix) · press ⌘V")
-        } else {
-            showToast("Copied\(countLabel) for \(destination.destination.name)\(suffix)")
-        }
     }
 
     func copyAgentPrompt(for moments: [Moment]) async {
@@ -1220,21 +1202,6 @@ final class AppModel {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(sanitized.text, forType: .string)
         showToast("Copied task brief\(Self.redactionSuffix(sanitized))")
-    }
-
-    func sendToAgent(briefTitle: String, markdown: String, destination: InstalledAgentTarget) {
-        let sanitized = AgentHandoffFormatter.sanitizedPrompt(forBrief: briefTitle, markdown: markdown)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(sanitized.text, forType: .string)
-        let suffix = Self.redactionSuffix(sanitized)
-        if !isSynthetic, let url = destination.appURL {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
-            showToast("Copied brief for \(destination.destination.name)\(suffix) · press ⌘V")
-        } else {
-            showToast("Copied brief for \(destination.destination.name)\(suffix)")
-        }
     }
 
     func copyCLIRecallCommand(for moments: [Moment]) {

@@ -387,6 +387,7 @@ impl Cli {
             command.as_str(),
             "search"
                 | "context"
+                | "show"
                 | "source"
                 | "feed-git"
                 | "feed-shell"
@@ -590,10 +591,22 @@ impl Cli {
         paths: &Paths,
         reader: &impl Fn() -> Result<Reader, Error>,
     ) -> Result<u8, Fail> {
-        let ids = self.args.all("--id");
-        if ids.is_empty() {
+        let mut owned_ids: Vec<String> = Vec::new();
+        for raw in self
+            .args
+            .all("--id")
+            .into_iter()
+            .chain(self.args.words.iter().map(String::as_str))
+        {
+            for id in parse_item_targets(raw).map_err(Fail::Usage)? {
+                if !owned_ids.contains(&id) {
+                    owned_ids.push(id);
+                }
+            }
+        }
+        if owned_ids.is_empty() {
             return Err(Fail::Usage(
-                "show needs --id. See fatfish show --help".into(),
+                "show needs --id or a fatfish:// link. See fatfish show --help".into(),
             ));
         }
         if self.args.has("--out") && !self.args.has("--image") {
@@ -601,6 +614,7 @@ impl Cli {
                 "--out needs --image. See fatfish show --help".into(),
             ));
         }
+        let ids: Vec<&str> = owned_ids.iter().map(String::as_str).collect();
         if self.args.has("--image") {
             return media::show_images(self, &ids, paths, reader);
         }
@@ -1129,6 +1143,58 @@ impl Cli {
             _ => Fail::Engine(error),
         }
     }
+}
+
+/// Parses a raw item ID or a `fatfish://item/<id>` / `fatfish://items/<id1>,<id2>` link into
+/// one or more deduplicated item IDs.
+pub(crate) fn parse_item_targets(raw: &str) -> Result<Vec<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("item id or fatfish:// link cannot be empty".to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest_len) = lower.strip_prefix("fatfish://").map(str::len) {
+        let rest = &trimmed[trimmed.len() - rest_len..];
+        let path = rest
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/');
+        let path_lower = path.to_ascii_lowercase();
+        let validate_id = |part: &str| -> Result<String, String> {
+            let id = part.trim();
+            if id.is_empty()
+                || id.contains('/')
+                || id.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(format!("invalid item id in fatfish link: {raw}"));
+            }
+            Ok(id.to_owned())
+        };
+        if let Some(id_len) = path_lower.strip_prefix("item/").map(str::len) {
+            let id = &path[path.len() - id_len..];
+            return Ok(vec![validate_id(id)?]);
+        }
+        if let Some(list_len) = path_lower.strip_prefix("items/").map(str::len) {
+            let list = &path[path.len() - list_len..];
+            let mut ids = Vec::new();
+            for part in list.split(',') {
+                let id = validate_id(part)?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            if ids.is_empty() {
+                return Err(format!("no item ids in fatfish link: {raw}"));
+            }
+            return Ok(ids);
+        }
+        return Err(
+            "invalid fatfish link; use fatfish://item/<id> or fatfish://items/<id1>,<id2>"
+                .to_owned(),
+        );
+    }
+    Ok(vec![trimmed.to_owned()])
 }
 
 /// `fatfish context`'s stdout and exit: the brief, with the gap sentence on line 2 while a

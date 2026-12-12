@@ -1159,7 +1159,10 @@ fn show_prints_one_item_in_full() {
         (usage.code, usage.json()[0]["code"].as_str()),
         (64, Some("usage"))
     );
-    assert_eq!(usage.err, "show needs --id. See fatfish show --help\n");
+    assert_eq!(
+        usage.err,
+        "show needs --id or a fatfish:// link. See fatfish show --help\n"
+    );
 }
 
 /// capture: the app's accessibility tree in, the page's text out. A dry run stores nothing.
@@ -4502,4 +4505,126 @@ fn feed_git_scan_discovers_repos_backfills_dedupes_and_checks_consent() {
     assert_eq!(recent.code, 0, "{recent:?}");
     assert!(recent.out.contains("Ship scan discovery for alpha"));
     assert!(recent.out.contains("Ship scan discovery for beta"));
+}
+
+#[test]
+fn fatfish_links_resolve_via_show_cli_and_mcp_get_item() {
+    let home = Home::new("fatfish-links");
+    assert_eq!(home.raw(&["init"], "", false).code, 0);
+    assert_eq!(home.raw(&["source", "enable", "notes"], "", false).code, 0);
+
+    let first = home.raw(
+        &[
+            "ingest",
+            "--feeder",
+            "note",
+            "--locator",
+            "fatfish",
+            "--text",
+            "First note from /Users/alice/dev/app for bob@example.com",
+        ],
+        "",
+        false,
+    );
+    assert_eq!(first.code, 0, "{first:?}");
+    let id1 = first.json()[0]["id"].as_str().unwrap().to_owned();
+
+    let second = home.raw(
+        &[
+            "ingest",
+            "--feeder",
+            "note",
+            "--locator",
+            "fatfish",
+            "--text",
+            "Second linked note about payment retries",
+        ],
+        "",
+        false,
+    );
+    assert_eq!(second.code, 0, "{second:?}");
+    let id2 = second.json()[0]["id"].as_str().unwrap().to_owned();
+
+    // 1. Positional fatfish://item/<id> with --sanitize via CLI.
+    let single_link = format!("fatfish://item/{id1}");
+    let shown = home.raw(&["show", &single_link, "--sanitize", "--json"], "", false);
+    assert_eq!(shown.code, 0, "{shown:?}");
+    let rows = shown.json();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], id1);
+    let text = rows[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("~/dev/app"),
+        "expected home path scrubbed: {text}"
+    );
+    assert!(
+        !text.contains("bob@example.com"),
+        "expected email scrubbed: {text}"
+    );
+
+    // 2. Positional fatfish://items/<id1>,<id2> via CLI.
+    let multi_link = format!("fatfish://items/{id1},{id2}");
+    let shown_many = home.raw(&["show", &multi_link, "--json"], "", false);
+    assert_eq!(shown_many.code, 0, "{shown_many:?}");
+    let many_rows = shown_many.json();
+    assert_eq!(many_rows.len(), 2);
+    assert!(many_rows.iter().any(|r| r["id"] == id1));
+    assert!(many_rows.iter().any(|r| r["id"] == id2));
+
+    // 3. Invalid fatfish:// link fails with usage exit 64.
+    let bad = home.raw(&["show", "fatfish://unknown/abc"], "", false);
+    assert_eq!(bad.code, 64, "{bad:?}");
+
+    // 4. MCP get_item AND resources/read resolve fatfish:// links natively.
+    let mut mcp_input = String::new();
+    mcp_input.push_str(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+    );
+    mcp_input.push('\n');
+    mcp_input.push_str(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"get_item","arguments":{{"link":"{multi_link}"}}}}}}"#
+    ));
+    mcp_input.push('\n');
+    mcp_input.push_str(r#"{"jsonrpc":"2.0","id":3,"method":"resources/templates/list"}"#);
+    mcp_input.push('\n');
+    mcp_input.push_str(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{{"uri":"{single_link}"}}}}"#
+    ));
+    mcp_input.push('\n');
+    let mcp_out = home.raw(&["mcp"], &mcp_input, false);
+    assert_eq!(mcp_out.code, 0, "{mcp_out:?}");
+    let replies = mcp_out.json();
+    assert_eq!(replies.len(), 4, "{replies:?}");
+    let body = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(body.contains(&id1), "{body}");
+    assert!(body.contains(&id2), "{body}");
+    assert!(body.contains("~/dev/app"), "{body}");
+    assert!(
+        body.contains("Second linked note about payment retries"),
+        "{body}"
+    );
+    let templates = replies[2]["result"]["resourceTemplates"]
+        .as_array()
+        .expect("resource templates array");
+    assert!(
+        templates
+            .iter()
+            .any(|t| t["uriTemplate"] == "fatfish://item/{id}"),
+        "{templates:?}"
+    );
+    assert!(
+        templates
+            .iter()
+            .any(|t| t["uriTemplate"] == "fatfish://items/{ids}"),
+        "{templates:?}"
+    );
+    let resource_text = replies[3]["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("resource text");
+    assert!(resource_text.contains(&id1), "{resource_text}");
+    assert!(resource_text.contains("~/dev/app"), "{resource_text}");
+    assert!(
+        !resource_text.contains("bob@example.com"),
+        "{resource_text}"
+    );
 }

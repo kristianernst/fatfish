@@ -517,12 +517,15 @@ Example
 ";
 
 const SHOW: &str = "\
-Usage: fatfish show --id ID [--id ID...] [--image]
+Usage: fatfish show <fatfish://item/ID>... [options]
+       fatfish show --id ID [--id ID...] [--image]
        [--out PATH] [--sanitize] [--json]
 
 Print one or more stored items with their whole text,
-not the snippet search and recent print. With --image,
-also write up to 8 items' retained images to owner-only
+not the snippet search and recent print. Accepts
+fatfish://item/<id> and fatfish://items/<id1>,<id2>
+links as arguments or via --id. With --image, also
+write up to 8 items' retained images to owner-only
 files under the cache views folder (or --out PATH for a
 single --id). View files expire after 15 minutes.
 
@@ -533,7 +536,7 @@ feeder, ref, locator, at and text. When no id matches,
 show exits 1.
 
 Options
-  --id ID     The item's id in search or recent JSON;
+  --id ID     The item's id or fatfish:// link;
               repeat for more (up to 8 with --image)
   --image     Materialize retained images (1 to 8 ids)
   --out PATH  Write one --image to PATH (must not
@@ -542,6 +545,7 @@ Options
   --json      Print JSON on a terminal too
 
 Example
+  fatfish show fatfish://item/<id> --sanitize
   fatfish show \\
     --id 5c2a9d40-1b7e-4c3a-9f2e-8d6b0a4c7e15
 ";

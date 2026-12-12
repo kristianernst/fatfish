@@ -347,7 +347,7 @@ struct ToolbarIconButton: View {
     }
 }
 
-/// Compact quiet action pill for inline context actions (Copy context, Send to agent).
+/// Compact quiet action pill for inline context actions (Copy link, Copy context).
 struct QuietInlineActionButton<Icon: View>: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
