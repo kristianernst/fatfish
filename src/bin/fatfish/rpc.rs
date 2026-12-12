@@ -27,7 +27,7 @@ use super::{
 
 /// JSON value whose string/key buffers are scrubbed on drop so plaintext never lingers across
 /// idle waits in the long-lived `fatfish rpc` process.
-struct SensitiveValue(Value);
+pub(super) struct SensitiveValue(pub(super) Value);
 
 impl SensitiveValue {
     fn take(&mut self) -> Value {
@@ -55,12 +55,12 @@ fn zeroize_value(value: &mut Value) {
     }
 }
 
-trait Scrub {
+pub(super) trait Scrub {
     fn scrub(&mut self);
 }
 
 /// RAII guard that zeroizes sensitive response structs on drop (normal return or error).
-struct Scrubbed<T: Scrub>(T);
+pub(super) struct Scrubbed<T: Scrub>(pub(super) T);
 
 impl<T: Scrub> Drop for Scrubbed<T> {
     fn drop(&mut self) {
@@ -117,7 +117,7 @@ impl<T: Scrub> Scrub for Vec<T> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-enum LineStatus {
+pub(super) enum LineStatus {
     Eof,
     Line,
     TooLarge,
@@ -125,7 +125,7 @@ enum LineStatus {
 
 /// Fixed-memory zeroizing line reader: caps buffered lines at `max_bytes`, drains oversized lines
 /// in 8 KiB chunks with zero extra heap allocation, and scrubs consumed chunks immediately.
-struct LineReader<R> {
+pub(super) struct LineReader<R> {
     inner: R,
     buf: Zeroizing<[u8; 8192]>,
     pos: usize,
@@ -133,7 +133,7 @@ struct LineReader<R> {
 }
 
 impl<R: Read> LineReader<R> {
-    fn new(inner: R) -> Self {
+    pub(super) fn new(inner: R) -> Self {
         Self {
             inner,
             buf: Zeroizing::new([0u8; 8192]),
@@ -142,7 +142,7 @@ impl<R: Read> LineReader<R> {
         }
     }
 
-    fn read_line(
+    pub(super) fn read_line(
         &mut self,
         out: &mut Zeroizing<Vec<u8>>,
         max_bytes: usize,
@@ -207,14 +207,14 @@ impl<R: Read> LineReader<R> {
 /// long-lived `fatfish rpc` and reaps every exited child via `try_wait()` (and `wait()` on
 /// shutdown for backfill) so zero zombie (`Z`) processes ever accumulate.
 #[derive(Default)]
-struct BackgroundEmbed {
+pub(super) struct BackgroundEmbed {
     worker: Option<Child>,
     backfill: Option<Child>,
     pending: bool,
 }
 
 impl BackgroundEmbed {
-    fn reap(&mut self, cli: &Cli) {
+    pub(super) fn reap(&mut self, cli: &Cli) {
         reap_slot(&mut self.worker);
         if reap_slot(&mut self.backfill) && self.pending {
             self.pending = false;
@@ -222,7 +222,7 @@ impl BackgroundEmbed {
         }
     }
 
-    fn schedule(&mut self, cli: &Cli) {
+    pub(super) fn schedule(&mut self, cli: &Cli) {
         reap_slot(&mut self.worker);
         reap_slot(&mut self.backfill);
         if self.backfill.is_some() {
@@ -240,7 +240,7 @@ impl BackgroundEmbed {
         self.backfill = cli.spawn_backfill();
     }
 
-    fn shutdown(&mut self) {
+    pub(super) fn shutdown(&mut self) {
         // Reap an already-exited worker without blocking shutdown on a live 90s idle daemon.
         reap_slot(&mut self.worker);
         if let Some(mut child) = self.backfill.take() {

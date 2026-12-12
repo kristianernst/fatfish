@@ -4181,3 +4181,129 @@ fn rpc_show_image_materializes_over_warm_reader_and_reports_typed_errors() {
         "forget must unlink RPC ephemeral view"
     );
 }
+
+#[test]
+fn mcp_stdio_and_cli_sanitize_end_to_end() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let home = Home::new("mcp-e2e");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    assert_eq!(home.raw(&["source", "enable", "notes"], "", false).code, 0);
+
+    let stored = home.run(
+        &[
+            "ingest",
+            "--feeder",
+            "note",
+            "--ref",
+            "mcp-seed",
+            "--locator",
+            "fatfish",
+            "--text",
+            "Checked /Users/alice/work/app with alice@example.com on host 10.42.1.7",
+        ],
+        "",
+        false,
+    );
+    assert_eq!(stored.code, 0, "{stored:?}");
+    let item_id = stored.json()[0]["id"].as_str().unwrap().to_owned();
+
+    // CLI `--sanitize` scrubs paths, emails, and non-loopback IPs without mutating stored text.
+    let ctx_san = home.run(&["context", "host", "--sanitize"], "", false);
+    assert_eq!(ctx_san.code, 0, "{ctx_san:?}");
+    assert!(ctx_san.out.contains("[EMAIL_1]"), "{}", ctx_san.out);
+    assert!(ctx_san.out.contains("~/work/app"), "{}", ctx_san.out);
+    assert!(ctx_san.out.contains("[REDACTED_IP]"), "{}", ctx_san.out);
+    assert!(!ctx_san.out.contains("alice@example.com"));
+
+    let show_san = home.run(&["show", "--id", &item_id, "--sanitize"], "", false);
+    assert_eq!(show_san.code, 0, "{show_san:?}");
+    let show_json = show_san.json();
+    let san_text = show_json[0]["text"].as_str().unwrap();
+    assert!(san_text.contains("[EMAIL_1]"), "{san_text}");
+    assert!(!san_text.contains("10.42.1.7"), "{san_text}");
+
+    // Spawn real `fatfish mcp` over stdio pipes and exercise JSON-RPC 2.0 frames.
+    let mut cmd = home.command();
+    cmd.arg("--home")
+        .arg(home.0.home())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn fatfish mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    fn call_mcp(
+        stdin: &mut std::process::ChildStdin,
+        stdout: &mut BufReader<std::process::ChildStdout>,
+        req: &str,
+    ) -> Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON {line:?}: {e}"))
+    }
+
+    let init = call_mcp(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "fatfish");
+
+    // Notification produces no reply.
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let tools = call_mcp(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    );
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
+
+    let recall = call_mcp(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"recall_context","arguments":{"query":"host"}}}"#,
+    );
+    assert_eq!(recall["result"]["isError"], false);
+    let recalled_text = recall["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(recalled_text.contains("[EMAIL_1]"), "{recalled_text}");
+    assert!(recalled_text.contains("[REDACTED_IP]"), "{recalled_text}");
+
+    let fetched = call_mcp(
+        &mut stdin,
+        &mut stdout,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"get_item","arguments":{{"id":"{item_id}"}}}}}}"#
+        ),
+    );
+    assert_eq!(fetched["result"]["isError"], false);
+    let fetched_text = fetched["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(fetched_text.contains("~/work/app"), "{fetched_text}");
+
+    let saved = call_mcp(
+        &mut stdin,
+        &mut stdout,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"save_note","arguments":{"ref":"mcp-e2e-note","locator":"fatfish","text":"Saved over stdio MCP."}}}"#,
+    );
+    assert_eq!(saved["result"]["isError"], false);
+    assert!(
+        saved["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Stored note (id: ")
+    );
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "fatfish mcp exited with {status:?}");
+}

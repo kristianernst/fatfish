@@ -792,6 +792,7 @@ fn context_collapses_visual_near_duplicates_while_preserving_distinct_frames() {
                 since: Some("1d".into()),
                 feeders: vec![Feeder::Window],
                 max_images: 0,
+                images_only: false,
             },
         )
         .unwrap();
