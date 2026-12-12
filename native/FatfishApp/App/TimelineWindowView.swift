@@ -107,35 +107,54 @@ struct TimelineWindowView: View {
                 }
             }
         }
-        if !model.showsFirstRunSetup, let update = model.updateState.availableUpdate {
-            ToolbarItem(placement: .primaryAction) {
-                Button("Update", systemImage: "arrow.down.circle") { model.openSettings(.updates) }
-                    .help("Update to \(update.version.description)")
-            }
+        ToolbarSpacer(.flexible)
+        if !model.showsFirstRunSetup && !(model.isShowingOnboard && model.onboard.isOpen) {
+            DefaultToolbarItem(kind: .search, placement: .automatic)
         }
-        if !model.showsFirstRunSetup && !model.isNotInitialized {
-            ToolbarItem(placement: .primaryAction) {
+        ToolbarItemGroup(placement: .automatic) {
+            if !model.showsFirstRunSetup, let update = model.updateState.availableUpdate {
+                ToolbarIconButton(
+                    title: "Update to \(update.version.description)",
+                    symbol: "arrow.down.circle",
+                    badge: .live
+                ) {
+                    model.openSettings(.updates)
+                }
+            }
+            if !model.showsFirstRunSetup && !model.isNotInitialized {
                 SourcesToolbarTrigger()
             }
-        }
-        ToolbarItem(placement: .primaryAction) {
             // With a task open, the same button, filled, goes back to the timeline and returns.
             if model.isShowingOnboard, model.onboard.isOpen {
-                Button("Timeline", systemImage: "text.bubble.fill") { model.isShowingOnboard = false }.help("Back to the timeline")
+                ToolbarIconButton(
+                    title: "Back to the timeline",
+                    symbol: "text.bubble.fill",
+                    isActive: true
+                ) {
+                    model.isShowingOnboard = false
+                }
             } else {
-                Button("Explain a task", systemImage: "text.bubble") { Task { await model.explainTask() } }
-                    .help("Explain a task (\(model.onboardShortcut.displayLabel))")
-                    .disabled(model.isNotInitialized)
-            }
-        }
-        ToolbarItem(placement: .primaryAction) {
-            Button("New note", systemImage: "square.and.pencil") { model.sheet = .note }
-                .help("New note (⌘N)")
+                ToolbarIconButton(
+                    title: "Explain a task (\(model.onboardShortcut.displayLabel))",
+                    symbol: "text.bubble"
+                ) {
+                    Task { await model.explainTask() }
+                }
                 .disabled(model.isNotInitialized)
-        }
-        ToolbarItem(placement: .primaryAction) {
-            Button("Settings", systemImage: "gearshape") { model.openSettings() }
-                .help("Settings (⌘,)")
+            }
+            ToolbarIconButton(
+                title: "New note (⌘N)",
+                symbol: "square.and.pencil"
+            ) {
+                model.sheet = .note
+            }
+            .disabled(model.isNotInitialized)
+            ToolbarIconButton(
+                title: "Settings (⌘,)",
+                symbol: "gearshape"
+            ) {
+                model.openSettings()
+            }
         }
     }
 }
@@ -222,10 +241,22 @@ struct TimelineContent: View {
                             }
                         }
                         .zIndex(1)
-                        ReadingColumn(highlightsItem: pane == .reading) {
-                            pane = .reading
-                            hasKeyboard = true
+                        ZStack {
+                            ReadingColumn(highlightsItem: pane == .reading) {
+                                pane = .reading
+                                hasKeyboard = true
+                            }
+                            .accessibilityHidden(model.inspected != nil || model.lightboxItem != nil)
+
+                            if let item = model.lightboxItem {
+                                LightboxView(item: item).transition(.opacity)
+                            } else if let item = model.inspected {
+                                InspectOverlay(item: item).transition(.opacity)
+                            }
                         }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .animation(reduceMotion ? Motion.reduced : Motion.quick, value: model.inspected?.id)
+                        .animation(reduceMotion ? Motion.reduced : Motion.quick, value: model.lightboxItem?.id)
                     }
                     .coordinateSpace(name: "timelineSplit")
                 }
@@ -237,24 +268,27 @@ struct TimelineContent: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityHidden(model.inspected != nil || model.lightboxItem != nil)
         .background { WindowBackdrop(surface: .canvas).ignoresSafeArea() }
         .overlay {
-            if let item = model.lightboxItem {
-                LightboxView(item: item).transition(.opacity)
-            } else if let item = model.inspected {
-                InspectOverlay(item: item).transition(.opacity)
+            if !model.showsTimelineSplit {
+                if let item = model.lightboxItem {
+                    LightboxView(item: item).transition(.opacity)
+                } else if let item = model.inspected {
+                    InspectOverlay(item: item).transition(.opacity)
+                }
             }
         }
-        .animation(reduceMotion ? Motion.reduced : Motion.quick, value: model.inspected?.id)
-        .animation(reduceMotion ? Motion.reduced : Motion.quick, value: model.lightboxItem?.id)
         .focusable(interactions: .edit)
         .focused($hasKeyboard)
         .focusEffectDisabled()
         .onKeyPress(phases: .down, action: press)
         .onAppear { hasKeyboard = true }
         .onChange(of: searchActive) { if !searchActive { hasKeyboard = true } }
-        .onChange(of: model.selection) { pane = .timeline }
+        .onChange(of: model.selection) {
+            pane = .timeline
+            if model.lightboxItem != nil { model.closeLightbox() }
+            if model.inspected != nil { model.inspect(nil) }
+        }
         // A closed sheet or overlay hands the keyboard back, so the arrows work without a click.
         .onChange(of: model.sheet) { _, sheet in if sheet == nil { hasKeyboard = true } }
         .onChange(of: model.inspected) { _, item in if item == nil { hasKeyboard = true } }
@@ -413,6 +447,8 @@ private struct TimelineColumn: View {
     }
 
     private func choose(_ moment: Moment) {
+        if model.lightboxItem != nil { model.closeLightbox() }
+        if model.inspected != nil { model.inspect(nil) }
         model.selection = moment.id
         takeKeyboard()
     }

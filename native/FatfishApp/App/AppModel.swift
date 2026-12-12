@@ -96,9 +96,15 @@ final class AppModel {
         case done(ForgetResult)
     }
 
+    enum SendToAgentSubject: Equatable {
+        case moment(Moment)
+        case item(MomentItem)
+    }
+
     enum ContextMenuTarget: Equatable {
         case moment(Moment)
         case capture(MomentItem, surface: CaptureMenuSurface)
+        case sendToAgent(SendToAgentSubject)
         case sourcesDropdown
     }
 
@@ -756,6 +762,10 @@ final class AppModel {
 
     func openSourcesDropdown() {
         activeMenu = ActiveContextMenu(target: .sourcesDropdown, anchor: .zero)
+    }
+
+    func openSendToAgentMenu(_ subject: SendToAgentSubject, at point: CGPoint) {
+        activeMenu = ActiveContextMenu(target: .sendToAgent(subject), anchor: point)
     }
 
     func dismissMenu() {

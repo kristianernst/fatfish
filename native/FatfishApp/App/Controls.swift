@@ -268,6 +268,118 @@ struct IconButton: View {
     }
 }
 
+/// Circular macOS 26 Liquid Glass icon button (used for full-page detail close `(×)` and find controls).
+struct LiquidGlassCircleButton: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hovered = false
+
+    let title: String
+    let symbol: String
+    var shortcut: String? = nil
+    var size: CGFloat = 30
+    let action: () -> Void
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.control.weight(.semibold))
+                .foregroundStyle(hovered ? palette.ink.color : palette.ink2.color)
+                .frame(width: size, height: size)
+                .background(hovered ? palette.hoverFill : .clear, in: .circle)
+                .glassSurface(in: .circle, interactive: true, style: .standard)
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help(shortcut.map { "\(title) (\($0))" } ?? title)
+        .accessibilityLabel(title)
+    }
+}
+
+/// Right-aligned icon-only toolbar control with subtle hover indication and optional status badge dot.
+struct ToolbarIconButton: View {
+    enum BadgeTone {
+        case live
+        case attention
+    }
+
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovered = false
+
+    let title: String
+    let symbol: String
+    var badge: BadgeTone? = nil
+    var isActive: Bool = false
+    let action: () -> Void
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        let fill: Color = isActive
+            ? palette.selection.color
+            : hovered ? palette.hoverFill : .clear
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.control)
+                .foregroundStyle((hovered || isActive) ? palette.ink.color : palette.icon.color)
+                .overlay(alignment: .topTrailing) {
+                    if let badge {
+                        let dotColor = badge == .attention ? palette.attention.color : palette.live.color
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 6, height: 6)
+                            .offset(x: 3, y: -2)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .frame(width: Metric.iconButton, height: Metric.iconButton)
+                .background(fill, in: .circle)
+                .contentShape(.circle)
+                .opacity(isEnabled ? 1 : 0.42)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help(title)
+        .accessibilityLabel(title)
+    }
+}
+
+/// Compact quiet action pill for inline context actions (Copy context, Send to agent).
+struct QuietInlineActionButton<Icon: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hovered = false
+
+    let title: String
+    let tooltip: String
+    let action: () -> Void
+    @ViewBuilder let icon: () -> Icon
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        Button(action: action) {
+            HStack(spacing: 5) {
+                icon()
+                Text(title)
+                    .font(.compactControl)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(hovered ? palette.ink.color : palette.ink2.color)
+            .padding(.horizontal, 9)
+            .frame(height: Metric.compactControlHeight)
+            .background(hovered ? palette.hoverFill : palette.quietFill, in: .capsule)
+            .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help(tooltip)
+        .accessibilityLabel(title)
+    }
+}
+
 /// A group's header, Linear style: small, quiet, and a heading to VoiceOver.
 struct SectionLabel: View {
     @Environment(\.colorScheme) private var scheme

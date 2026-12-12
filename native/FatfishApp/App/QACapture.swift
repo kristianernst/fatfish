@@ -154,13 +154,17 @@ enum QACapture {
             return 1
         }
         for windowSize in [Metric.minWindow, Metric.window, CGSize(width: 1440, height: 900)] {
-            let contentArea = CGSize(width: windowSize.width, height: windowSize.height - Metric.toolbarHeight)
-            let layout = LightboxLayout.metrics(for: contentArea)
-            guard layout.leftPaneWidth >= 460,
+            let sidebarWidth = Metric.clampedTimelineWidth(Metric.timelineWidth, windowWidth: windowSize.width)
+            let detailArea = CGSize(
+                width: windowSize.width - sidebarWidth,
+                height: windowSize.height - Metric.toolbarHeight
+            )
+            let layout = LightboxLayout.metrics(for: detailArea)
+            guard layout.leftPaneWidth >= 260,
                 layout.rightPaneWidth >= LightboxLayout.minRightPaneWidth,
                 abs((layout.leftPaneWidth + layout.rightPaneWidth) - layout.cardWidth) < 0.5,
-                layout.cardWidth <= contentArea.width - LightboxLayout.outerPadding * 2 + 0.5,
-                layout.cardHeight <= contentArea.height - LightboxLayout.outerPadding * 2 + 0.5
+                layout.cardWidth <= detailArea.width - LightboxLayout.outerPadding * 2 + 0.5,
+                layout.cardHeight <= detailArea.height - LightboxLayout.outerPadding * 2 + 0.5
             else {
                 print("QA FAIL: Lightbox layout metrics invalid for \(windowSize): \(layout)")
                 return 1

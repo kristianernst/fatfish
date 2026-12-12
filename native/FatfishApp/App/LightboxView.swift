@@ -51,13 +51,11 @@ struct LightboxTextSections: Equatable, Sendable {
     }
 }
 
-/// Deterministic sizing for the two-pane Lightbox card across minimum, default, and wide windows.
+/// Deterministic sizing for the full-page two-pane Lightbox alongside the live sidebar.
 struct LightboxLayout: Equatable, Sendable {
-    static let outerPadding: CGFloat = 18
-    static let maxCardWidth: CGFloat = 1280
-    static let maxCardHeight: CGFloat = 820
-    static let minRightPaneWidth: CGFloat = 276
-    static let maxRightPaneWidth: CGFloat = 380
+    static let outerPadding: CGFloat = 0
+    static let minRightPaneWidth: CGFloat = 210
+    static let maxRightPaneWidth: CGFloat = 360
 
     let cardWidth: CGFloat
     let cardHeight: CGFloat
@@ -65,10 +63,10 @@ struct LightboxLayout: Equatable, Sendable {
     let rightPaneWidth: CGFloat
 
     static func metrics(for containerSize: CGSize) -> LightboxLayout {
-        let cardWidth = min(max(containerSize.width - outerPadding * 2, 1), maxCardWidth)
-        let cardHeight = min(max(containerSize.height - outerPadding * 2, 1), maxCardHeight)
-        let idealRight = (cardWidth * 0.34).rounded()
-        let rightPaneWidth = min(max(idealRight, minRightPaneWidth), min(maxRightPaneWidth, cardWidth * 0.45))
+        let cardWidth = max(containerSize.width - outerPadding * 2, 1)
+        let cardHeight = max(containerSize.height - outerPadding * 2, 1)
+        let idealRight = (cardWidth * 0.35).rounded()
+        let rightPaneWidth = min(max(idealRight, minRightPaneWidth), min(maxRightPaneWidth, cardWidth * 0.44))
         let leftPaneWidth = max(cardWidth - rightPaneWidth, 1)
         return LightboxLayout(
             cardWidth: cardWidth,
@@ -158,38 +156,26 @@ struct LightboxView: View {
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        let cardShape = RoundedRectangle(cornerRadius: Metric.cardRadius, style: .continuous)
 
         GeometryReader { proxy in
             let layout = LightboxLayout.metrics(for: proxy.size)
-            ZStack {
-                Color.black.opacity(scheme == .dark ? 0.56 : 0.34)
-                    .onTapGesture { model.closeLightbox() }
-                    .accessibilityHidden(true)
+            HStack(spacing: 0) {
+                leftPane(palette: palette)
+                    .frame(width: layout.leftPaneWidth, height: layout.cardHeight)
+                    .background(palette.surface.color)
 
-                HStack(spacing: 0) {
-                    leftPane(palette: palette)
-                        .frame(width: layout.leftPaneWidth, height: layout.cardHeight)
-                        .background(palette.surface.color)
-
-                    rightPane(palette: palette)
-                        .frame(width: layout.rightPaneWidth, height: layout.cardHeight)
-                        .background(palette.canvas.color)
-                }
-                .frame(width: layout.cardWidth, height: layout.cardHeight)
-                .clipShape(cardShape)
-                .glassSurface(in: cardShape, style: .floored)
-                .shadow(color: .black.opacity(scheme == .dark ? 0.48 : 0.18), radius: 30, y: 12)
-                .focusable(interactions: .edit)
-                .focused($containerFocused)
-                .focusEffectDisabled()
-                .onKeyPress(phases: .down, action: handleKeyPress)
-                .onExitCommand { handleEscape() }
+                rightPane(palette: palette)
+                    .frame(width: layout.rightPaneWidth, height: layout.cardHeight)
+                    .background(palette.canvas.color)
             }
-            .frame(width: proxy.size.width, height: proxy.size.height)
+            .frame(width: layout.cardWidth, height: layout.cardHeight)
+            .focusable(interactions: .edit)
+            .focused($containerFocused)
+            .focusEffectDisabled()
+            .onKeyPress(phases: .down, action: handleKeyPress)
+            .onExitCommand { handleEscape() }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityAddTraits(.isModal)
         .accessibilityLabel("Lightbox: \(item.title)")
         .onAppear {
             titleFocused = true
@@ -277,6 +263,8 @@ struct LightboxView: View {
                     }
                     Spacer(minLength: 0)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .clipped()
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -341,34 +329,60 @@ struct LightboxView: View {
     }
 
     private func header(palette: AppPalette) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            ItemIcon(item: item, size: Metric.headerIcon)
-                .padding(.top, 2)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                ItemIcon(item: item, size: Metric.headerIcon)
+                    .padding(.top, 2)
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.title)
-                    .font(.sheetTitle)
-                    .foregroundStyle(palette.ink.color)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityFocused($titleFocused)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title)
+                        .font(.sheetTitle)
+                        .foregroundStyle(palette.ink.color)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityFocused($titleFocused)
 
-                Text(headerSubtitle)
-                    .font(.quiet)
-                    .foregroundStyle(palette.ink3.color)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 2) {
-                IconButton(title: "Find in text", symbol: "magnifyingglass", shortcut: "⌘F") {
-                    openFind()
+                    Text(headerSubtitle)
+                        .font(.quiet)
+                        .foregroundStyle(palette.ink3.color)
+                        .lineLimit(1)
                 }
-                .keyboardShortcut("f", modifiers: .command)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                IconButton(title: "Close", symbol: "xmark", shortcut: "Esc") {
-                    model.closeLightbox()
+                GlassEffectContainer(spacing: 6) {
+                    HStack(spacing: 6) {
+                        LiquidGlassCircleButton(title: "Find in text", symbol: "magnifyingglass", shortcut: "⌘F") {
+                            openFind()
+                        }
+                        .keyboardShortcut("f", modifiers: .command)
+
+                        LiquidGlassCircleButton(title: "Close", symbol: "xmark", shortcut: "Esc") {
+                            model.closeLightbox()
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                QuietInlineActionButton(
+                    title: "Copy",
+                    tooltip: "Copy sanitized context brief for this capture"
+                ) {
+                    Task { await model.copyAgentPrompt(for: item) }
+                } icon: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.metaIcon)
+                        .accessibilityHidden(true)
+                }
+
+                QuietInlineActionButton(
+                    title: "Send",
+                    tooltip: "Send sanitized context to an agent (⇧A)"
+                ) {
+                    model.openSendToAgentMenu(.item(item), at: MenuAnchor.currentPointer())
+                } icon: {
+                    AgentCompanionMark(side: 13)
                 }
             }
         }
