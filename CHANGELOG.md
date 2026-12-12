@@ -2,6 +2,17 @@
 
 High-level notes for shipped releases.
 
+## v0.2.9 (2026-12-12)
+
+- **Full coding-agent conversations & on-device egress sanitization (`src/bin/fatfish/feed`, `src/engine/moments.rs`, `fatfish.app`):**
+  - Captured plain-text assistant replies across **Claude Code**, **Codex**, and **Cursor** (capped at 4 KiB per reply and prefixed `Claude:` / `Codex:` / `Cursor:`), while continuing to skip `thinking`/`reasoning`, `tool_use`/`tool_result`, `function_call`/`function_call_output`, subagents, injected-only sessions, and secrets via the fail-closed scanner. Bumped parser cache revisions so the last 30 days of assistant replies backfill cleanly on sync without altering existing user-prompt refs.
+  - Kept human prompts prioritized over assistant replies when titling timeline moments and added speaker-aware reply styling in the reading column.
+  - Added on-device egress sanitization (`ContextEgressSanitizer`) on `Send to agent` and `Copy context` handoffs: collapses near-duplicate lines and items, scrubs API keys/JWTs/PEM blocks/credential assignments, normalizes `/Users/<name>` paths to `~`, and de-identifies emails (`[EMAIL_1]`), non-loopback IPs, Luhn payment cards, and international phone numbers with redaction-count feedback in the toast.
+- **Full-page detail view beside live sidebar & right-aligned icon header toolbar (`fatfish.app`):**
+  - Opened **Lightbox** and **Inspect** full-page inside the right detail column alongside the live, clickable sidebar (instead of dimming and covering the whole window), with a native macOS 26 Liquid Glass circular `(×)` close button on the top-right and clickable item icons / expand buttons to jump straight into full-page view.
+  - Moved all header toolbar controls to the right side as clean icon buttons with hover indication and status badge dots (including an icon-only Sources trigger with live/attention indicator).
+  - Added one-click **Copy context** and **Send to agent** (Sidekicks companion mark) buttons on the moment header, Inspect header, and Lightbox header.
+
 ## v0.2.8 (2026-12-12)
 
 - **Surface-aware Liquid Glass right-click menus (`fatfish.app`):**
