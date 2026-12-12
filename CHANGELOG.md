@@ -2,6 +2,17 @@
 
 High-level notes for shipped releases.
 
+## v0.3.2 (2026-12-12)
+
+- **First-class `Copy link` & `fatfish://` URIs across CLI, MCP, and `fatfish.app` (`src/bin/fatfish/main.rs`, `src/bin/fatfish/mcp.rs`, `fatfish.app`):**
+  - Replaced `Send to agent` app-picker menus and buttons across the moment header, Inspect overlay, Lightbox inspector, multi-selection bar, `/onboard` brief header, and Liquid Glass right-click menus with one-click **Copy link** (`⇧⌘L`) emitting canonical `fatfish://item/<id>` and `fatfish://items/<id1>,<id2>` links.
+  - Added first-class URI resolution to `fatfish show <fatfish://...>` (positional or `--id`), MCP `get_item(link=...)` / `find_similar_screens(link=...)`, and native MCP resources (`resources/templates/list` + sanitized `resources/read` for `fatfish://item/{id}` and `fatfish://items/{ids}`).
+  - Registered the `fatfish://` macOS URL scheme in `fatfish.app` so opening a copied link jumps directly to the targeted moment or capture.
+- **Reliable in-app updates, code-signing preservation & existing permission recovery (`scripts/install-bin.sh`, `fatfish.app`):**
+  - Preserved the exact previous leaf signing certificate (`certificate leaf = H"<sha1>"`) across in-app tarball upgrades, cleared `com.apple.quarantine` on staged bundles, forwarded full user session env to `install-bin.sh`, and failed closed (`FATFISH_REQUIRE_CODESIGN_PRESERVE=1`) rather than silently downgrading a cert-signed app to ad-hoc.
+  - Dropped `open -n` on relaunch (adding a 0.3s settle delay) so updates never leave duplicate `fatfish.app` instances fighting over TCC grants, and surfaced duplicate-bundle warnings in **Settings -> Updates**.
+  - Inspected the running bundle's static code signature in **Settings -> Permissions** (zero Keychain calls) and always offered one-click stale-grant **Reset** + **Quit & Reopen** recovery whenever macOS still reports missing capture permissions after an update.
+
 ## v0.3.1 (2026-12-12)
 
 - **Git folder scan backfill & one-click MCP agent setup (`src/bin/fatfish/feed_git.rs`, `src/bin/fatfish/mcp.rs`, `fatfish.app`):**
