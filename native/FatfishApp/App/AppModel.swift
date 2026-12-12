@@ -98,6 +98,7 @@ final class AppModel {
 
     enum SendToAgentSubject: Equatable {
         case moment(Moment)
+        case moments([Moment])
         case item(MomentItem)
     }
 
@@ -168,6 +169,8 @@ final class AppModel {
 
     private(set) var sections: [MomentDaySection] = []
     var selection: Moment.ID?
+    /// Multi-selected moment IDs when ⌘-clicking or ⇧-clicking in the timeline sidebar (>1 activates batch bar).
+    var selectedMomentIDs: Set<Moment.ID> = []
     /// The item the reading column has the keyboard on.
     var itemSelection: MomentItem.ID?
     var query = ""
@@ -376,6 +379,39 @@ final class AppModel {
         return nil
     }
 
+    var hasMultiSelection: Bool {
+        selectedMoments.count > 1
+    }
+
+    /// Multi-selected moments currently visible in the timeline, ordered chronologically oldest-first.
+    var selectedMoments: [Moment] {
+        guard !selectedMomentIDs.isEmpty else { return [] }
+        return moments
+            .filter { selectedMomentIDs.contains($0.id) }
+            .sorted { $0.startedAt < $1.startedAt }
+    }
+
+    func chooseMoment(_ moment: Moment, command: Bool, shift: Bool) {
+        if lightboxItem != nil { closeLightbox() }
+        if inspected != nil { inspect(nil) }
+        let orderedIDs = moments.map(\.id)
+        let result = MomentSelectionHelper.updatedSelection(
+            current: selectedMomentIDs,
+            anchor: selection,
+            clicked: moment.id,
+            in: orderedIDs,
+            command: command,
+            shift: shift
+        )
+        selectedMomentIDs = result.selection
+        selection = result.primary
+        itemSelection = nil
+    }
+
+    func clearMultiSelection() {
+        selectedMomentIDs.removeAll()
+    }
+
     var isFiltered: Bool { !RPCRequest.words(query).isEmpty || scope != .all || !selectedAppFilters.isEmpty }
 
     /// Opens Settings directly onto the requested tab. When the journal isn't initialized yet,
@@ -579,6 +615,10 @@ final class AppModel {
             guard !Task.isCancelled, generation == refreshGeneration, query == activeQuery, scope == activeScope else { return }
             timelineError = nil
             sections = MomentDaySection.sections(of: fetched, calendar: clock.calendar)
+            if !selectedMomentIDs.isEmpty {
+                let valid = Set(fetched.map(\.id))
+                selectedMomentIDs.formIntersection(valid)
+            }
         } catch .busy {
             // Another fatfish is writing: keep the current timeline until the next refresh.
             return
@@ -737,6 +777,7 @@ final class AppModel {
         refreshGeneration += 1
         timelineError = nil
         selection = nil
+        selectedMomentIDs.removeAll()
         itemSelection = nil
         sections = []
         media.clearAll()
@@ -754,6 +795,7 @@ final class AppModel {
 
     func move(_ delta: Int) {
         let moments = moments
+        selectedMomentIDs.removeAll()
         guard let index = moments.firstIndex(where: { $0.id == selection }) else {
             selection = moments.first?.id
             return
@@ -762,9 +804,9 @@ final class AppModel {
         itemSelection = nil
     }
 
-    /// Steps through the selected moment's items, for the reading column.
+    /// Steps through the selected moment's items in visual reading order.
     func moveItem(_ delta: Int) {
-        guard let items = selected?.items, !items.isEmpty else { return }
+        guard let items = selected?.readingItems, !items.isEmpty else { return }
         let index = items.firstIndex { $0.id == itemSelection }.map { $0 + delta } ?? 0
         itemSelection = items[min(max(index, 0), items.count - 1)].id
     }
@@ -1120,6 +1162,55 @@ final class AppModel {
         } else {
             showToast("Copied for \(destination.destination.name)\(suffix)")
         }
+    }
+
+    func sendToAgent(moments: [Moment], destination: InstalledAgentTarget) async {
+        guard !moments.isEmpty else { return }
+        let (texts, stamps) = await loadTextsAndTimestamps(for: moments)
+        let brief = AgentHandoffFormatter.sanitizedPrompt(for: moments, fullTexts: texts, timestamps: stamps)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(brief.text, forType: .string)
+        let suffix = Self.redactionSuffix(brief)
+        let countLabel = moments.count == 1 ? "" : " (\(moments.count) moments)"
+        if !isSynthetic, let url = destination.appURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
+            showToast("Copied\(countLabel) for \(destination.destination.name)\(suffix) · press ⌘V")
+        } else {
+            showToast("Copied\(countLabel) for \(destination.destination.name)\(suffix)")
+        }
+    }
+
+    func copyAgentPrompt(for moments: [Moment]) async {
+        guard !moments.isEmpty else { return }
+        let (texts, stamps) = await loadTextsAndTimestamps(for: moments)
+        let brief = AgentHandoffFormatter.sanitizedPrompt(for: moments, fullTexts: texts, timestamps: stamps)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(brief.text, forType: .string)
+        let countLabel = moments.count == 1 ? "" : " (\(moments.count) moments)"
+        showToast("Copied context\(countLabel)\(Self.redactionSuffix(brief))")
+    }
+
+    func copyCLIRecallCommand(for moments: [Moment]) {
+        let cmd = AgentHandoffFormatter.cliRecallCommand(for: moments)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        showToast("Copied recall command")
+    }
+
+    private func loadTextsAndTimestamps(for moments: [Moment]) async -> ([MomentItem.ID: String], [Moment.ID: String]) {
+        var texts: [MomentItem.ID: String] = [:]
+        var stamps: [Moment.ID: String] = [:]
+        for moment in moments {
+            stamps[moment.id] = "\(clock.day(moment.startedAt)) · \(clock.time(moment.startedAt))"
+            for item in moment.items {
+                if texts[item.id] == nil, let loaded = try? await client.text(of: item.id) {
+                    texts[item.id] = loaded
+                }
+            }
+        }
+        return (texts, stamps)
     }
 
     func copyAgentPrompt(for item: MomentItem) async {

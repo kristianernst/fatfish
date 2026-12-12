@@ -40,7 +40,7 @@ struct ReadingColumn: View {
         }
         .onChange(of: model.itemSelection) { _, selectedID in
             guard let selectedID, let moment = model.selected else { return }
-            for entry in ReadingEntry.grouped(moment.items) {
+            for entry in ReadingEntry.grouped(moment.readingItems) {
                 if entry.hiddenItems.contains(where: { $0.id == selectedID }) {
                     expandedDuplicateGroups.insert(entry.id)
                 }
@@ -68,6 +68,16 @@ struct ReadingColumn: View {
                                 .font(.rowTime)
                         }
                         .foregroundStyle(palette.ink3.color)
+
+                        if moment.isConversationThread {
+                            Text("Thread")
+                                .font(.badge)
+                                .foregroundStyle(palette.ink3.color)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(palette.quietFill, in: .capsule)
+                                .help("Ordered chronologically from oldest to newest")
+                        }
 
                         Spacer(minLength: 8)
 
@@ -115,13 +125,15 @@ struct ReadingColumn: View {
 
     @ViewBuilder
     private func itemList(_ moment: Moment) -> some View {
-        ForEach(ReadingEntry.grouped(moment.items)) { entry in
+        let isThread = moment.isConversationThread
+        ForEach(ReadingEntry.grouped(moment.readingItems)) { entry in
             switch entry {
             case .item(let item, let nearDuplicates):
                 VStack(alignment: .leading, spacing: 6) {
                     ItemEntry(
                         item: item,
                         highlighted: highlightsItem && item.id == model.itemSelection,
+                        inConversationThread: isThread,
                         bodyExpanded: bodyExpandedBinding(for: item.id),
                         takeKeyboard: takeKeyboard
                     )
@@ -341,6 +353,7 @@ private struct ItemEntry: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: MomentItem
     let highlighted: Bool
+    var inConversationThread: Bool = false
     @Binding var bodyExpanded: Bool
     let takeKeyboard: () -> Void
     @State private var rowHovered = false
@@ -400,6 +413,13 @@ private struct ItemEntry: View {
                     Text(reply.agentName)
                         .font(.badge)
                         .foregroundStyle(palette.ink3.color)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(palette.quietFill, in: .capsule)
+                } else if inConversationThread && item.kind == .code {
+                    Text("You")
+                        .font(.badge)
+                        .foregroundStyle(palette.ink2.color)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(palette.quietFill, in: .capsule)
