@@ -257,9 +257,14 @@ enum QACapture {
                 print("QA FAIL: clearAppFilters did not clear selectedAppFilters")
                 return 1
             }
-            guard !model.availableAgentTargets().isEmpty else {
-                print("QA FAIL: synthetic availableAgentTargets returned empty list")
-                return 1
+            if let itemURL = URL(string: FatfishLink.forItem(firstItem)) {
+                await model.openFatfishURL(itemURL)
+                guard model.selection == firstMoment.id, model.itemSelection == firstItem.id else {
+                    print("QA FAIL: openFatfishURL did not focus target moment/item")
+                    return 1
+                }
+                model.closeLightbox()
+                model.inspect(nil)
             }
         }
         window.setContentSize(Metric.window)

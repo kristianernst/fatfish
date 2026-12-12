@@ -83,6 +83,17 @@ struct ReadingColumn: View {
 
                         HStack(spacing: 6) {
                             QuietInlineActionButton(
+                                title: "Copy link",
+                                tooltip: "Copy fatfish:// link for CLI, MCP, or opening in fatfish (⇧⌘L)"
+                            ) {
+                                model.copyLink(for: moment)
+                            } icon: {
+                                Image(systemName: "link")
+                                    .font(.metaIcon)
+                                    .accessibilityHidden(true)
+                            }
+
+                            QuietInlineActionButton(
                                 title: "Copy context",
                                 tooltip: "Copy deduplicated, sanitized context for this moment"
                             ) {
@@ -91,15 +102,6 @@ struct ReadingColumn: View {
                                 Image(systemName: "doc.on.doc")
                                     .font(.metaIcon)
                                     .accessibilityHidden(true)
-                            }
-
-                            QuietInlineActionButton(
-                                title: "Send to agent",
-                                tooltip: "Send sanitized moment context to an agent (⇧A)"
-                            ) {
-                                model.openSendToAgentMenu(.moment(moment), at: MenuAnchor.currentPointer())
-                            } icon: {
-                                AgentCompanionMark(side: 13)
                             }
                         }
                     }
@@ -740,6 +742,17 @@ struct InspectOverlay: View {
 
                 HStack(spacing: 6) {
                     QuietInlineActionButton(
+                        title: "Copy link",
+                        tooltip: "Copy fatfish:// link for CLI, MCP, or opening in fatfish (⇧⌘L)"
+                    ) {
+                        model.copyLink(for: item)
+                    } icon: {
+                        Image(systemName: "link")
+                            .font(.metaIcon)
+                            .accessibilityHidden(true)
+                    }
+
+                    QuietInlineActionButton(
                         title: "Copy context",
                         tooltip: "Copy sanitized context brief for this capture"
                     ) {
@@ -748,15 +761,6 @@ struct InspectOverlay: View {
                         Image(systemName: "doc.on.doc")
                             .font(.metaIcon)
                             .accessibilityHidden(true)
-                    }
-
-                    QuietInlineActionButton(
-                        title: "Send to agent",
-                        tooltip: "Send sanitized context to an agent (⇧A)"
-                    ) {
-                        model.openSendToAgentMenu(.item(item), at: MenuAnchor.currentPointer())
-                    } icon: {
-                        AgentCompanionMark(side: 13)
                     }
                 }
             }

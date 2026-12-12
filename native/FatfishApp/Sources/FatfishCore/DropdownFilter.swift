@@ -399,22 +399,113 @@ public struct AgentDestination: Identifiable, Hashable, Sendable {
     ]
 }
 
+/// Canonical `fatfish://` links resolved natively by `fatfish show <link>`, `fatfish mcp` (`get_item`),
+/// and `fatfish.app` when opened on macOS.
+public enum FatfishLink {
+    public static let maxItems = 8
+
+    public static func forItem(_ item: MomentItem) -> String {
+        "fatfish://item/\(item.id)"
+    }
+
+    public static func itemIDs(for moment: Moment) -> [String] {
+        let presentIDs = Set(moment.items.map(\.id))
+        let ordered = moment.items.reversed().filter { item in
+            guard let dupOf = item.nearDuplicateOf else { return true }
+            return !presentIDs.contains(dupOf)
+        }
+        let source = ordered.isEmpty ? Array(moment.items.reversed()) : ordered
+        var seen: Set<String> = []
+        var ids: [String] = []
+        for item in source where seen.insert(item.id).inserted {
+            ids.append(item.id)
+            if ids.count == maxItems { break }
+        }
+        return ids
+    }
+
+    public static func itemIDs(for moments: [Moment]) -> [String] {
+        let chronological = moments.sorted { $0.startedAt < $1.startedAt }
+        var seen: Set<String> = []
+        var ids: [String] = []
+        for moment in chronological {
+            for id in itemIDs(for: moment) where seen.insert(id).inserted {
+                ids.append(id)
+                if ids.count == maxItems { return ids }
+            }
+        }
+        return ids
+    }
+
+    public static func forMoment(_ moment: Moment) -> String {
+        forItemIDs(itemIDs(for: moment))
+    }
+
+    public static func forMoments(_ moments: [Moment]) -> String {
+        forItemIDs(itemIDs(for: moments))
+    }
+
+    public static func forItemIDs(_ ids: [String]) -> String {
+        guard !ids.isEmpty else { return "fatfish://recent" }
+        if ids.count == 1, let only = ids.first {
+            return "fatfish://item/\(only)"
+        }
+        return "fatfish://items/\(ids.prefix(maxItems).joined(separator: ","))"
+    }
+
+    /// Parses item IDs from a `fatfish://item/<id>` or `fatfish://items/<id1>,<id2>` URI string.
+    public static func parseItemIDs(from raw: String) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("fatfish://") else { return [] }
+        let afterScheme = String(trimmed.dropFirst("fatfish://".count))
+        let pathOnly = afterScheme.split(maxSplits: 1, whereSeparator: { $0 == "?" || $0 == "#" }).first.map(String.init) ?? ""
+        let normalized = pathOnly.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let lower = normalized.lowercased()
+        let parts: [String]
+        if lower.hasPrefix("item/") {
+            parts = [String(normalized.dropFirst("item/".count))]
+        } else if lower.hasPrefix("items/") {
+            parts = String(normalized.dropFirst("items/".count)).split(separator: ",").map(String.init)
+        } else {
+            return []
+        }
+        var seen: Set<String> = []
+        var ids: [String] = []
+        for part in parts {
+            let id = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty,
+                !id.contains("/"),
+                !id.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0) }),
+                seen.insert(id).inserted
+            else { continue }
+            ids.append(id)
+            if ids.count == maxItems { break }
+        }
+        return ids
+    }
+
+    public static func parseItemIDs(from url: URL) -> [String] {
+        parseItemIDs(from: url.absoluteString)
+    }
+}
+
 /// Formats captured moments and items into structured, paste-ready context briefs and CLI recall
 /// commands for coding agents (Claude, Codex, Cursor, T3 Code, Antigravity, Gemini, terminal agents).
 public enum AgentHandoffFormatter {
-    /// CLI recall command for one item (`fatfish show <id>` or `fatfish show <id> --image`).
+    /// CLI recall command for one item using its first-class `fatfish://` link.
     public static func cliRecallCommand(for item: MomentItem) -> String {
-        item.hasImage ? "fatfish show \(item.id) --image" : "fatfish show \(item.id)"
+        let link = FatfishLink.forItem(item)
+        return item.hasImage ? "fatfish show \(link) --image --sanitize" : "fatfish show \(link) --sanitize"
     }
 
-    /// CLI recall command for all items in a moment.
+    /// CLI recall command for all items in a moment using its `fatfish://` link.
     public static func cliRecallCommand(for moment: Moment) -> String {
-        let ids = moment.items.map(\.id)
+        let ids = FatfishLink.itemIDs(for: moment)
         guard !ids.isEmpty else { return "fatfish recent" }
-        if ids.count == 1, let only = moment.items.first {
+        if ids.count == 1, let only = moment.items.first(where: { $0.id == ids[0] }) {
             return cliRecallCommand(for: only)
         }
-        return "fatfish show \(ids.joined(separator: " "))"
+        return "fatfish show \(FatfishLink.forItemIDs(ids)) --sanitize"
     }
 
     /// Paste-ready, egress-sanitized context brief for one capture/item.
@@ -497,19 +588,9 @@ public enum AgentHandoffFormatter {
 
     /// Builds a CLI recall command targeting multiple selected moments' items (up to 8 IDs).
     public static func cliRecallCommand(for moments: [Moment]) -> String {
-        let chronological = moments.sorted { $0.startedAt < $1.startedAt }
-        var seen: Set<String> = []
-        var ids: [String] = []
-        for moment in chronological {
-            for item in moment.items.reversed() where seen.insert(item.id).inserted {
-                ids.append(item.id)
-                if ids.count == 8 { break }
-            }
-            if ids.count == 8 { break }
-        }
+        let ids = FatfishLink.itemIDs(for: moments)
         guard !ids.isEmpty else { return "fatfish recent" }
-        let flags = ids.map { "--id \($0)" }.joined(separator: " ")
-        return "fatfish show \(flags) --sanitize"
+        return "fatfish show \(FatfishLink.forItemIDs(ids)) --sanitize"
     }
 
     /// Paste-ready context brief combining multiple selected moments chronologically with
@@ -982,7 +1063,7 @@ public enum CaptureMenuAction: Equatable, Hashable, Sendable {
     case copyMarkdown
     case copyItemID
     case copySubmenu
-    case sendToAgent
+    case copyLink
     case filterByApp
     case openApp
     case toggleAutoCaptureExclusion
@@ -1049,7 +1130,7 @@ public enum CaptureMenuPlan {
         if case .card = surface {
             secondary.append(.copySubmenu)
         }
-        secondary.append(.sendToAgent)
+        secondary.append(.copyLink)
         secondary.append(.filterByApp)
         if canOpenApp {
             secondary.append(.openApp)

@@ -465,32 +465,18 @@ private struct BriefColumn: View {
                 Spacer(minLength: 8)
 
                 if brief.canCommit && !model.onboard.isEnded {
-                    HStack(spacing: 6) {
-                        QuietInlineActionButton(
-                            title: "Copy brief",
-                            tooltip: "Copy sanitized Task Brief Markdown"
-                        ) {
-                            model.copyTaskBrief(
-                                title: brief.title,
-                                markdown: model.onboard.handoffMarkdown
-                            )
-                        } icon: {
-                            Image(systemName: "doc.on.doc")
-                                .font(.metaIcon)
-                                .accessibilityHidden(true)
-                        }
-
-                        QuietInlineActionButton(
-                            title: "Send to agent",
-                            tooltip: "Send sanitized Task Brief to a coding agent"
-                        ) {
-                            model.openSendToAgentMenu(
-                                .brief(title: brief.title, markdown: model.onboard.handoffMarkdown),
-                                at: MenuAnchor.currentPointer()
-                            )
-                        } icon: {
-                            AgentCompanionMark(side: 13)
-                        }
+                    QuietInlineActionButton(
+                        title: "Copy brief",
+                        tooltip: "Copy sanitized Task Brief Markdown"
+                    ) {
+                        model.copyTaskBrief(
+                            title: brief.title,
+                            markdown: model.onboard.handoffMarkdown
+                        )
+                    } icon: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.metaIcon)
+                            .accessibilityHidden(true)
                     }
                 }
             }

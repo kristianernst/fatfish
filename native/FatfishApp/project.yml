@@ -48,6 +48,11 @@ targets:
         CFBundleIconFile: AppIcon
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Viewer
+            CFBundleURLName: org.fatfish.link
+            CFBundleURLSchemes:
+              - fatfish
         LSApplicationCategoryType: public.app-category.productivity
         # /onboard and New Note dictation ask for the microphone only when the person turns it on.
         NSMicrophoneUsageDescription: fatfish turns what you say while explaining a task or dictating a note into words, on this Mac. The audio is not kept and nothing is sent anywhere.

@@ -16,8 +16,10 @@ this machine, served back to you as context.
 - Picking up or continuing work ("where was I", yesterday's
   work)? Run `fatfish context --since 1d` with no terms.
 - Need more than the trailer shows? Run `fatfish search`.
-- Need an item's whole text? Run `fatfish show --id <id>`,
-  with an id from `recent --json` or `search --json`.
+- Need an item's whole text? Run `fatfish show --id <id>`
+  or pass a copied `fatfish://item/<id>` /
+  `fatfish://items/<id1>,<id2>` link directly:
+  `fatfish show <fatfish://link> --sanitize`.
 - Empty: `Nothing relevant on this machine yet.` or
   `Nothing captured yet.` (exit 0). Carry on.
 
@@ -26,6 +28,10 @@ Agents with MCP support can also connect directly to `fatfish mcp`
 over stdio pipes (no sockets, no network, sanitized by default):
 - Tools: `recall_context`, `search_memory`, `recent_activity`,
   `get_item`, `find_similar_screens`, `save_note`.
+- When the user pastes a `fatfish://item/<id>` or
+  `fatfish://items/<id1>,<id2>` link, pass it straight to
+  `get_item(link=...)` (with `with_image: true` when visual
+  details matter).
 
 ## Pictures
 - `[appshot]` marks an item that has a picture. Read the text first.
