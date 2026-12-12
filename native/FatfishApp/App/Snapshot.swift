@@ -217,6 +217,7 @@ struct ToolbarStandIn: View {
         let palette = AppPalette.of(scheme, contrast: contrast)
         let hasUpdate = model.updateState.availableUpdate != nil
         let symbols = (hasUpdate ? ["arrow.down.circle"] : []) + [
+            "square.stack.3d.up",
             model.isShowingOnboard ? "text.bubble.fill" : "text.bubble",
             "square.and.pencil",
             "gearshape",
@@ -248,7 +249,7 @@ struct ToolbarStandIn: View {
                         .font(.control)
                         .foregroundStyle(palette.ink.color)
                         .overlay(alignment: .topTrailing) {
-                            if symbol == "arrow.down.circle" {
+                            if symbol == "arrow.down.circle" || symbol == "square.stack.3d.up" {
                                 Circle()
                                     .fill(palette.live.color)
                                     .frame(width: 6, height: 6)

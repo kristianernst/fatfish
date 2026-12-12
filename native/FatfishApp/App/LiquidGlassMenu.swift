@@ -101,11 +101,27 @@ private final class SecondaryClickCatcherView: NSView {
     }
 
     private func fire(for event: NSEvent) {
-        guard let contentView = window?.contentView else { return }
+        onSecondaryClick(MenuAnchor.point(for: event, window: window) ?? .zero)
+    }
+}
+
+/// Converts AppKit window-space pointer events into the safe-area top-left coordinate space
+/// shared by `LiquidGlassMenuHost`.
+@MainActor
+enum MenuAnchor {
+    static func point(for event: NSEvent, window: NSWindow?) -> CGPoint? {
+        guard let contentView = (window ?? event.window ?? NSApp.keyWindow)?.contentView else { return nil }
         let pt = contentView.convert(event.locationInWindow, from: nil)
         let flippedY = contentView.isFlipped ? pt.y : (contentView.bounds.height - pt.y)
         let yInSafeArea = flippedY - contentView.safeAreaInsets.top
-        onSecondaryClick(CGPoint(x: pt.x, y: yInSafeArea))
+        return CGPoint(x: pt.x, y: yInSafeArea)
+    }
+
+    static func currentPointer(fallback: CGPoint = CGPoint(x: 420, y: 120)) -> CGPoint {
+        if let event = NSApp.currentEvent, let pt = point(for: event, window: event.window) {
+            return CGPoint(x: pt.x, y: pt.y + 10)
+        }
+        return fallback
     }
 }
 
@@ -182,6 +198,12 @@ struct LiquidGlassMenuHost: View {
                         CaptureContextMenu(
                             item: item,
                             surface: surface,
+                            anchor: active.anchor,
+                            containerSize: proxy.size
+                        )
+                    case .sendToAgent(let subject):
+                        SendToAgentPopoverMenu(
+                            subject: subject,
                             anchor: active.anchor,
                             containerSize: proxy.size
                         )
@@ -1263,6 +1285,75 @@ private struct CaptureContextMenu: View {
     }
 }
 
+/// Standalone Liquid Glass `Send to agent` menu opened from one-click moment/detail header actions.
+private struct SendToAgentPopoverMenu: View {
+    @Environment(AppModel.self) private var model
+    let subject: AppModel.SendToAgentSubject
+    let anchor: CGPoint
+    let containerSize: CGSize
+    @State private var agentTargets: [AppModel.InstalledAgentTarget] = []
+
+    private var screenshotItem: MomentItem? {
+        switch subject {
+        case .moment(let moment):
+            moment.items.first { $0.hasImage && !model.media.missingPictures.contains($0.id) }
+        case .item(let item):
+            (item.hasImage && !model.media.missingPictures.contains(item.id)) ? item : nil
+        }
+    }
+
+    private var estimatedHeight: CGFloat {
+        let agentRows = min(agentTargets.count, 7)
+        let copyRows = screenshotItem != nil ? 3 : 2
+        return min(360, CGFloat(agentRows + copyRows) * 31 + (agentRows > 0 ? 34 : 0) + 28)
+    }
+
+    var body: some View {
+        let placement = MenuPlacement.compute(
+            anchor: anchor,
+            containerSize: containerSize,
+            primarySize: CGSize(width: Metric.submenuWidth, height: estimatedHeight),
+            submenuSize: nil,
+            submenuRowMidY: nil
+        )
+        SendToAgentSubmenuPanel(
+            targets: agentTargets,
+            screenshotItem: screenshotItem,
+            onSelectTarget: { destination in
+                model.dismissMenu()
+                switch subject {
+                case .moment(let moment):
+                    Task { await model.sendToAgent(moment: moment, destination: destination) }
+                case .item(let item):
+                    Task { await model.sendToAgent(item: item, destination: destination) }
+                }
+            },
+            onCopyPrompt: {
+                model.dismissMenu()
+                switch subject {
+                case .moment(let moment):
+                    Task { await model.copyAgentPrompt(for: moment) }
+                case .item(let item):
+                    Task { await model.copyAgentPrompt(for: item) }
+                }
+            },
+            onCopyRecallCommand: {
+                model.dismissMenu()
+                switch subject {
+                case .moment(let moment):
+                    model.copyCLIRecallCommand(for: moment)
+                case .item(let item):
+                    model.copyCLIRecallCommand(for: item)
+                }
+            }
+        )
+        .offset(x: placement.primaryOrigin.x, y: placement.primaryOrigin.y)
+        .onAppear {
+            agentTargets = model.availableAgentTargets()
+        }
+    }
+}
+
 /// Cascading Liquid Glass submenu for handing a moment or capture to a coding agent.
 private struct SendToAgentSubmenuPanel: View {
     @Environment(AppModel.self) private var model
@@ -1438,9 +1529,6 @@ private struct AppFilterSubmenuPanel: View {
 
 struct SourcesToolbarTrigger: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    @State private var hovered = false
 
     private var liveCount: Int {
         Feeder.allCases.filter { model.source($0).isOn }.count
@@ -1450,52 +1538,31 @@ struct SourcesToolbarTrigger: View {
         model.activeMenu?.target == .sourcesDropdown
     }
 
-    var body: some View {
-        let palette = AppPalette.of(scheme, contrast: contrast)
-        let dotColor: RGB? = {
-            if model.needsPermissionAttention { return palette.attention }
-            if liveCount > 0 { return palette.live }
-            return nil
-        }()
-        let fill: Color = isOpen
-            ? palette.selection.color
-            : hovered ? palette.hoverFill : .clear
+    private var badge: ToolbarIconButton.BadgeTone? {
+        if model.needsPermissionAttention { return .attention }
+        if liveCount > 0 { return .live }
+        return nil
+    }
 
-        Button {
+    private var tooltip: String {
+        if model.needsPermissionAttention { return "Sources · permission needed" }
+        if liveCount > 0 { return "Sources · \(liveCount) live" }
+        return "Capture sources"
+    }
+
+    var body: some View {
+        ToolbarIconButton(
+            title: tooltip,
+            symbol: "square.stack.3d.up",
+            badge: badge,
+            isActive: isOpen
+        ) {
             if isOpen {
                 model.dismissMenu()
             } else {
                 model.openSourcesDropdown()
             }
-        } label: {
-            HStack(spacing: 6) {
-                if let dotColor {
-                    StatusDot(color: dotColor)
-                } else {
-                    Image(systemName: "square.stack.3d.up")
-                        .font(.metaIcon)
-                        .foregroundStyle(palette.icon.color)
-                        .accessibilityHidden(true)
-                }
-                Text(liveCount > 0 ? "Sources · \(liveCount) live" : "Sources")
-                    .font(.compactControl)
-                    .foregroundStyle(palette.ink.color)
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.badge)
-                    .foregroundStyle(palette.ink3.color)
-                    .rotationEffect(.degrees(isOpen ? 180 : 0))
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, 9)
-            .frame(height: Metric.compactControlHeight + 2)
-            .background(fill, in: .capsule)
-            .contentShape(.capsule)
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .help("Capture sources and quick actions")
-        .accessibilityLabel(liveCount > 0 ? "Sources, \(liveCount) live" : "Sources")
     }
 }
 

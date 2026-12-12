@@ -53,20 +53,46 @@ struct ReadingColumn: View {
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
                 IconStack(items: moment.leadItems, ring: palette.canvas.color, size: Metric.headerIcon)
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text(moment.title)
                         .font(.readingTitle)
                         .foregroundStyle(palette.ink.color)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
-                    HStack(spacing: 5) {
-                        Image(systemName: "clock")
-                            .font(.metaIcon)
-                            .accessibilityHidden(true)
-                        Text("\(model.clock.day(moment.startedAt)) · \(model.clock.time(moment.startedAt))")
-                            .font(.rowTime)
+                    HStack(spacing: 10) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "clock")
+                                .font(.metaIcon)
+                                .accessibilityHidden(true)
+                            Text("\(model.clock.day(moment.startedAt)) · \(model.clock.time(moment.startedAt))")
+                                .font(.rowTime)
+                        }
+                        .foregroundStyle(palette.ink3.color)
+
+                        Spacer(minLength: 8)
+
+                        HStack(spacing: 6) {
+                            QuietInlineActionButton(
+                                title: "Copy context",
+                                tooltip: "Copy deduplicated, sanitized context for this moment"
+                            ) {
+                                Task { await model.copyAgentPrompt(for: moment) }
+                            } icon: {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.metaIcon)
+                                    .accessibilityHidden(true)
+                            }
+
+                            QuietInlineActionButton(
+                                title: "Send to agent",
+                                tooltip: "Send sanitized moment context to an agent (⇧A)"
+                            ) {
+                                model.openSendToAgentMenu(.moment(moment), at: MenuAnchor.currentPointer())
+                            } icon: {
+                                AgentCompanionMark(side: 13)
+                            }
+                        }
                     }
-                    .foregroundStyle(palette.ink3.color)
                 }
             }
             .padding(.horizontal, Metric.rowInset)
@@ -318,6 +344,7 @@ private struct ItemEntry: View {
     @Binding var bodyExpanded: Bool
     let takeKeyboard: () -> Void
     @State private var rowHovered = false
+    @State private var iconHovered = false
     @State private var pictureHovered = false
 
     private func openLightbox() {
@@ -327,28 +354,67 @@ private struct ItemEntry: View {
         model.openLightbox(for: item)
     }
 
+    private func openFullPage() {
+        model.itemSelection = item.id
+        takeKeyboard()
+        if item.hasImage && !model.media.missingPictures.contains(item.id) {
+            model.inspect(nil)
+            model.openLightbox(for: item)
+        } else {
+            model.closeLightbox()
+            model.inspect(item)
+        }
+    }
+
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        let fill = highlighted ? palette.selection.color : rowHovered ? palette.hoverFill : .clear
         let hasLiveImage = item.hasImage && !model.media.missingPictures.contains(item.id)
+        let reply = item.agentReply
+        let baseFill: Color = reply != nil ? palette.surface.color : .clear
+        let fill = highlighted ? palette.selection.color : rowHovered ? palette.hoverFill : baseFill
         let cardSurface: CaptureMenuSurface = hasLiveImage ? .card : .text(inLightbox: false)
+        let displayTitle = reply?.title ?? item.title
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: Metric.entryIndent - Metric.icon) {
-                ItemIcon(item: item).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 3.5 }
-                Text(item.title).font(.entryTitle).foregroundStyle(palette.ink.color).lineLimit(2)
-                Spacer(minLength: 12)
-                if item.hasImage, model.media.missingPictures.contains(item.id) {
-                    Button(action: openLightbox) {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.metaIcon)
-                            .foregroundStyle(rowHovered ? palette.ink.color : palette.ink3.color)
-                            .frame(width: 20, height: 20)
-                            .background(rowHovered ? palette.quietFill : .clear, in: .circle)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Open in lightbox (Space)")
-                    .accessibilityLabel("Open \(item.title) in lightbox")
+                Button(action: openFullPage) {
+                    ItemIcon(item: item)
+                        .padding(2)
+                        .background(
+                            iconHovered ? palette.hoverFill : .clear,
+                            in: .rect(cornerRadius: 6, style: .continuous)
+                        )
+                        .contentShape(.rect)
                 }
+                .buttonStyle(.plain)
+                .onHover { iconHovered = $0 }
+                .help(hasLiveImage ? "Open full view in lightbox (Space)" : "Open full view alongside sidebar (Space)")
+                .accessibilityLabel("Open \(displayTitle) full view")
+                .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 5.5 }
+
+                Text(displayTitle)
+                    .font(reply != nil ? .readingBody : .entryTitle)
+                    .foregroundStyle(reply != nil ? palette.ink2.color : palette.ink.color)
+                    .lineLimit(reply != nil ? 3 : 2)
+                Spacer(minLength: 12)
+                if let reply {
+                    Text(reply.agentName)
+                        .font(.badge)
+                        .foregroundStyle(palette.ink3.color)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(palette.quietFill, in: .capsule)
+                }
+                Button(action: openFullPage) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.metaIcon)
+                        .foregroundStyle(rowHovered ? palette.ink.color : palette.ink3.color)
+                        .frame(width: 20, height: 20)
+                        .background(rowHovered ? palette.quietFill : .clear, in: .circle)
+                }
+                .buttonStyle(.plain)
+                .opacity(rowHovered || highlighted ? 1 : 0)
+                .help("Open full view (Space)")
+                .accessibilityLabel("Open \(displayTitle) full view")
                 Text(model.clock.time(item.capturedAt)).font(.rowTime).foregroundStyle(palette.ink3.color)
             }
             .contentShape(.rect)
@@ -399,6 +465,7 @@ private struct ItemEntry: View {
         }
         .padding(.horizontal, Metric.rowInset)
         .padding(.vertical, 10)
+        .padding(.leading, reply != nil ? 10 : 0)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(fill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
         .contentShape(.rect)
@@ -594,8 +661,8 @@ struct AppshotFrame: View {
     }
 }
 
-/// One item, large, with its whole text, on a pane of Liquid Glass. A click outside it, Space, Esc
-/// or its close button closes it.
+/// Full-page detail view for one item alongside the live sidebar, with a Liquid Glass `(×)` close
+/// button on the top-right. Esc, Space, switching moments in the sidebar, or the close button closes it.
 struct InspectOverlay: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
@@ -603,81 +670,125 @@ struct InspectOverlay: View {
     @AccessibilityFocusState private var titleFocused: Bool
     let item: MomentItem
 
+    private var headerSubtitle: String {
+        let when = "\(model.clock.day(item.capturedAt)) · \(model.clock.time(item.capturedAt))"
+        if let provenance = item.provenance, !provenance.isEmpty {
+            return "\(provenance) · \(when)"
+        }
+        return when
+    }
+
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        ZStack {
-            Color.black.opacity(0.45)
-                .onTapGesture { model.inspect(nil) }
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 8) {
-                    ItemIcon(item: item)
-                    Text(item.title)
-                        .font(.sheetTitle)
-                        .foregroundStyle(palette.ink.color)
-                        .lineLimit(1)
-                        .accessibilityAddTraits(.isHeader)
-                        .accessibilityFocused($titleFocused)
-                    Spacer(minLength: 8)
-                    Text(model.clock.time(item.capturedAt)).font(.rowTime).foregroundStyle(palette.ink3.color)
-                    IconButton(title: "Close", symbol: "xmark", shortcut: "Esc") { model.inspect(nil) }
-                        .keyboardShortcut(.cancelAction)
-                }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if item.hasImage && !model.media.missingPictures.contains(item.id) {
-                            AppshotFrame(item: item, picture: model.inspectedPicture ?? model.pictures[item.id])
-                                .onSecondaryClick { point in
-                                    model.openCaptureMenu(item, surface: .image(inLightbox: false), at: point)
-                                }
-                        }
-                        if let error = model.inspectedError {
-                            HStack(spacing: 8) {
-                                Image(systemName: "exclamationmark.circle")
-                                    .foregroundStyle(palette.ink2.color)
-                                    .accessibilityHidden(true)
-                                Text(error)
-                                    .font(.control)
-                                    .foregroundStyle(palette.ink.color)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 8)
-                                Button("Retry") { model.inspect(item) }
-                                    .buttonStyle(PillButtonStyle(compact: true))
+        let reply = item.agentReply
+        let displayTitle = reply?.title ?? item.title
+
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
+                    ItemIcon(item: item, size: Metric.headerIcon)
+                        .padding(.top, 2)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text(displayTitle)
+                                .font(.readingTitle)
+                                .foregroundStyle(palette.ink.color)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityAddTraits(.isHeader)
+                                .accessibilityFocused($titleFocused)
+                            if let reply {
+                                Text(reply.agentName)
+                                    .font(.badge)
+                                    .foregroundStyle(palette.ink3.color)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(palette.quietFill, in: .capsule)
                             }
-                            .padding(10)
-                            .background(palette.quietFill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
                         }
-                        let displayText = model.inspectedText ?? (item.body.isEmpty ? item.title : item.body)
-                        Text(displayText)
-                            .font(item.kind == .code ? .readingCode : .readingBody)
-                            .lineSpacing(Metric.bodyLineSpacing)
-                            .foregroundStyle(palette.ink2.color)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                            .onSecondaryClick { point in
-                                model.openCaptureMenu(item, surface: .text(inLightbox: true), at: point)
-                            }
+                        Text(headerSubtitle)
+                            .font(.rowTime)
+                            .foregroundStyle(palette.ink3.color)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    LiquidGlassCircleButton(title: "Close", symbol: "xmark", shortcut: "Esc") {
+                        model.inspect(nil)
+                    }
+                    .keyboardShortcut(.cancelAction)
                 }
-                if let provenance = item.provenance {
-                    HStack(spacing: 4) {
-                        Image(systemName: item.kind == .appshot ? "macwindow" : "folder")
+
+                HStack(spacing: 6) {
+                    QuietInlineActionButton(
+                        title: "Copy context",
+                        tooltip: "Copy sanitized context brief for this capture"
+                    ) {
+                        Task { await model.copyAgentPrompt(for: item) }
+                    } icon: {
+                        Image(systemName: "doc.on.doc")
                             .font(.metaIcon)
                             .accessibilityHidden(true)
-                        Text(provenance).font(.quiet)
                     }
-                    .foregroundStyle(palette.ink3.color)
+
+                    QuietInlineActionButton(
+                        title: "Send to agent",
+                        tooltip: "Send sanitized context to an agent (⇧A)"
+                    ) {
+                        model.openSendToAgentMenu(.item(item), at: MenuAnchor.currentPointer())
+                    } icon: {
+                        AgentCompanionMark(side: 13)
+                    }
                 }
             }
-            .padding(24)
-            .frame(maxWidth: 760, maxHeight: 560)
-            .glassSurface(in: .rect(cornerRadius: Metric.cardRadius, style: .continuous), style: .floored)
-            .shadow(color: .black.opacity(scheme == .dark ? 0.42 : 0.16), radius: 28, y: 10)
-            // Esc still closes it once the text has taken the keyboard.
-            .onExitCommand { model.inspect(nil) }
-            .padding(32)
+            .padding(.horizontal, Metric.readingInset)
+            .padding(.top, 20)
+            .padding(.bottom, 16)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if item.hasImage && !model.media.missingPictures.contains(item.id) {
+                        AppshotFrame(item: item, picture: model.inspectedPicture ?? model.pictures[item.id])
+                            .onSecondaryClick { point in
+                                model.openCaptureMenu(item, surface: .image(inLightbox: false), at: point)
+                            }
+                    }
+                    if let error = model.inspectedError {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.circle")
+                                .foregroundStyle(palette.ink2.color)
+                                .accessibilityHidden(true)
+                            Text(error)
+                                .font(.control)
+                                .foregroundStyle(palette.ink.color)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Button("Retry") { model.inspect(item) }
+                                .buttonStyle(PillButtonStyle(compact: true))
+                        }
+                        .padding(10)
+                        .background(palette.quietFill, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
+                    }
+                    let displayText = model.inspectedText ?? (item.body.isEmpty ? item.title : item.body)
+                    Text(displayText)
+                        .font(item.kind == .code ? .readingCode : .readingBody)
+                        .lineSpacing(Metric.bodyLineSpacing)
+                        .foregroundStyle(palette.ink2.color)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .onSecondaryClick { point in
+                            model.openCaptureMenu(item, surface: .text(inLightbox: true), at: point)
+                        }
+                }
+                .padding(.horizontal, Metric.readingInset)
+                .padding(.bottom, Metric.readingInset)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .accessibilityAddTraits(.isModal)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(palette.canvas.color)
+        // Esc still closes it once the text has taken the keyboard.
+        .onExitCommand { model.inspect(nil) }
         .onAppear { titleFocused = true }
     }
 }
