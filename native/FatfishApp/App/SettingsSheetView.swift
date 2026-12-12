@@ -841,20 +841,65 @@ struct WindowPicturesRow: View {
 /// Opt-in calm automatic capture when switching apps or pausing on a window.
 struct WindowAutoCaptureRow: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let source: SourceStatus
 
     var body: some View {
         @Bindable var model = model
-        SettingRow(
-            name: "Auto-capture active windows",
-            detail: "Quietly capture on app switches and pauses; skips passwords and idle.",
-            symbol: "sparkles.rectangle.stack",
-            help: "Automatically capture non-excluded active windows without showing a popup",
-            indent: subIndent,
-            compact: true
-        ) {
-            Toggle("Auto-capture active windows", isOn: $model.autoCaptureEnabled)
-                .toggleStyle(SwitchToggleStyle())
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        let paused = source.isOn && model.autoCaptureEnabled && model.isAutoCapturePaused
+        let detail: String = {
+            if paused, let mins = model.autoCapturePauseRemainingMinutes {
+                return "Paused for \(mins) more minute\(mins == 1 ? "" : "s")."
+            }
+            return "Quietly capture on app switches and pauses; skips passwords and idle."
+        }()
+        VStack(alignment: .leading, spacing: 2) {
+            SettingRow(
+                name: "Auto-capture active windows",
+                detail: detail,
+                symbol: "sparkles.rectangle.stack",
+                help: "Automatically capture non-excluded active windows without showing a popup",
+                indent: subIndent,
+                compact: true
+            ) {
+                if source.isOn && model.autoCaptureEnabled {
+                    Button(paused ? "Resume" : "Pause 30m") {
+                        if paused {
+                            model.resumeAutoCapture()
+                        } else {
+                            model.pauseAutoCapture(minutes: 30)
+                        }
+                    }
+                    .buttonStyle(PillButtonStyle(compact: true))
+                    .help(paused ? "Resume passive window auto-capture" : "Pause passive window auto-capture for 30 minutes")
+                }
+                Toggle("Auto-capture active windows", isOn: $model.autoCaptureEnabled)
+                    .toggleStyle(SwitchToggleStyle())
+            }
+            ForEach(model.autoCaptureExcludedApps, id: \.self) { appName in
+                HStack(spacing: 8) {
+                    Text("Excluded: \(appName)")
+                        .font(.quiet)
+                        .foregroundStyle(palette.ink2.color)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button {
+                        model.removeAutoCaptureExclusion(appName)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.metaIcon)
+                            .foregroundStyle(palette.ink3.color)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Allow \(appName) in auto-capture again")
+                    .accessibilityLabel("Allow \(appName) in auto-capture")
+                }
+                .padding(.leading, 9 + subIndent + Metric.settingIconWidth + 10)
+                .padding(.trailing, 12)
+                .padding(.vertical, 3)
+            }
         }
         .disabled(!source.isOn)
         .opacity(source.isOn ? 1 : 0.5)
@@ -910,6 +955,26 @@ struct WatchedFoldersRow: View {
                 .padding(.leading, 9 + subIndent + Metric.settingIconWidth + 10)
                 .padding(.trailing, 12)
                 .padding(.vertical, 3)
+            }
+            if source.isOn {
+                ForEach(model.suggestedObsidianVaults) { vault in
+                    HStack(spacing: 8) {
+                        Text("Obsidian vault · \(vault.name)")
+                            .font(.quiet)
+                            .foregroundStyle(palette.ink3.color)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Button("Watch") {
+                            Task { await model.watchMarkdownFolder(vault.path) }
+                        }
+                        .buttonStyle(PillButtonStyle(compact: true))
+                        .disabled(model.isUpdatingCollectionConfig)
+                        .help("Start syncing \(vault.name) into Notes")
+                    }
+                    .padding(.leading, 9 + subIndent + Metric.settingIconWidth + 10)
+                    .padding(.trailing, 12)
+                    .padding(.vertical, 3)
+                }
             }
         }
         .disabled(!source.isOn)

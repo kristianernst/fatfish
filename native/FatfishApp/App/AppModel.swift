@@ -251,11 +251,19 @@ final class AppModel {
         didSet {
             guard !isSynthetic, autoCaptureEnabled != oldValue else { return }
             UserDefaults.standard.set(autoCaptureEnabled, forKey: Self.autoCaptureEnabledKey)
+            if !autoCaptureEnabled {
+                resumeAutoCapture(silent: true)
+            }
             reconcileAutoCaptureMonitor()
         }
     }
+    /// User-managed per-app names excluded from passive auto-capture (manual captures remain available).
+    private(set) var autoCaptureExcludedApps: [String] = []
+    /// Optional timed pause deadline for passive auto-capture (e.g. Pause 30m).
+    private(set) var autoCapturePausedUntil: Date?
     /// Watched local Markdown / Obsidian folders (`schema_meta['feed_roots']`) and opt-in extra agent adapters.
     private(set) var watchedFolders: [String] = []
+    private(set) var suggestedObsidianVaults: [ObsidianVaultSuggestion] = []
     private(set) var enabledAdapters: Set<ExtraAgentAdapter> = []
     private(set) var isUpdatingCollectionConfig = false
 
@@ -264,6 +272,7 @@ final class AppModel {
 
     private static let voiceNotesEnabledKey = "org.fatfish.voiceNotesEnabled"
     private static let autoCaptureEnabledKey = "org.fatfish.autoCaptureEnabled"
+    private static let autoCaptureExcludedAppsKey = "org.fatfish.autoCaptureExcludedApps"
     private static let sidebarWidthKey = "org.fatfish.sidebarWidth"
     private static let feederSyncInterval: Duration = .seconds(120)
     private static let manualFeederSyncCooldown: Duration = .seconds(10)
@@ -290,6 +299,7 @@ final class AppModel {
     @ObservationIgnored private var isSyncingFeeders = false
     @ObservationIgnored private var pendingSyncFeeders: [Feeder] = []
     @ObservationIgnored private var lastFeederSyncAt: ContinuousClock.Instant?
+    @ObservationIgnored private var autoCaptureResumeTask: Task<Void, Never>?
 
     init(options: LaunchOptions, updater: ReleaseUpdater = ReleaseUpdater()) {
         isSynthetic = options.synthetic
@@ -314,6 +324,9 @@ final class AppModel {
             automaticUpdateChecksEnabled = UpdatePreferencesStore.isAutomaticCheckEnabled()
             voiceNotesEnabled = UserDefaults.standard.bool(forKey: Self.voiceNotesEnabledKey)
             autoCaptureEnabled = UserDefaults.standard.bool(forKey: Self.autoCaptureEnabledKey)
+            if let savedExcluded = UserDefaults.standard.stringArray(forKey: Self.autoCaptureExcludedAppsKey) {
+                autoCaptureExcludedApps = Self.normalizedExcludedApps(savedExcluded)
+            }
             let savedSidebarWidth = UserDefaults.standard.double(forKey: Self.sidebarWidthKey)
             if savedSidebarWidth > 0 {
                 sidebarWidth = min(Metric.maxTimelineWidth, max(Metric.minTimelineWidth, CGFloat(savedSidebarWidth).rounded()))
@@ -581,6 +594,8 @@ final class AppModel {
         hudTimer?.cancel()
         toastTimer?.cancel()
         toastTimer = nil
+        autoCaptureResumeTask?.cancel()
+        autoCaptureResumeTask = nil
         forgetArmTask?.cancel()
         onboard.shutdown()
         transport?.shutdown()
@@ -759,7 +774,9 @@ final class AppModel {
                         return AutoCaptureMonitor.Context(
                             windowSourceOn: self.source(.window).isOn,
                             autoCaptureEnabled: self.autoCaptureEnabled,
-                            onboardRecording: self.onboard.flow.capture == .running
+                            onboardRecording: self.onboard.flow.capture == .running,
+                            pausedUntil: self.autoCapturePausedUntil,
+                            userExcludedApps: Set(self.autoCaptureExcludedApps)
                         )
                     },
                     onCapture: { [weak self] in
@@ -1670,12 +1687,100 @@ final class AppModel {
         await change { try await client.setWindowImages(on) }
     }
 
+    var isAutoCapturePaused: Bool {
+        guard let until = autoCapturePausedUntil else { return false }
+        return until > Date()
+    }
+
+    var autoCapturePauseRemainingMinutes: Int? {
+        guard let until = autoCapturePausedUntil else { return nil }
+        let remaining = until.timeIntervalSinceNow
+        guard remaining > 0 else { return nil }
+        return max(1, Int(ceil(remaining / 60.0)))
+    }
+
+    func pauseAutoCapture(minutes: Int = 30) {
+        let clamped = max(1, minutes)
+        let deadline = Date().addingTimeInterval(TimeInterval(clamped * 60))
+        autoCapturePausedUntil = deadline
+        autoCaptureResumeTask?.cancel()
+        autoCaptureResumeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(clamped * 60))
+            guard let self, !Task.isCancelled else { return }
+            if let current = self.autoCapturePausedUntil, current <= Date().addingTimeInterval(1) {
+                self.autoCapturePausedUntil = nil
+            }
+        }
+        showToast("Auto-capture paused for \(clamped)m")
+    }
+
+    func resumeAutoCapture(silent: Bool = false) {
+        let wasPaused = isAutoCapturePaused
+        autoCapturePausedUntil = nil
+        autoCaptureResumeTask?.cancel()
+        autoCaptureResumeTask = nil
+        if wasPaused && !silent {
+            showToast("Auto-capture resumed")
+        }
+    }
+
+    func isAppExcludedFromAutoCapture(_ appName: String) -> Bool {
+        AutoCaptureGateState.isUserExcluded(
+            bundleID: nil,
+            appName: appName,
+            excludedApps: Set(autoCaptureExcludedApps)
+        )
+    }
+
+    func toggleAutoCaptureExclusion(appName: String) {
+        let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if isAppExcludedFromAutoCapture(trimmed) {
+            autoCaptureExcludedApps.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+            persistExcludedApps()
+            showToast("Allowed \(trimmed) in auto-capture")
+        } else {
+            autoCaptureExcludedApps = Self.normalizedExcludedApps(autoCaptureExcludedApps + [trimmed])
+            persistExcludedApps()
+            showToast("Excluded \(trimmed) from auto-capture")
+        }
+    }
+
+    func removeAutoCaptureExclusion(_ appName: String) {
+        autoCaptureExcludedApps.removeAll { $0.caseInsensitiveCompare(appName) == .orderedSame }
+        persistExcludedApps()
+    }
+
+    private func persistExcludedApps() {
+        guard !isSynthetic else { return }
+        UserDefaults.standard.set(autoCaptureExcludedApps, forKey: Self.autoCaptureExcludedAppsKey)
+    }
+
+    private static func normalizedExcludedApps(_ raw: [String]) -> [String] {
+        var seen: Set<String> = []
+        var cleaned: [String] = []
+        for entry in raw {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = trimmed.lowercased()
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            cleaned.append(trimmed)
+        }
+        return cleaned.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
     func refreshCollectionConfig() async {
         guard !isNotInitialized else { return }
         let folders = (try? await client.watchedMarkdownFolders()) ?? watchedFolders
         let adapters = (try? await client.enabledAgentAdapters()) ?? enabledAdapters
         if watchedFolders != folders { watchedFolders = folders }
         if enabledAdapters != adapters { enabledAdapters = adapters }
+        if !isSynthetic {
+            let discovered = ObsidianVaultDiscovery.discoverLocalVaults()
+            let suggestions = ObsidianVaultDiscovery.unwatchedSuggestions(from: discovered, watchedFolders: folders)
+            if suggestedObsidianVaults != suggestions {
+                suggestedObsidianVaults = suggestions
+            }
+        }
     }
 
     func pickAndWatchMarkdownFolder() async {

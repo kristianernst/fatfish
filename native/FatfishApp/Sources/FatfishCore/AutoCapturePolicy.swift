@@ -97,6 +97,7 @@ public struct AutoCapturePolicy: Equatable, Sendable {
 public enum AutoCaptureSkipReason: Equatable, Sendable {
     case autoCaptureOff
     case windowSourceOff
+    case paused
     case onboardRecording
     case screenLocked
     case userIdle
@@ -131,15 +132,26 @@ public struct AutoCaptureGateState: Equatable, Sendable {
         screenLocked: Bool,
         windowSourceOn: Bool,
         autoCaptureEnabled: Bool,
-        onboardRecording: Bool
+        onboardRecording: Bool,
+        userExcludedApps: Set<String> = [],
+        pausedUntil: Date? = nil
     ) -> AutoCaptureDecision {
         guard autoCaptureEnabled else { return .skip(.autoCaptureOff) }
         guard windowSourceOn else { return .skip(.windowSourceOff) }
+        if let pausedUntil, now < pausedUntil {
+            return .skip(.paused)
+        }
         guard !onboardRecording else { return .skip(.onboardRecording) }
         guard !screenLocked else { return .skip(.screenLocked) }
         guard idleSeconds < policy.maxIdleSeconds else { return .skip(.userIdle) }
 
-        if WindowExclusion.isExcludedApp(bundleID: candidate.bundleID, appName: candidate.appName) {
+        if WindowExclusion.isExcludedApp(bundleID: candidate.bundleID, appName: candidate.appName)
+            || Self.isUserExcluded(
+                bundleID: candidate.bundleID,
+                appName: candidate.appName,
+                excludedApps: userExcludedApps
+            )
+        {
             return .skip(.excludedApp)
         }
         if let titleReason = WindowExclusion.checkWindowTitle(
@@ -189,6 +201,117 @@ public struct AutoCaptureGateState: Equatable, Sendable {
         lastCapturedAt = nil
         lastRefusedKey = nil
         lastRefusedAt = nil
+    }
+
+    public static func isUserExcluded(
+        bundleID: String?,
+        appName: String,
+        excludedApps: Set<String>
+    ) -> Bool {
+        guard !excludedApps.isEmpty else { return false }
+        let normalized = Set(
+            excludedApps
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        guard !normalized.isEmpty else { return false }
+        let nameKey = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !nameKey.isEmpty, normalized.contains(nameKey) {
+            return true
+        }
+        if let bundleKey = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !bundleKey.isEmpty,
+            normalized.contains(bundleKey)
+        {
+            return true
+        }
+        return false
+    }
+}
+
+/// One local Obsidian vault discovered from Obsidian's metadata file for strictly opt-in watching.
+public struct ObsidianVaultSuggestion: Equatable, Hashable, Identifiable, Sendable {
+    public let path: String
+    public let name: String
+
+    public var id: String { path }
+
+    public init(path: String, name: String) {
+        self.path = path
+        self.name = name
+    }
+}
+
+/// Pure, read-only parser for Obsidian's `obsidian.json` vault registry.
+/// Never reads markdown files inside any vault and never auto-watches anything.
+public enum ObsidianVaultDiscovery {
+    private static let maxConfigBytes = 1024 * 1024
+
+    public static func defaultConfigURL() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/obsidian/obsidian.json")
+    }
+
+    public static func parseVaults(from data: Data) -> [ObsidianVaultSuggestion] {
+        guard data.count <= maxConfigBytes,
+            let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+            let vaults = root["vaults"] as? [String: Any]
+        else { return [] }
+
+        var seen: Set<String> = []
+        var result: [ObsidianVaultSuggestion] = []
+        for entry in vaults.values {
+            guard let dict = entry as? [String: Any],
+                let rawPath = dict["path"] as? String
+            else { continue }
+            let cleanPath = normalizePath(rawPath)
+            guard FatfishClient.isSafeAbsolutePath(cleanPath), seen.insert(cleanPath).inserted else {
+                continue
+            }
+            let name = URL(fileURLWithPath: cleanPath).lastPathComponent
+            guard !name.isEmpty, name != "/" else { continue }
+            result.append(ObsidianVaultSuggestion(path: cleanPath, name: name))
+        }
+        return result.sorted { lhs, rhs in
+            let order = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            if order != .orderedSame { return order == .orderedAscending }
+            return lhs.path < rhs.path
+        }
+    }
+
+    public static func unwatchedSuggestions(
+        from vaults: [ObsidianVaultSuggestion],
+        watchedFolders: [String]
+    ) -> [ObsidianVaultSuggestion] {
+        let watched = Set(watchedFolders.map(normalizePath))
+        return vaults.filter { !watched.contains(normalizePath($0.path)) }
+    }
+
+    /// Reads local Obsidian vault registry metadata only (never touches vault contents) and returns
+    /// existing non-symlink directories suitable for one-click opt-in watching.
+    public static func discoverLocalVaults(configURL: URL = defaultConfigURL()) -> [ObsidianVaultSuggestion] {
+        guard let values = try? configURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+            values.isRegularFile == true,
+            values.isSymbolicLink != true,
+            (values.fileSize ?? 0) <= maxConfigBytes,
+            let data = try? Data(contentsOf: configURL, options: .mappedIfSafe)
+        else { return [] }
+
+        return parseVaults(from: data).filter { suggestion in
+            let url = URL(fileURLWithPath: suggestion.path)
+            guard let meta = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else {
+                return false
+            }
+            return meta.isDirectory == true && meta.isSymbolicLink != true
+        }
+    }
+
+    private static func normalizePath(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed
     }
 }
 

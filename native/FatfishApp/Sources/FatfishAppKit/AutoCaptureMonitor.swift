@@ -18,11 +18,21 @@ public final class AutoCaptureMonitor {
         public let windowSourceOn: Bool
         public let autoCaptureEnabled: Bool
         public let onboardRecording: Bool
+        public let pausedUntil: Date?
+        public let userExcludedApps: Set<String>
 
-        public init(windowSourceOn: Bool, autoCaptureEnabled: Bool, onboardRecording: Bool) {
+        public init(
+            windowSourceOn: Bool,
+            autoCaptureEnabled: Bool,
+            onboardRecording: Bool,
+            pausedUntil: Date? = nil,
+            userExcludedApps: Set<String> = []
+        ) {
             self.windowSourceOn = windowSourceOn
             self.autoCaptureEnabled = autoCaptureEnabled
             self.onboardRecording = onboardRecording
+            self.pausedUntil = pausedUntil
+            self.userExcludedApps = userExcludedApps
         }
     }
 
@@ -166,6 +176,9 @@ public final class AutoCaptureMonitor {
         guard isRunning, !isScreenLocked, !isDisplayAsleep else { return }
         let context = readContext()
         guard context.autoCaptureEnabled, context.windowSourceOn, !context.onboardRecording else { return }
+        if let pausedUntil = context.pausedUntil, Date() < pausedUntil {
+            return
+        }
 
         guard let candidate = await WindowCaptureBridge.peekFrontWindowCandidate() else { return }
         let idle = Self.systemIdleSeconds()
@@ -177,7 +190,9 @@ public final class AutoCaptureMonitor {
             screenLocked: isScreenLocked || isDisplayAsleep,
             windowSourceOn: context.windowSourceOn,
             autoCaptureEnabled: context.autoCaptureEnabled,
-            onboardRecording: context.onboardRecording
+            onboardRecording: context.onboardRecording,
+            userExcludedApps: context.userExcludedApps,
+            pausedUntil: context.pausedUntil
         )
         guard decision == .capture else { return }
 
