@@ -4307,3 +4307,100 @@ fn mcp_stdio_and_cli_sanitize_end_to_end() {
     let status = child.wait().unwrap();
     assert!(status.success(), "fatfish mcp exited with {status:?}");
 }
+
+#[test]
+fn feed_sync_lists_and_runs_gemini_and_opencode_adapters() {
+    let home = Home::new("adapters");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    assert_eq!(
+        home.raw(&["source", "enable", "transcripts"], "", false)
+            .code,
+        0
+    );
+
+    // Default: no extra adapters enabled, all three available.
+    let initial = home.raw(&["feed-sync", "--list-adapters", "--json"], "", false);
+    assert_eq!(initial.code, 0, "{initial:?}");
+    let init_json = initial.json();
+    assert_eq!(init_json[0]["adapters"], serde_json::json!([]));
+    assert_eq!(
+        init_json[0]["available"],
+        serde_json::json!(["aider", "gemini", "opencode"])
+    );
+
+    // Seed synthetic Gemini CLI + OpenCode sessions under temp HOME (never touching host HOME).
+    let now = time::OffsetDateTime::now_utc();
+    let ts_iso = now
+        .checked_sub(time::Duration::minutes(10))
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let ts_ms = (now.unix_timestamp() - 300) * 1000;
+
+    let gemini_chats = home.0.join(".gemini/tmp/proj1/chats");
+    fs::create_dir_all(&gemini_chats).unwrap();
+    fs::write(
+        gemini_chats.join("session-demo.json"),
+        format!(
+            r#"{{"sessionId":"g-sess","startTime":"{ts_iso}","messages":[{{"id":"u1","timestamp":"{ts_iso}","type":"user","content":"Check gemini adapter ingest"}},{{"id":"a1","timestamp":"{ts_iso}","type":"gemini","content":"Gemini adapter captured cleanly."}}]}}"#
+        ),
+    )
+    .unwrap();
+
+    let oc_msg = home
+        .0
+        .join(".local/share/opencode/storage/message/ses_demo");
+    let oc_part = home.0.join(".local/share/opencode/storage/part/msg_u1");
+    fs::create_dir_all(&oc_msg).unwrap();
+    fs::create_dir_all(&oc_part).unwrap();
+    fs::write(
+        oc_msg.join("msg_u1.json"),
+        format!(
+            r#"{{"id":"msg_u1","sessionID":"ses_demo","role":"user","time":{{"created":{ts_ms}}},"directory":"/tmp/demo-repo"}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        oc_part.join("prt_01.json"),
+        r#"{"type":"text","text":"Check opencode adapter ingest"}"#,
+    )
+    .unwrap();
+
+    // Without opting in, neither adapter stores anything.
+    let before = home.raw(&["feed-sync", "--json"], "", false);
+    assert_eq!(before.code, 0, "{before:?}");
+    assert_eq!(before.json()[0]["stored"], 0);
+
+    // Opt in to both gemini and opencode, then verify sync stores all 3 items.
+    let synced = home.raw(
+        &[
+            "feed-sync",
+            "--enable-adapter",
+            "gemini",
+            "--enable-adapter",
+            "opencode",
+            "--json",
+        ],
+        "",
+        false,
+    );
+    assert_eq!(synced.code, 0, "{synced:?}");
+    assert_eq!(synced.json()[0]["stored"], 3, "{}", synced.out);
+
+    let listed = home.raw(&["feed-sync", "--list-adapters", "--json"], "", false);
+    assert_eq!(listed.code, 0, "{listed:?}");
+    assert_eq!(
+        listed.json()[0]["adapters"],
+        serde_json::json!(["gemini", "opencode"])
+    );
+
+    let recent = home.raw(&["recent", "--feeder", "transcript", "--json"], "", false);
+    assert_eq!(recent.code, 0, "{recent:?}");
+    assert!(recent.out.contains("Check gemini adapter ingest"));
+    assert!(
+        recent
+            .out
+            .contains("Gemini: Gemini adapter captured cleanly.")
+    );
+    assert!(recent.out.contains("Check opencode adapter ingest"));
+}

@@ -426,15 +426,16 @@ Example
 const FEED_SYNC: &str = "\
 Usage: fatfish feed-sync [--no-cache] [--budget-ms N]
        [--enable-adapter NAME]
-       [--disable-adapter NAME] [--json]
+       [--disable-adapter NAME] [--list-adapters]
+       [--json]
 
 Sync all enabled local file sources (shell, Claude,
 Codex, Cursor and watched Markdown folders) in one
 resumable pass using the HMAC stat cache. Unchanged
 files do zero writer opens.
 
-Extra agent adapters (such as aider) are off by
-default until opted in with --enable-adapter.
+Extra agent adapters (aider, gemini, opencode) are off
+by default until opted in with --enable-adapter.
 
 Options
   --no-cache              Ignore feed-stat.v1 cache
@@ -442,6 +443,7 @@ Options
                           (default 250)
   --enable-adapter NAME   Enable an opt-in adapter
   --disable-adapter NAME  Disable an opt-in adapter
+  --list-adapters         List enabled opt-in adapters
   --json                  Print JSON on a terminal too
 
 Example

@@ -8,8 +8,10 @@ mod cache;
 mod claude;
 mod codex;
 mod cursor;
+mod gemini;
 mod jsonl;
 mod markdown;
+mod opencode;
 mod shell;
 pub(crate) mod sync;
 

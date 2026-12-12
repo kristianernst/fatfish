@@ -95,6 +95,8 @@ public actor SyntheticBackend: FatfishBackend {
     private var hits = SyntheticFatfishData.hits
     private var sources = SyntheticFatfishData.status.sources
     private var globalGitHookState: GitHookState = .installed
+    private var watchedFolders: [String] = []
+    private var enabledAdapters: Set<String> = []
     private var stored = 0
 
     public init(globalGitHookState: GitHookState = .installed) {
@@ -173,6 +175,10 @@ public actor SyntheticBackend: FatfishBackend {
             return syncFeeder(.cursor)
         case "feed-git":
             return feedGit(options)
+        case "feed-markdown":
+            return feedMarkdown(options)
+        case "feed-sync":
+            return feedSync(options)
         default:
             return Self.refusal("usage")
         }
@@ -530,6 +536,49 @@ public actor SyntheticBackend: FatfishBackend {
         }
     }
 
+    private func feedMarkdown(_ options: Options) -> Data {
+        if options.has("--list") {
+            return Self.line(["v": 1, "ok": true, "roots": watchedFolders])
+        }
+        guard let dir = options.words.first, !dir.isEmpty else {
+            return Self.refusal("usage")
+        }
+        if options.has("--unwatch") {
+            let before = watchedFolders.count
+            watchedFolders.removeAll { $0 == dir }
+            return Self.line(["v": 1, "ok": true, "root": dir, "watched": false, "changed": watchedFolders.count != before])
+        }
+        if options.has("--watch") {
+            if !watchedFolders.contains(dir) {
+                watchedFolders.append(dir)
+                watchedFolders.sort()
+            }
+            return Self.line(["v": 1, "line": 1, "status": "ok", "id": "md-watch"])
+        }
+        return Self.line(["v": 1, "ok": true])
+    }
+
+    private func feedSync(_ options: Options) -> Data {
+        if options.has("--list-adapters") {
+            return Self.line([
+                "v": 1,
+                "ok": true,
+                "adapters": Array(enabledAdapters).sorted(),
+                "available": ExtraAgentAdapter.allCases.map(\.rawValue),
+            ])
+        }
+        for name in options.all("--enable-adapter") {
+            enabledAdapters.insert(name)
+        }
+        for name in options.all("--disable-adapter") {
+            enabledAdapters.remove(name)
+        }
+        return Self.line([
+            "v": 1, "ok": true, "stored": 0, "duplicates": 0, "tombstoned": 0,
+            "skipped_secrets": 0, "rejected": 0, "complete": true, "dirty_files": 0, "scanned_files": 0,
+        ])
+    }
+
     private func forget(_ options: Options) -> Result<[String: Any], Refusal> {
         let going: [Hit]
         if let id = options.one("--id") {
@@ -595,7 +644,9 @@ extension Hit {
 
 /// The arguments after the command, read as the CLI reads them.
 private struct Options {
-    private static let valued: Set<String> = ["--limit", "--snippet-bytes", "--feeder", "--id"]
+    private static let valued: Set<String> = [
+        "--limit", "--snippet-bytes", "--feeder", "--id", "--enable-adapter", "--disable-adapter",
+    ]
     private var values: [(String, String)] = []
     private var flags: Set<String> = []
     private(set) var words: [String] = []

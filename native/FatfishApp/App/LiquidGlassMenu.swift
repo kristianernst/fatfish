@@ -1606,6 +1606,9 @@ struct SourcesDropdownPanel: View {
                         .padding(.bottom, 2)
                     ForEach(workspace, id: \.self) { feeder in
                         SourceQuickToggleRow(source: model.source(feeder))
+                        if feeder == .window {
+                            AutoCaptureQuickToggleRow(windowSource: model.source(.window))
+                        }
                     }
                 }
                 if !agents.isEmpty {
@@ -1708,6 +1711,52 @@ private struct SourceQuickToggleRow: View {
         .background(hovered ? palette.hoverFill : .clear, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
         .contentShape(.rect)
         .onHover { hovered = $0 }
+    }
+}
+
+private struct AutoCaptureQuickToggleRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let windowSource: SourceStatus
+    @State private var hovered = false
+
+    var body: some View {
+        @Bindable var model = model
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        let active = windowSource.isOn && model.autoCaptureEnabled
+        HStack(spacing: 9) {
+            Image(systemName: "sparkles.rectangle.stack")
+                .font(.metaIcon)
+                .foregroundStyle(active ? palette.ink.color : palette.ink3.color)
+                .frame(width: Metric.icon, height: Metric.icon)
+                .accessibilityHidden(true)
+            Text("Auto-capture")
+                .font(.menuItem)
+                .foregroundStyle(palette.ink2.color)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            HStack(spacing: 5) {
+                if active {
+                    StatusDot(color: palette.live)
+                }
+                Text(active ? "On" : "Off")
+                    .font(.quiet)
+                    .foregroundStyle(palette.ink3.color)
+                    .lineLimit(1)
+            }
+            Toggle("Auto-capture active windows", isOn: $model.autoCaptureEnabled)
+                .toggleStyle(SwitchToggleStyle())
+        }
+        .padding(.leading, 22)
+        .padding(.trailing, 8)
+        .frame(height: Metric.menuRowHeight)
+        .background(hovered ? palette.hoverFill : .clear, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
+        .contentShape(.rect)
+        .onHover { hovered = $0 }
+        .disabled(!windowSource.isOn)
+        .opacity(windowSource.isOn ? 1 : 0.45)
+        .help("Quietly capture active windows on app switch or pause")
     }
 }
 

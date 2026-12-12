@@ -58,9 +58,15 @@ struct SettingsSheetView: View {
             model.clearNotice()
             tabsFocused = true
             showKeyboardFocusRing = false
+            if model.settingsTab == .sources {
+                Task { await model.refreshCollectionConfig() }
+            }
         }
-        .onChange(of: model.settingsTab) { _, _ in
+        .onChange(of: model.settingsTab) { _, tab in
             model.clearNotice()
+            if tab == .sources {
+                Task { await model.refreshCollectionConfig() }
+            }
         }
         .onDisappear {
             model.cancelForget()
@@ -246,17 +252,19 @@ struct SourcesGroup: View {
             GroupedCard(spacing: 2) {
                 ForEach(Self.workspaceFeeders, id: \.self) { feeder in
                     if feeder == .note {
-                        VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 4) {
                             SourceRow(source: model.source(feeder))
                             NoteVoiceDictationRow()
+                            WatchedFoldersRow(source: model.source(.note))
                         }
-                        .padding(.bottom, 2)
+                        .padding(.bottom, 4)
                     } else if feeder == .window {
-                        VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 4) {
                             SourceRow(source: model.source(feeder))
                             WindowPicturesRow(source: model.source(.window))
+                            WindowAutoCaptureRow(source: model.source(.window))
                         }
-                        .padding(.bottom, 2)
+                        .padding(.bottom, 4)
                     } else {
                         SourceRow(source: model.source(feeder))
                     }
@@ -269,6 +277,9 @@ struct SourcesGroup: View {
                 GroupedCard(spacing: 2) {
                     ForEach(agentFeeders, id: \.self) { feeder in
                         SourceRow(source: model.source(feeder))
+                    }
+                    ForEach(ExtraAgentAdapter.allCases) { adapter in
+                        ExtraAgentAdapterRow(adapter: adapter)
                     }
                 }
             }
@@ -744,6 +755,113 @@ struct WindowPicturesRow: View {
         }
         .disabled(!source.isOn)
         .opacity(source.isOn ? 1 : 0.5)
+    }
+}
+
+/// Opt-in calm automatic capture when switching apps or pausing on a window.
+struct WindowAutoCaptureRow: View {
+    @Environment(AppModel.self) private var model
+    let source: SourceStatus
+
+    var body: some View {
+        @Bindable var model = model
+        SettingRow(
+            name: "Auto-capture active windows",
+            detail: "Quietly capture on app switches and pauses; skips passwords and idle.",
+            symbol: "sparkles.rectangle.stack",
+            help: "Automatically capture non-excluded active windows without showing a popup",
+            indent: subIndent,
+            compact: true
+        ) {
+            Toggle("Auto-capture active windows", isOn: $model.autoCaptureEnabled)
+                .toggleStyle(SwitchToggleStyle())
+        }
+        .disabled(!source.isOn)
+        .opacity(source.isOn ? 1 : 0.5)
+    }
+}
+
+/// Watched local Markdown / Obsidian folders synced into Notes on explicit opt-in.
+struct WatchedFoldersRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let source: SourceStatus
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        VStack(alignment: .leading, spacing: 2) {
+            SettingRow(
+                name: "Watched folders",
+                detail: model.watchedFolders.isEmpty
+                    ? "Sync Obsidian vaults or local Markdown docs as notes."
+                    : "\(model.watchedFolders.count) local folder\(model.watchedFolders.count == 1 ? "" : "s") synced",
+                symbol: "folder",
+                help: "Choose local Markdown folders to keep synced into your notes",
+                indent: subIndent,
+                compact: true
+            ) {
+                Button("Add folder…") {
+                    Task { await model.pickAndWatchMarkdownFolder() }
+                }
+                .buttonStyle(PillButtonStyle(compact: true))
+                .disabled(!source.isOn || model.isUpdatingCollectionConfig)
+            }
+            ForEach(model.watchedFolders, id: \.self) { folder in
+                HStack(spacing: 8) {
+                    Text(PermissionProbe.displayPath(for: URL(fileURLWithPath: folder)))
+                        .font(.quiet)
+                        .foregroundStyle(palette.ink2.color)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    Button {
+                        Task { await model.unwatchMarkdownFolder(folder) }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.metaIcon)
+                            .foregroundStyle(palette.ink3.color)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Stop watching folder")
+                    .accessibilityLabel("Stop watching \(folder)")
+                    .disabled(model.isUpdatingCollectionConfig)
+                }
+                .padding(.leading, 9 + subIndent + Metric.settingIconWidth + 10)
+                .padding(.trailing, 12)
+                .padding(.vertical, 3)
+            }
+        }
+        .disabled(!source.isOn)
+        .opacity(source.isOn ? 1 : 0.5)
+    }
+}
+
+/// Opt-in extra coding-agent adapters (Gemini CLI, OpenCode, Aider) routed through local sync.
+struct ExtraAgentAdapterRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let adapter: ExtraAgentAdapter
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        let isOn = model.enabledAdapters.contains(adapter) && model.source(.transcript).isOn
+        SettingRow(
+            name: adapter.label,
+            glyph: adapter.glyph,
+            help: adapter.summary
+        ) {
+            if isOn {
+                Text("On").font(.quiet).foregroundStyle(palette.ink3.color)
+            }
+            Toggle(adapter.label, isOn: Binding(
+                get: { isOn },
+                set: { on in Task { await model.setAgentAdapter(adapter, on: on) } }
+            ))
+            .toggleStyle(SwitchToggleStyle())
+            .disabled(model.isUpdatingCollectionConfig)
+        }
     }
 }
 

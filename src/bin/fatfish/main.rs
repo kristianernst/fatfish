@@ -91,6 +91,7 @@ fn options(command: &str) -> &'static [&'static str] {
             "--budget-ms",
             "--enable-adapter",
             "--disable-adapter",
+            "--list-adapters",
         ],
         "capture" => &["--dry-run", "--image"],
         "capture-window" => &["--dry-run", "--grab"],

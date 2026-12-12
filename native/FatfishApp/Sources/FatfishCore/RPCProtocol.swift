@@ -650,6 +650,14 @@ struct ForgetPreviewReply: Decodable {
     }
 }
 
+struct WatchedFoldersReply: Decodable {
+    let roots: [String]
+}
+
+struct AgentAdaptersReply: Decodable {
+    let adapters: [String]
+}
+
 extension CaptureOutcome {
     /// `app` is the window's app. A duplicate is already in the journal, so it is saved too.
     init(reply: StoreReply, app: String) {
