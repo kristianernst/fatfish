@@ -4707,6 +4707,30 @@ fn extra_agent_files_require_individual_consent_and_only_ingest_visible_turns() 
     ]);
     assert_eq!(rest["stored"], 16, "{rest}");
     assert_eq!(sync(&[])["stored"], 0);
+    assert_eq!(
+        home.raw(&["source", "pause", "transcripts"], "", false)
+            .code,
+        0
+    );
+    write(
+        ".pi/agent/sessions/project/new.jsonl",
+        r#"{"type":"message","timestamp":STAMP,"message":{"role":"user","content":"new after pause"}}"#,
+    );
+    let paused = sync(&[]);
+    assert_eq!(paused["scanned_files"], 0, "{paused}");
+    let disabled = home.raw(
+        &["feed-sync", "--disable-adapter", "pi", "--json"],
+        "",
+        false,
+    );
+    assert_eq!(disabled.code, 0, "{disabled:?}");
+    assert_eq!(
+        home.raw(&["source", "resume", "transcripts"], "", false)
+            .code,
+        0
+    );
+    assert_eq!(sync(&[])["stored"], 0);
+    assert_eq!(sync(&["pi"])["stored"], 1);
     let recent = home.raw(
         &[
             "recent",

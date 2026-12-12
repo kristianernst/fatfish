@@ -75,6 +75,21 @@ Every source is **default-deny** (`off` until enabled with `fatfish source enabl
 | **Cursor CLI** | `fatfish source enable cursor` | `fatfish feed-cursor` / `fatfish feed-sync` *(auto-synced in `fatfish.app`)* | User prompts inside `<user_query>` in `~/.cursor/projects` transcripts (`subagents/` excluded) |
 | **Window** | `fatfish source enable window` *(add `--images` / **Pictures** for redacted Appshots)* | **macOS:** **Left ⌥ + Right ⌥** *(customizable in Settings → Shortcuts)* or menu bar · **Linux:** `fatfish capture-window` (`--grab` on X11) | Front-window title, URL, and up to 30 KB of text with per-app rules, password suppression, on-device Vision OCR (pixels dropped fail-closed if OCR fails or sees a secret), and optional `ScreenCaptureKit` redacted snapshots (512 MiB ring cap) |
 
+### Optional file imports
+
+**Settings → Sources → Additional agents** uses the Claude Code transcript source. Turning that source on also collects Claude Code history. Each extra adapter starts off. Pausing transcripts stops all of them. Use `fatfish feed-sync --list-adapters --json` to see available and enabled IDs, and `--enable-adapter <id>` or `--disable-adapter <id>` to change one.
+
+| Adapter IDs | Local files read |
+|---|---|
+| `cline`, `roo`, `kilo` | Each extension’s own task `ui_messages.json` in VS Code, Insiders, VSCodium, Cursor and Windsurf |
+| `copilot` | Workspace `chatSessions/*.json` in those editors. This includes other participants in VS Code Chat. JSONL edit logs are unsupported. |
+| `amp`, `continue` | Amp `threads/T-*.json` and Continue `sessions/*.json` |
+| `pi`, `droid`, `goose` | Pi and Factory session JSONL files and legacy Goose JSONL logs. SQLite sessions are unsupported. |
+
+These adapters keep user text and plain-text replies. JSON documents are limited to 8 MiB, JSONL records to 8 MiB each. For undated JSON turns, sync uses the session creation time or file modification time.
+
+For PowerShell (`*_history.txt`), Nushell (`history.txt`), tcsh (`.history`) and ash (`.ash_history`), pass the file to `fatfish feed-shell <file>`. These paths are not added to automatic discovery. In Notes, **Find Markdown folders in Documents** checks for folders named Bear, Craft, iA Writer, Logseq, Notion and Zettlr. Only **Watch** starts syncing Markdown files. Native app databases are never imported by this action.
+
 ## Privacy & security
 
 - **Encrypted at rest (SQLCipher 4.19.0):** All text, FTS indexes, vectors, visual `tiled_dhash` fingerprints, and snapshots live in an AES-256 encrypted journal keyed by 32 random bytes in `~/.config/fatfish/agents.key` (`0600` in a `0700` folder, Time Machine excluded on macOS). fatfish refuses loose key permissions rather than modifying them silently.

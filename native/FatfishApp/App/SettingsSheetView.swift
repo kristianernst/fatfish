@@ -285,6 +285,11 @@ struct SourcesGroup: View {
                         SourceRow(source: model.source(feeder))
                     }
                     DisclosureGroup("Additional agents") {
+                        if !model.source(.transcript).isOn {
+                            Text("These agents share the Claude Code source. Turning it on also collects Claude Code history.")
+                                .font(.quiet)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         ForEach(ExtraAgentAdapter.allCases) { adapter in
                             ExtraAgentAdapterRow(adapter: adapter)
                         }
@@ -1042,21 +1047,22 @@ struct ExtraAgentAdapterRow: View {
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        let isOn = model.enabledAdapters.contains(adapter) && model.source(.transcript).isOn
+        let isOn = model.enabledAdapters.contains(adapter)
         SettingRow(
             name: adapter.label,
             glyph: adapter.glyph,
             help: adapter.summary
         ) {
             if isOn {
-                Text("On").font(.quiet).foregroundStyle(palette.ink3.color)
+                Text(model.source(.transcript).isOn ? "On" : "Inactive")
+                    .font(.quiet).foregroundStyle(palette.ink3.color)
             }
             Toggle(adapter.label, isOn: Binding(
                 get: { isOn },
                 set: { on in Task { await model.setAgentAdapter(adapter, on: on) } }
             ))
             .toggleStyle(SwitchToggleStyle())
-            .disabled(model.isUpdatingCollectionConfig)
+            .disabled(model.isUpdatingCollectionConfig || (!isOn && !model.source(.transcript).isOn))
         }
     }
 }

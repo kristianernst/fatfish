@@ -297,6 +297,10 @@ fn explicit_history(bytes: &[u8], name: &str) -> Option<Vec<Command>> {
     if input.contains('\0') {
         return Some(Vec::new());
     }
+    // A generic HISTFILE named .history may also be bash or zsh.
+    if name == "history" && !input.lines().any(|line| line.starts_with("#+")) {
+        return None;
+    }
     let mut commands = Vec::new();
     let mut pending = String::new();
     let mut at = None;
