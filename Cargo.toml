@@ -41,7 +41,7 @@ openssl-sys = { version = "=0.9.117", features = ["vendored"] }
 # openssl-sys's vendored feature — not TLS. Constrains the transitive
 # build-dep openssl-sys pulls in; keep features = ["legacy"] to match it.
 [target.'cfg(not(target_os = "macos"))'.build-dependencies]
-openssl-src = { version = "~300.5", features = ["legacy"] }
+openssl-src = { version = "~400.1", features = ["legacy"] }
 
 # Tests only, so a copy edit in the walker cannot drop the capture-window notice.
 # The fatfish binary does not link this crate.
