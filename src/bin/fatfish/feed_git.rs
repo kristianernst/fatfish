@@ -6,24 +6,39 @@
 //! again and only the missing shas are stored. A cursor file would sit outside
 //! the encrypted journal and would skip a commit after `forget`.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
 use fatfish::clock::MonotonicClock;
-use fatfish::engine::{Engine, Paths, Reader, Reads, State};
+use fatfish::engine::{Engine, Hold, Paths, Reader, Reads, State, Status};
 use fatfish::ids::Feeder;
 
 use super::{Cli, Error, Fail};
 
 const BATCH: usize = 500;
 const CHUNK: usize = 100;
+const MAX_SCAN_DEPTH: usize = 2;
+const MAX_SCAN_REPOS: usize = 64;
+const SCAN_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "build",
+    "dist",
+    "DerivedData",
+    "Library",
+    "Applications",
+    "venv",
+    "__pycache__",
+    "Pods",
+];
 const MARKER: &str = "fatfish-feed-git-hook";
 const GAP_BUSY: &str =
     "Gap not recorded: the journal is busy. fatfish status won't show this failure.";
@@ -361,10 +376,123 @@ fn hooks_dir(repo: &Path) -> Result<PathBuf, u8> {
     Ok(PathBuf::from(text_line(&out.stdout)))
 }
 
+#[derive(Default)]
+struct ScanCounts {
+    repos: usize,
+    stored: usize,
+    duplicates: usize,
+    rejected: usize,
+    refusal: Option<Hold>,
+}
+
+fn discover_git_repos(
+    roots: &[PathBuf],
+    max_depth: usize,
+    max_repos: usize,
+) -> Result<Vec<PathBuf>, String> {
+    let mut seen = BTreeSet::new();
+    let mut found = Vec::new();
+    for root in roots {
+        let meta = fs::symlink_metadata(root)
+            .map_err(|_| format!("feed-git --scan: {} not found", root.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("feed-git --scan: {} is a symlink", root.display()));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "feed-git --scan: {} is not a directory",
+                root.display()
+            ));
+        }
+        walk_git_repos(root, 0, max_depth, max_repos, &mut seen, &mut found);
+    }
+    Ok(found)
+}
+
+fn walk_git_repos(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    max_repos: usize,
+    seen: &mut BTreeSet<PathBuf>,
+    found: &mut Vec<PathBuf>,
+) {
+    if found.len() >= max_repos {
+        return;
+    }
+    if fs::symlink_metadata(dir.join(".git")).is_ok() {
+        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if seen.insert(canonical.clone()) {
+            found.push(canonical);
+        }
+        return;
+    }
+    if depth >= max_depth {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    children.sort();
+    for child in children {
+        if found.len() >= max_repos {
+            return;
+        }
+        let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || SCAN_SKIP_DIRS.contains(&name) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&child) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        walk_git_repos(&child, depth + 1, max_depth, max_repos, seen, found);
+    }
+}
+
+fn repo_has_head(repo: &Path) -> bool {
+    let status = git_cmd()
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    matches!(status, Ok(s) if s.success())
+}
+
 impl Cli {
     pub(super) fn feed_git(&self, wait: Duration) -> Result<u8, Fail> {
         arm_signals();
         let words = &self.args.words;
+        if self.args.has("--scan") {
+            if words.first().is_some_and(|word| word == "hook")
+                || self.args.has("--chain")
+                || self.args.has("--global")
+            {
+                return Err(Fail::Usage(
+                    "--scan cannot be combined with hook, --chain or --global. \
+                     See fatfish feed-git --help"
+                        .into(),
+                ));
+            }
+            if words.is_empty() {
+                return Err(Fail::Usage(
+                    "feed-git --scan needs at least one folder path. \
+                     See fatfish feed-git --help"
+                        .into(),
+                ));
+            }
+            return self.scan_repos(words, wait);
+        }
         if words.first().is_some_and(|word| word == "hook") {
             return self.hook(&words[1..]);
         }
@@ -390,6 +518,192 @@ impl Cli {
             }
         }
         Ok(code)
+    }
+
+    fn scan_repos(&self, words: &[String], wait: Duration) -> Result<u8, Fail> {
+        let roots: Vec<PathBuf> = words.iter().map(PathBuf::from).collect();
+        let repos =
+            discover_git_repos(&roots, MAX_SCAN_DEPTH, MAX_SCAN_REPOS).map_err(Fail::Usage)?;
+        let mut counts = ScanCounts::default();
+        for repo in &repos {
+            if !repo_has_head(repo) {
+                continue;
+            }
+            counts.repos += 1;
+            if let Some(exit) = self.feed_repo_for_scan(repo, wait, &mut counts)? {
+                return Ok(exit);
+            }
+            if counts.refusal.is_some() && counts.stored == 0 && counts.duplicates == 0 {
+                break;
+            }
+        }
+        if let Some(hold) = counts.refusal
+            && counts.stored == 0
+            && counts.duplicates == 0
+        {
+            return Err(Fail::Engine(Error::of(super::hold_code(hold))));
+        }
+        self.note_stored(counts.stored);
+        if self.json {
+            super::emit(super::Ordered(&[
+                ("v", serde_json::json!(1)),
+                ("ok", serde_json::json!(true)),
+                ("repos", serde_json::json!(counts.repos)),
+                ("stored", serde_json::json!(counts.stored)),
+                ("duplicates", serde_json::json!(counts.duplicates)),
+                ("rejected", serde_json::json!(counts.rejected)),
+            ]))?;
+        } else {
+            let repo_word = if counts.repos == 1 { "repo" } else { "repos" };
+            let dup_word = if counts.duplicates == 1 {
+                "duplicate"
+            } else {
+                "duplicates"
+            };
+            super::say(&format!(
+                "Scanned {} {repo_word}. Stored {}, {} {dup_word}, {} rejected.",
+                counts.repos, counts.stored, counts.duplicates, counts.rejected
+            ))?;
+        }
+        Ok(if counts.rejected > 0 { 1 } else { 0 })
+    }
+
+    fn feed_repo_for_scan(
+        &self,
+        repo: &Path,
+        wait: Duration,
+        counts: &mut ScanCounts,
+    ) -> Result<Option<u8>, Fail> {
+        let top = run_git(repo, &["rev-parse", "--show-toplevel"]);
+        if top.code != 0 {
+            return Ok(None);
+        }
+        let locator = locator_name(&text_line(&top.stdout));
+        let listed = run_git(
+            repo,
+            &[
+                "rev-list",
+                "--count",
+                "--no-merges",
+                "--since=30.days.ago",
+                "HEAD",
+            ],
+        );
+        if listed.code != 0 {
+            return Ok(None);
+        }
+        let Ok(total) = text_line(&listed.stdout).parse::<usize>() else {
+            return Ok(None);
+        };
+        if total == 0 {
+            return Ok(None);
+        }
+        let mut left = total;
+        while left > 0 {
+            let skip = left.saturating_sub(BATCH);
+            let max = left - skip;
+            let skip_arg = format!("--skip={skip}");
+            let max_arg = format!("--max-count={max}");
+            let log = run_git(
+                repo,
+                &[
+                    "-c",
+                    "log.showSignature=false",
+                    "log",
+                    "-z",
+                    "--no-merges",
+                    "--since=30.days.ago",
+                    "--reverse",
+                    &skip_arg,
+                    &max_arg,
+                    "--date=format-local:%Y-%m-%dT%H:%M:%SZ",
+                    "--format=%H %cd %B",
+                ],
+            );
+            if log.code != 0 {
+                self.record_gap(wait);
+                return Ok(None);
+            }
+            let lines: Vec<String> = parse_log(&log.stdout)
+                .iter()
+                .map(|commit| commit_line(commit, &locator))
+                .collect();
+            if lines.is_empty() {
+                left = skip;
+                continue;
+            }
+            if let Some(exit) = self.send_scan(&lines, wait, counts)? {
+                return Ok(Some(exit));
+            }
+            if counts.refusal.is_some() && counts.stored == 0 && counts.duplicates == 0 {
+                return Ok(None);
+            }
+            left = skip;
+        }
+        Ok(None)
+    }
+
+    fn send_scan(
+        &self,
+        lines: &[String],
+        wait: Duration,
+        counts: &mut ScanCounts,
+    ) -> Result<Option<u8>, Fail> {
+        match self.store_lines_scan(lines, wait, counts)? {
+            Outcome::TooBig => {
+                for chunk in lines.chunks(CHUNK) {
+                    match self.store_lines_scan(chunk, wait, counts)? {
+                        Outcome::TooBig => {
+                            eprintln!(
+                                "feed-git: {} commits not stored: chunk still over 8 MiB",
+                                chunk.len()
+                            );
+                            counts.rejected += chunk.len();
+                        }
+                        Outcome::Exit(0 | 1) => {}
+                        Outcome::Exit(exit) => return Ok(Some(exit)),
+                    }
+                }
+                Ok(None)
+            }
+            Outcome::Exit(0 | 1) => Ok(None),
+            Outcome::Exit(exit) => Ok(Some(exit)),
+        }
+    }
+
+    fn store_lines_scan(
+        &self,
+        lines: &[String],
+        wait: Duration,
+        counts: &mut ScanCounts,
+    ) -> Result<Outcome, Fail> {
+        let paths = self.paths.as_ref().expect("feed-git paths");
+        let clock = Rc::new(MonotonicClock::default());
+        let mut engine = match Engine::open(paths, clock, wait) {
+            Ok(engine) => engine,
+            Err(error) => return Ok(Outcome::Exit(self.fail(Fail::Engine(error)))),
+        };
+        match engine.ingest(lines.join("\n").as_bytes()) {
+            Err(error) if error.code == "batch_too_large" => Ok(Outcome::TooBig),
+            Err(error) => Ok(Outcome::Exit(self.fail(Fail::Engine(error)))),
+            Ok(statuses) => {
+                for status in &statuses {
+                    match status {
+                        Status::Ok(_) => counts.stored += 1,
+                        Status::Dup(_) => counts.duplicates += 1,
+                        Status::Gap => {}
+                        Status::Rejected(_) => counts.rejected += 1,
+                        Status::Refused { hold, .. } => {
+                            counts.rejected += 1;
+                            if counts.refusal.is_none() {
+                                counts.refusal = Some(*hold);
+                            }
+                        }
+                    }
+                }
+                Ok(Outcome::Exit(0))
+            }
+        }
     }
 
     fn hook(&self, words: &[String]) -> Result<u8, Fail> {
@@ -1151,6 +1465,47 @@ mod tests {
         fs::remove_dir_all(&hooks_dir).unwrap();
         assert!(!cache.check_with(&hooks_dir, env_xdg.clone(), probe_with_env(&env_xdg)));
         assert_eq!(cache.spawns, 7);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_git_repos_respects_depth_skips_vendor_hidden_and_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "fatfish-scan-repos-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let sibling = root.join("external");
+        let scan_root = root.join("workspace");
+        fs::create_dir_all(scan_root.join("alpha/.git")).unwrap();
+        fs::create_dir_all(scan_root.join("org/beta/.git")).unwrap();
+        fs::create_dir_all(scan_root.join("org/deep/too-deep/.git")).unwrap();
+        fs::create_dir_all(scan_root.join(".hidden/.git")).unwrap();
+        fs::create_dir_all(scan_root.join("node_modules/pkg/.git")).unwrap();
+        fs::create_dir_all(scan_root.join("target/sub/.git")).unwrap();
+        fs::create_dir_all(sibling.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&sibling, scan_root.join("linked")).unwrap();
+
+        let found = discover_git_repos(&[scan_root.clone(), scan_root.clone()], 2, 64).unwrap();
+        let names: Vec<String> = found
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
+
+        // Passing a symlink root directly is rejected.
+        let err = discover_git_repos(&[scan_root.join("linked")], 2, 64).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+
+        // Passing a direct repo root finds itself without descending.
+        let direct = discover_git_repos(&[scan_root.join("alpha")], 2, 64).unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].file_name().unwrap(), "alpha");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -658,6 +658,21 @@ struct AgentAdaptersReply: Decodable {
     let adapters: [String]
 }
 
+/// `fatfish feed-git --scan <dir> --json` summary.
+public struct GitScanResult: Decodable, Equatable, Hashable, Sendable {
+    public let repos: Int
+    public let stored: Int
+    public let duplicates: Int
+    public let rejected: Int
+
+    public init(repos: Int = 0, stored: Int = 0, duplicates: Int = 0, rejected: Int = 0) {
+        self.repos = repos
+        self.stored = stored
+        self.duplicates = duplicates
+        self.rejected = rejected
+    }
+}
+
 extension CaptureOutcome {
     /// `app` is the window's app. A duplicate is already in the journal, so it is saved too.
     init(reply: StoreReply, app: String) {

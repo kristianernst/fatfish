@@ -254,6 +254,12 @@ public actor FatfishClient {
         return state
     }
 
+    /// Scans a local folder for git repos (depth 2) and backfills their last 30 days (`fatfish feed-git --scan <dir> --json`).
+    public func scanGitRepos(in path: String) async throws(FatfishError) -> GitScanResult {
+        guard Self.isSafeAbsolutePath(path) else { throw .usage }
+        return try await run(["feed-git", "--scan", path], as: GitScanResult.self)
+    }
+
     /// Lists canonical watched Markdown folders (`fatfish feed-markdown --list --json`).
     public func watchedMarkdownFolders() async throws(FatfishError) -> [String] {
         try await run(["feed-markdown", "--list"], as: WatchedFoldersReply.self).roots

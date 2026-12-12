@@ -509,6 +509,18 @@ public actor SyntheticBackend: FatfishBackend {
     }
 
     private func feedGit(_ options: Options) -> Data {
+        if options.has("--scan") {
+            guard !options.words.isEmpty else { return Self.refusal("usage") }
+            let state = sources.first { $0.feeder == .git }?.state ?? .off
+            switch state {
+            case .off: return Self.refusal("source_disabled")
+            case .paused: return Self.refusal("source_paused")
+            case .live, .idle, .enabled, .failed:
+                return Self.line([
+                    "v": 1, "ok": true, "repos": 2, "stored": 3, "duplicates": 0, "rejected": 0,
+                ])
+            }
+        }
         guard options.has("--global"), options.words.count == 2, options.words[0] == "hook" else {
             return Self.refusal("usage")
         }

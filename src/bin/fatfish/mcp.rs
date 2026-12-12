@@ -62,7 +62,25 @@ impl<'a> McpState<'a> {
     }
 }
 
+const MCP_CONFIG_SNIPPET: &str = "\
+{
+  \"mcpServers\": {
+    \"fatfish\": {
+      \"command\": \"fatfish\",
+      \"args\": [\"mcp\"]
+    }
+  }
+}";
+
 impl Cli {
+    pub(super) fn mcp_print_config(&self) -> Result<u8, Fail> {
+        super::say(MCP_CONFIG_SNIPPET)?;
+        if !self.json {
+            eprintln!("Claude Code: claude mcp add fatfish -- fatfish mcp");
+        }
+        Ok(0)
+    }
+
     pub(super) fn mcp(&self, wait: Duration) -> Result<u8, Fail> {
         let paths = self.paths.as_ref().expect("mcp paths");
         let stdin = std::io::stdin();

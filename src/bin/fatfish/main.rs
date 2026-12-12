@@ -83,7 +83,7 @@ fn options(command: &str) -> &'static [&'static str] {
     match command {
         "source" => &["--images"],
         "ingest" => &["--feeder", "--text", "--ref", "--locator", "--image"],
-        "feed-git" => &["--chain", "--global"],
+        "feed-git" => &["--chain", "--global", "--scan"],
         "feed-shell" | "feed-transcripts" | "feed-codex" | "feed-cursor" => &["--no-cache"],
         "feed-markdown" => &["--watch", "--unwatch", "--list", "--no-cache"],
         "feed-sync" => &[
@@ -129,6 +129,7 @@ fn options(command: &str) -> &'static [&'static str] {
             "--install-model",
             "--install-runtime",
         ],
+        "mcp" => &["--print-config"],
         _ => &[],
     }
 }
@@ -401,6 +402,9 @@ impl Cli {
         }
         if command == "version" {
             return self.version();
+        }
+        if command == "mcp" && self.args.has("--print-config") {
+            return self.mcp_print_config();
         }
         let wait = self.args.number(
             "--wait",

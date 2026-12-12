@@ -131,4 +131,28 @@ struct AutoCapturePolicyTests {
         try await client.setAgentAdapter(.gemini, enabled: false)
         #expect(try await client.enabledAgentAdapters() == [.opencode])
     }
+
+    @Test func mcpSetupSnippetIsValidJSONAndMatchesCLI() throws {
+        let data = Data(MCPSetupSnippet.configJSON.utf8)
+        let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let servers = parsed?["mcpServers"] as? [String: Any]
+        let fatfish = servers?["fatfish"] as? [String: Any]
+        #expect(fatfish?["command"] as? String == "fatfish")
+        #expect(fatfish?["args"] as? [String] == ["mcp"])
+        #expect(MCPSetupSnippet.claudeCodeCommand == "claude mcp add fatfish -- fatfish mcp")
+    }
+
+    @Test func syntheticClientScansGitReposAndRespectsConsent() async throws {
+        let client = FatfishClient(backend: SyntheticBackend())
+        let scan = try await client.scanGitRepos(in: "/tmp/dev-workspace")
+        #expect(scan == GitScanResult(repos: 2, stored: 3, duplicates: 0, rejected: 0))
+
+        try await client.setSource(.git, .disable)
+        do {
+            _ = try await client.scanGitRepos(in: "/tmp/dev-workspace")
+            Issue.record("Expected sourceOff refusal when git is disabled")
+        } catch {
+            #expect(error == .sourceOff)
+        }
+    }
 }

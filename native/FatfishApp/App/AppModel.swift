@@ -220,6 +220,7 @@ final class AppModel {
     }
     private(set) var isInitializing = false
     private(set) var isInstallingGitHook = false
+    private(set) var isScanningGitRepos = false
     private(set) var setupError: String?
     /// Bumped to ask the window to put the cursor in its search field.
     private(set) var searchRequests = 0
@@ -1591,6 +1592,55 @@ final class AppModel {
             notice = error.sentence
         }
         await refresh()
+    }
+
+    /// Scans a chosen local folder for git repositories and backfills their last 30 days of commits.
+    func pickAndScanGitFolder() async {
+        guard !isSynthetic, !isScanningGitRepos else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.prompt = "Scan folder"
+        panel.message = "Choose a repo or code folder to import the last 30 days of git commits."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        await scanGitRepos(in: url.path)
+    }
+
+    func scanGitRepos(in path: String) async {
+        guard !isScanningGitRepos else { return }
+        isScanningGitRepos = true
+        defer { isScanningGitRepos = false }
+        do {
+            let result = try await client.scanGitRepos(in: path)
+            let folderName = URL(fileURLWithPath: path).lastPathComponent
+            if result.repos == 0 {
+                notice = "No git repos found in \(folderName)."
+            } else if result.stored > 0 {
+                let commitWord = result.stored == 1 ? "commit" : "commits"
+                let repoWord = result.repos == 1 ? "repo" : "repos"
+                notice = "Imported \(result.stored) \(commitWord) from \(result.repos) \(repoWord)."
+                await refresh()
+            } else {
+                let repoWord = result.repos == 1 ? "repo" : "repos"
+                notice = "Scanned \(result.repos) \(repoWord) · already up to date."
+            }
+        } catch {
+            notice = error.sentence
+        }
+    }
+
+    func copyMCPConfigJSON() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(MCPSetupSnippet.configJSON, forType: .string)
+        notice = "Copied MCP JSON config for Cursor, Codex, Zed, or Claude Desktop."
+    }
+
+    func copyMCPClaudeCommand() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(MCPSetupSnippet.claudeCodeCommand, forType: .string)
+        notice = "Copied Claude Code MCP command: \(MCPSetupSnippet.claudeCodeCommand)"
     }
 
     func setWindowImages(_ on: Bool) async {
