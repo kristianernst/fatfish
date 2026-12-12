@@ -194,6 +194,56 @@ public struct TaskBrief: Hashable, Sendable {
         return sentence.id
     }
 
+    /// Seeds the brief with a sanitized, user-confirmed context sentence drawn from a recent timeline moment.
+    /// Sets the brief title if it is still blank or the default `"Task brief"`, and skips duplicates.
+    @discardableResult
+    public mutating func seed(from moment: Moment) -> BriefSentence.ID? {
+        let cleanTitle = moment.title
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return nil }
+
+        let sanitizedTitle = ContextEgressSanitizer.sanitize(cleanTitle).text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sanitizedTitle.isEmpty else { return nil }
+
+        let currentTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if currentTitle.isEmpty || currentTitle == "Task brief" {
+            title = sanitizedTitle
+        }
+
+        let appLabel = moment.items.first?.appFilterDisplayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let firstExcerpt: String? = moment.items.first.flatMap { item in
+            let firstLine = item.body
+                .split(whereSeparator: \.isNewline)
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty && $0.caseInsensitiveCompare(cleanTitle) != .orderedSame }
+            guard let firstLine else { return nil }
+            let clipped = firstLine.count > 140 ? String(firstLine.prefix(139)) + "…" : firstLine
+            return clipped
+        }
+
+        let rawSentence: String
+        if !appLabel.isEmpty, let firstExcerpt {
+            rawSentence = "From \(appLabel): \(cleanTitle) (\(firstExcerpt))"
+        } else if !appLabel.isEmpty {
+            rawSentence = "From \(appLabel): \(cleanTitle)"
+        } else {
+            rawSentence = cleanTitle
+        }
+
+        let sanitizedSentence = ContextEgressSanitizer.sanitize(rawSentence).text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sanitizedSentence.isEmpty else { return nil }
+        if sentences.contains(where: { $0.state != .redacted && $0.text == sanitizedSentence }) {
+            return nil
+        }
+
+        let targetSection: Section = sentences(in: .goal).isEmpty ? .goal : .why
+        return add(sanitizedSentence, to: targetSection, state: .confirmed)
+    }
+
     /// Returns false when no sentence has that id.
     @discardableResult
     public mutating func confirm(_ id: BriefSentence.ID) -> Bool { set(id) { $0.state = .confirmed } }

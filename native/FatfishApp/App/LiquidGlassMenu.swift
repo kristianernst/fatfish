@@ -1301,12 +1301,19 @@ private struct SendToAgentPopoverMenu: View {
             moments.lazy.flatMap(\.items).first { $0.hasImage && !model.media.missingPictures.contains($0.id) }
         case .item(let item):
             (item.hasImage && !model.media.missingPictures.contains(item.id)) ? item : nil
+        case .brief:
+            nil
         }
+    }
+
+    private var supportsRecallCommand: Bool {
+        if case .brief = subject { return false }
+        return true
     }
 
     private var estimatedHeight: CGFloat {
         let agentRows = min(agentTargets.count, 7)
-        let copyRows = screenshotItem != nil ? 3 : 2
+        let copyRows = (screenshotItem != nil ? 2 : 1) + (supportsRecallCommand ? 1 : 0)
         return min(360, CGFloat(agentRows + copyRows) * 31 + (agentRows > 0 ? 34 : 0) + 28)
     }
 
@@ -1330,6 +1337,8 @@ private struct SendToAgentPopoverMenu: View {
                     Task { await model.sendToAgent(moments: moments, destination: destination) }
                 case .item(let item):
                     Task { await model.sendToAgent(item: item, destination: destination) }
+                case .brief(let title, let markdown):
+                    model.sendToAgent(briefTitle: title, markdown: markdown, destination: destination)
                 }
             },
             onCopyPrompt: {
@@ -1341,9 +1350,11 @@ private struct SendToAgentPopoverMenu: View {
                     Task { await model.copyAgentPrompt(for: moments) }
                 case .item(let item):
                     Task { await model.copyAgentPrompt(for: item) }
+                case .brief(let title, let markdown):
+                    model.copyTaskBrief(title: title, markdown: markdown)
                 }
             },
-            onCopyRecallCommand: {
+            onCopyRecallCommand: supportsRecallCommand ? {
                 model.dismissMenu()
                 switch subject {
                 case .moment(let moment):
@@ -1352,8 +1363,10 @@ private struct SendToAgentPopoverMenu: View {
                     model.copyCLIRecallCommand(for: moments)
                 case .item(let item):
                     model.copyCLIRecallCommand(for: item)
+                case .brief:
+                    break
                 }
-            }
+            } : nil
         )
         .offset(x: placement.primaryOrigin.x, y: placement.primaryOrigin.y)
         .onAppear {
@@ -1371,7 +1384,7 @@ private struct SendToAgentSubmenuPanel: View {
     let screenshotItem: MomentItem?
     let onSelectTarget: (AppModel.InstalledAgentTarget) -> Void
     let onCopyPrompt: () -> Void
-    let onCopyRecallCommand: () -> Void
+    let onCopyRecallCommand: (() -> Void)?
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
@@ -1412,11 +1425,13 @@ private struct SendToAgentSubmenuPanel: View {
                 }
             }
 
-            LiquidGlassMenuRow(
-                title: "Copy recall command",
-                icon: .symbol("terminal")
-            ) {
-                onCopyRecallCommand()
+            if let onCopyRecallCommand {
+                LiquidGlassMenuRow(
+                    title: "Copy recall command",
+                    icon: .symbol("terminal")
+                ) {
+                    onCopyRecallCommand()
+                }
             }
         }
     }

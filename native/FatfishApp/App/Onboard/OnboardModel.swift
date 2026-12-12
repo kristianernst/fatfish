@@ -29,6 +29,8 @@ final class OnboardModel {
     var notice: OnboardNotice?
     /// What the person was just doing: the newest moments.
     private(set) var recentWork: [Moment] = []
+    /// Recent timeline moments the person clicked to seed into the active brief.
+    private(set) var attachedRecentIDs: Set<Moment.ID> = []
     /// The window in front when `/onboard` opened, if it may be shared.
     private(set) var shareTarget: AppIdentity?
     /// What is shared, once something is.
@@ -123,6 +125,7 @@ final class OnboardModel {
         awaitingTerminalConfirm = false
         initialGuess = nil
         self.recentWork = recentWork
+        attachedRecentIDs = []
         brief = TaskBrief(title: "Task brief")
         prompts = OnboardPrompt.opening
         if isSynthetic {
@@ -190,6 +193,7 @@ final class OnboardModel {
         notice = nil
         gateNotice = nil
         recentWork = []
+        attachedRecentIDs = []
         shareTarget = nil
         sharePID = nil
         sharing = nil
@@ -268,6 +272,17 @@ final class OnboardModel {
     func confirm(_ id: BriefSentence.ID) { write { $0.confirm(id) } }
     func redact(_ id: BriefSentence.ID) { write { $0.redact(id) } }
     func edit(_ id: BriefSentence.ID, text: String) { write { $0.edit(id, text: text) } }
+
+    /// Confirmed Task Brief v1 Markdown including active repo/branch anchors for direct agent handoff.
+    var handoffMarkdown: String { brief.markdown(anchors: sessionAnchors) }
+
+    /// Attaches a recent timeline moment directly into the live draft brief as a confirmed context sentence.
+    func attachRecentMoment(_ moment: Moment) {
+        guard !isEnded, !isBusy, !attachedRecentIDs.contains(moment.id) else { return }
+        if write({ $0.seed(from: moment) }) != nil {
+            attachedRecentIDs.insert(moment.id)
+        }
+    }
 
     func pin(_ id: EvidenceFrame.ID) {
         guard brief.pin(id) else { return }

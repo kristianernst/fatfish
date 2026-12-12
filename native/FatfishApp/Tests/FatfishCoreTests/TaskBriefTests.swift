@@ -147,4 +147,49 @@ import Testing
         #expect(!brief.markdown.contains("order summary"))
         #expect(brief.evidence.allSatisfy { SyntheticOnboardData.pictures[$0.id] != nil })
     }
+
+    @Test func seedingFromRecentMomentPopulatesTitleGoalWhyDedupesAndSanitizes() throws {
+        var draft = TaskBrief(title: "Task brief")
+        let now = SyntheticFatfishData.now
+        let item1 = MomentItem(
+            id: "m1", kind: .code, app: AppIdentity(name: "Claude Code"),
+            title: "Fix checkout retry backoff",
+            body: "Contact alice@example.com with token ghp_1234567890abcdefghijklmnop1234567890",
+            capturedAt: now, feeder: .transcript
+        )
+        let item2 = MomentItem(
+            id: "m2", kind: .appshot, app: AppIdentity(name: "Linear"),
+            title: "Payment retry timeout",
+            body: "Keep exponential backoff capped at 30s.",
+            capturedAt: now.addingTimeInterval(60)
+        )
+        let firstMoment = try #require(Moment(id: "mom-1", title: "Fix checkout retry backoff", items: [item1], startedAt: now))
+        let secondMoment = try #require(Moment(id: "mom-2", title: "Payment retry timeout", items: [item2], startedAt: now.addingTimeInterval(60)))
+
+        let firstID = draft.seed(from: firstMoment)
+        #expect(firstID != nil)
+        #expect(draft.title == "Fix checkout retry backoff")
+        #expect(draft.canCommit)
+        #expect(draft.sentences(in: .goal).count == 1)
+        let goalText = draft.sentences(in: .goal)[0].text
+        #expect(!goalText.contains("ghp_"))
+        #expect(!goalText.contains("alice@example.com"))
+
+        // Re-seeding the exact same moment is a no-op.
+        #expect(draft.seed(from: firstMoment) == nil)
+        #expect(draft.sentences.count == 1)
+
+        // Seeding a second moment keeps the title and appends under Why.
+        let secondID = draft.seed(from: secondMoment)
+        #expect(secondID != nil)
+        #expect(draft.title == "Fix checkout retry backoff")
+        #expect(draft.sentences(in: .why).count == 1)
+        #expect(draft.sentences(in: .why)[0].text.contains("Payment retry timeout"))
+
+        // Handoff prompt formatter sanitizes Task Brief v1 Markdown cleanly.
+        let prompt = AgentHandoffFormatter.sanitizedPrompt(forBrief: draft.title, markdown: draft.markdown)
+        #expect(prompt.text.contains("Task brief from fatfish: Fix checkout retry backoff"))
+        #expect(prompt.text.contains("## Goal"))
+        #expect(prompt.text.contains("## Why"))
+    }
 }

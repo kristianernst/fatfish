@@ -100,6 +100,7 @@ final class AppModel {
         case moment(Moment)
         case moments([Moment])
         case item(MomentItem)
+        case brief(title: String, markdown: String)
     }
 
     enum ContextMenuTarget: Equatable {
@@ -1193,6 +1194,28 @@ final class AppModel {
         showToast("Copied context\(countLabel)\(Self.redactionSuffix(brief))")
     }
 
+    func copyTaskBrief(title: String, markdown: String) {
+        let sanitized = AgentHandoffFormatter.sanitizedPrompt(forBrief: title, markdown: markdown)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(sanitized.text, forType: .string)
+        showToast("Copied task brief\(Self.redactionSuffix(sanitized))")
+    }
+
+    func sendToAgent(briefTitle: String, markdown: String, destination: InstalledAgentTarget) {
+        let sanitized = AgentHandoffFormatter.sanitizedPrompt(forBrief: briefTitle, markdown: markdown)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(sanitized.text, forType: .string)
+        let suffix = Self.redactionSuffix(sanitized)
+        if !isSynthetic, let url = destination.appURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
+            showToast("Copied brief for \(destination.destination.name)\(suffix) · press ⌘V")
+        } else {
+            showToast("Copied brief for \(destination.destination.name)\(suffix)")
+        }
+    }
+
     func copyCLIRecallCommand(for moments: [Moment]) {
         let cmd = AgentHandoffFormatter.cliRecallCommand(for: moments)
         NSPasteboard.general.clearContents()
@@ -1446,7 +1469,7 @@ final class AppModel {
         defer { isOpeningOnboard = false }
         let recent = moments.isEmpty ? (try? await client.moments()) ?? [] : moments
         guard !onboard.isOpen else { return }
-        onboard.open(recentWork: Array(recent.prefix(6)))
+        onboard.open(recentWork: Array(recent.prefix(8)))
     }
 
     /// ⌘↩: commits the brief, and goes back to the timeline with it in the journal.

@@ -25,6 +25,7 @@ private struct ConversationColumn: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.isSnapshot) private var isSnapshot
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
@@ -36,19 +37,39 @@ private struct ConversationColumn: View {
                 .accessibilityAddTraits(.isHeader)
                 .padding(.bottom, 20)
             if !onboard.recentWork.isEmpty {
-                SidebarGroup(title: "Recent") {
-                    ForEach(onboard.recentWork) { moment in
-                        HStack(spacing: 10) {
-                            IconStack(items: moment.leadItems, ring: palette.surface.color)
-                                .frame(width: IconStack.width(Metric.icon), alignment: .leading)
-                            Text(moment.title).font(.control).foregroundStyle(palette.ink.color).lineLimit(1)
-                            Spacer(minLength: 0)
+                SidebarGroup(
+                    title: "Recent",
+                    note: onboard.isEnded ? nil : "Click a moment to add it to the brief."
+                ) {
+                    if isSnapshot {
+                        ForEach(Array(onboard.recentWork.prefix(4))) { moment in
+                            RecentMomentSeedRow(
+                                moment: moment,
+                                isAttached: onboard.attachedRecentIDs.contains(moment.id),
+                                disabled: onboard.isEnded || onboard.isBusy
+                            ) {
+                                onboard.attachRecentMoment(moment)
+                            }
                         }
-                        .frame(height: 32)
-                        .accessibilityElement(children: .combine)
+                    } else {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(onboard.recentWork) { moment in
+                                    RecentMomentSeedRow(
+                                        moment: moment,
+                                        isAttached: onboard.attachedRecentIDs.contains(moment.id),
+                                        disabled: onboard.isEnded || onboard.isBusy
+                                    ) {
+                                        onboard.attachRecentMoment(moment)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 148)
+                        .scrollIndicators(.automatic)
                     }
                 }
-                .padding(.bottom, 20)
+                .padding(.bottom, 18)
             }
             if !onboard.isEnded {
                 SidebarGroup(title: "Sharing", note: shareNote(onboard.flow.capture)) { ShareRow() }
@@ -82,6 +103,55 @@ private struct ConversationColumn: View {
         case .running, .paused: "Only what you share. Never keystrokes."
         case .stopped: nil
         }
+    }
+}
+
+/// One recent timeline moment in the `/onboard` sidebar that can be clicked to seed the draft brief.
+private struct RecentMomentSeedRow: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let moment: Moment
+    let isAttached: Bool
+    let disabled: Bool
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        Button(action: action) {
+            HStack(spacing: 10) {
+                IconStack(items: moment.leadItems, ring: palette.surface.color)
+                    .frame(width: IconStack.width(Metric.icon), alignment: .leading)
+                Text(moment.title)
+                    .font(.control)
+                    .foregroundStyle(isAttached ? palette.ink2.color : palette.ink.color)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                if isAttached {
+                    Image(systemName: "checkmark")
+                        .font(.metaIcon)
+                        .foregroundStyle(palette.live.color)
+                        .accessibilityHidden(true)
+                } else if hovered && !disabled {
+                    Image(systemName: "plus")
+                        .font(.metaIcon)
+                        .foregroundStyle(palette.ink3.color)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 30)
+            .background(
+                (hovered && !disabled && !isAttached) ? palette.hoverFill : Color.clear,
+                in: .rect(cornerRadius: Metric.rowRadius, style: .continuous)
+            )
+            .contentShape(.rect(cornerRadius: Metric.rowRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled || isAttached)
+        .onHover { hovered = $0 }
+        .help(isAttached ? "Added to brief" : "Add this moment's context to the brief")
+        .accessibilityLabel(isAttached ? "\(moment.title), added to brief" : "Add \(moment.title) to brief")
     }
 }
 
@@ -382,14 +452,48 @@ private struct BriefColumn: View {
                 .font(.readingTitle)
                 .foregroundStyle(palette.ink.color)
                 .accessibilityAddTraits(.isHeader)
-            HStack(spacing: 5) {
-                Image(systemName: "doc.text")
-                    .font(.metaIcon)
-                    .accessibilityHidden(true)
-                Text("Draft · kept only when you commit")
-                    .font(.rowTime)
+            HStack(spacing: 10) {
+                HStack(spacing: 5) {
+                    Image(systemName: "doc.text")
+                        .font(.metaIcon)
+                        .accessibilityHidden(true)
+                    Text("Draft · kept only when you commit")
+                        .font(.rowTime)
+                }
+                .foregroundStyle(palette.ink3.color)
+
+                Spacer(minLength: 8)
+
+                if brief.canCommit && !model.onboard.isEnded {
+                    HStack(spacing: 6) {
+                        QuietInlineActionButton(
+                            title: "Copy brief",
+                            tooltip: "Copy sanitized Task Brief Markdown"
+                        ) {
+                            model.copyTaskBrief(
+                                title: brief.title,
+                                markdown: model.onboard.handoffMarkdown
+                            )
+                        } icon: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.metaIcon)
+                                .accessibilityHidden(true)
+                        }
+
+                        QuietInlineActionButton(
+                            title: "Send to agent",
+                            tooltip: "Send sanitized Task Brief to a coding agent"
+                        ) {
+                            model.openSendToAgentMenu(
+                                .brief(title: brief.title, markdown: model.onboard.handoffMarkdown),
+                                at: MenuAnchor.currentPointer()
+                            )
+                        } icon: {
+                            AgentCompanionMark(side: 13)
+                        }
+                    }
+                }
             }
-            .foregroundStyle(palette.ink3.color)
             .padding(.top, 5)
             .padding(.bottom, 10)
             ForEach(TaskBrief.Section.allCases, id: \.self) { section in
