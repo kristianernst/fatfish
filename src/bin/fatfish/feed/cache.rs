@@ -27,7 +27,7 @@ const MAGIC: [u8; 4] = *b"FFST";
 const VERSION: u16 = 1;
 /// Parser revisions for `[shell, claude, codex, cursor, markdown, aider]`.
 /// Bumping any slot invalidates the whole `feed-stat.v1` cache cleanly.
-pub(super) const PARSER_REVS: [u16; 6] = [1, 1, 1, 1, 1, 1];
+pub(super) const PARSER_REVS: [u16; 6] = [1, 2, 2, 2, 1, 1];
 
 pub(super) const SLOT_SHELL: u8 = 0;
 pub(super) const SLOT_CLAUDE: u8 = 1;

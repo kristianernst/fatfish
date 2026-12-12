@@ -2593,16 +2593,23 @@ fn feed_shell_and_transcripts_store_once_after_consent() {
     );
     let fed = home.raw(&["feed-transcripts", dir], "", false);
     assert_eq!((fed.code, fed.err.as_str()), (0, ""), "{fed:?}");
-    assert_eq!(fed.json().len(), 1);
+    assert_eq!(fed.json().len(), 2, "{fed:?}");
     let brief = home.raw(&["context", "flaky footer"], "", false);
     assert!(brief.out.contains("Fix the flaky footer test"), "{brief:?}");
-    let hit = &home
+    let hits = home
         .raw(&["recent", "--feeder", "transcript"], "", false)
-        .json()[0];
-    assert_eq!(
-        (hit["locator"].as_str(), hit["at"].as_str()),
-        (Some("widgets"), Some(sent.as_str()))
+        .json();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert!(
+        hits.iter().any(|h| h["snippet"] == "Claude: Done"),
+        "{hits:?}"
     );
+    for hit in &hits {
+        assert_eq!(
+            (hit["locator"].as_str(), hit["at"].as_str()),
+            (Some("widgets"), Some(sent.as_str()))
+        );
+    }
 
     let status = home.raw(&["status"], "", true);
     assert!(status.out.contains("Shell history"), "{status:?}");
@@ -2831,14 +2838,27 @@ fn feed_codex_consent_dedupe_and_forget() {
         fed.err.contains("skipped 1 line (unknown shape)"),
         "{fed:?}"
     );
-    assert_eq!(fed.json().len(), 1, "{fed:?}");
+    assert_eq!(fed.json().len(), 2, "{fed:?}");
     let again = home.raw(&["feed-codex", root], "", false);
-    assert_eq!(again.json()[0]["status"], "dup", "{again:?}");
+    assert!(
+        again.json().iter().all(|row| row["status"] == "dup"),
+        "{again:?}"
+    );
 
     let stored = home.raw(&["recent", "--feeder", "codex"], "", false).json();
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0]["snippet"], "Fix the Codex footer test");
-    assert_eq!(stored[0]["locator"], "widgets");
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert!(
+        stored
+            .iter()
+            .any(|row| row["snippet"] == "Fix the Codex footer test" && row["locator"] == "widgets"),
+        "{stored:?}"
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|row| row["snippet"] == "Codex: Done" && row["locator"] == "widgets"),
+        "{stored:?}"
+    );
 
     let status = home.raw(&["status"], "", true);
     assert!(status.out.contains("Codex prompts"), "{status:?}");
@@ -3038,16 +3058,30 @@ fn feed_cursor_consent_dedupe_and_forget() {
         fed.err.contains("skipped 1 line (unknown shape)"),
         "{fed:?}"
     );
-    assert_eq!(fed.json().len(), 1, "{fed:?}");
+    assert_eq!(fed.json().len(), 2, "{fed:?}");
     let again = home.raw(&["feed-cursor", root], "", false);
-    assert_eq!(again.json()[0]["status"], "dup", "{again:?}");
+    assert!(
+        again.json().iter().all(|row| row["status"] == "dup"),
+        "{again:?}"
+    );
 
     let stored = home
         .raw(&["recent", "--feeder", "cursor"], "", false)
         .json();
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0]["snippet"], "Fix the Cursor footer test");
-    assert_eq!(stored[0]["locator"], "-home-k-src-widgets");
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert!(
+        stored
+            .iter()
+            .any(|row| row["snippet"] == "Fix the Cursor footer test"
+                && row["locator"] == "-home-k-src-widgets"),
+        "{stored:?}"
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|row| row["snippet"] == "Cursor: Done" && row["locator"] == "-home-k-src-widgets"),
+        "{stored:?}"
+    );
 
     let status = home.raw(&["status"], "", true);
     assert!(status.out.contains("Cursor CLI prompts"), "{status:?}");

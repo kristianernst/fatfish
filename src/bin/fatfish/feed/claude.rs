@@ -19,16 +19,14 @@ use super::jsonl::{
     open_regular_nofollow,
 };
 use super::{
-    DAYS, MAX_TEXT, OptBool, OptStr, ParseCounts, check_window, clean, cut, home, locator_from_cwd,
-    push_line, utc_second, window_start,
+    DAYS, MAX_TEXT, OptBool, OptStr, ParseCounts, check_window, clean, cut, format_assistant_reply,
+    home, locator_from_cwd, push_line, utc_second, window_start,
 };
 use crate::{Cli, Fail};
 
-/// Fast O(1) skip for JSONL lines opening with `"type": "<non-user>"` (unescaped),
-/// avoiding even scanning giant `assistant` / `progress` / `summary` tails.
-/// Safe because `claude.rs` tracks no skip counts and ignores invalid JSON and
-/// non-user records identically.
-fn starts_with_non_user_type(raw: &[u8]) -> bool {
+/// Fast O(1) skip for JSONL lines opening with `"type"` outside `"user"` / `"assistant"`,
+/// avoiding scanning `progress` / `summary` / `system` / `file-history-snapshot` payloads.
+fn starts_with_skippable_type(raw: &[u8]) -> bool {
     let s = raw.trim_ascii_start();
     let Some(s) = s.strip_prefix(b"{") else {
         return false;
@@ -51,13 +49,24 @@ fn starts_with_non_user_type(raw: &[u8]) -> bool {
     if rest[end] == b'\\' {
         return false;
     }
-    &rest[..end] != b"user"
+    let kind = &rest[..end];
+    kind != b"user" && kind != b"assistant"
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ClaudeRole {
+    Other,
+    User,
+    Assistant,
 }
 
 enum ClaudeContent<'de> {
     Invalid,
     Str(Cow<'de, str>),
-    Blocks(Vec<Cow<'de, str>>),
+    Blocks {
+        texts: Vec<Cow<'de, str>>,
+        saw_non_text: bool,
+    },
 }
 
 enum ClaudeBlock<'de> {
@@ -102,6 +111,7 @@ impl<'de> Deserialize<'de> for ClaudeBlock<'de> {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut is_text = false;
+                let mut is_non_text = false;
                 let mut text: Option<Cow<'de, str>> = None;
                 while let Some(key) = map.next_key::<BlockField>()? {
                     match key {
@@ -111,22 +121,27 @@ impl<'de> Deserialize<'de> for ClaudeBlock<'de> {
                                 is_text = true;
                             } else {
                                 // Non-text block (tool_result, tool_use, thinking, image):
-                                // abort immediately without scanning giant payloads.
-                                return Err(de::Error::custom("skip"));
+                                // stream past payload fields with zero allocations.
+                                is_non_text = true;
+                                text = None;
                             }
                         }
                         BlockField::Text => {
-                            text = map.next_value::<OptStr<'de>>()?.0;
+                            if is_non_text {
+                                map.next_value::<IgnoredAny>()?;
+                            } else {
+                                text = map.next_value::<OptStr<'de>>()?.0;
+                            }
                         }
                         BlockField::Other => {
                             map.next_value::<IgnoredAny>()?;
                         }
                     }
                 }
-                if is_text {
+                if is_text && !is_non_text {
                     Ok(ClaudeBlock::Text(text))
                 } else {
-                    Err(de::Error::custom("skip"))
+                    Ok(ClaudeBlock::NotText)
                 }
             }
 
@@ -184,17 +199,20 @@ impl<'de> Deserialize<'de> for ClaudeContent<'de> {
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut texts = Vec::new();
+                let mut saw_non_text = false;
                 while let Some(block) = seq.next_element::<ClaudeBlock<'de>>()? {
                     match block {
                         ClaudeBlock::Text(Some(text)) => texts.push(text),
                         ClaudeBlock::Text(None) => {}
                         ClaudeBlock::NotText => {
-                            while seq.next_element::<IgnoredAny>()?.is_some() {}
-                            return Ok(ClaudeContent::Invalid);
+                            saw_non_text = true;
                         }
                     }
                 }
-                Ok(ClaudeContent::Blocks(texts))
+                Ok(ClaudeContent::Blocks {
+                    texts,
+                    saw_non_text,
+                })
             }
 
             fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
@@ -304,7 +322,7 @@ impl<'de> Deserialize<'de> for ClaudeMessage<'de> {
 }
 
 struct ClaudeEntry<'de> {
-    is_user: bool,
+    role: ClaudeRole,
     uuid: Option<Cow<'de, str>>,
     timestamp: Option<Cow<'de, str>>,
     cwd: Option<Cow<'de, str>>,
@@ -361,7 +379,7 @@ impl<'de> Deserialize<'de> for ClaudeEntry<'de> {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut is_user = false;
+                let mut role = ClaudeRole::Other;
                 let mut uuid = None;
                 let mut timestamp = None;
                 let mut cwd = None;
@@ -370,12 +388,14 @@ impl<'de> Deserialize<'de> for ClaudeEntry<'de> {
                     match key {
                         EntryField::Type => {
                             let s = map.next_value::<OptStr<'de>>()?.0;
-                            if s.as_deref() == Some("user") {
-                                is_user = true;
-                            } else {
-                                // Non-user record (assistant, progress, summary, system):
-                                // abort before touching giant `message` tails.
-                                return Err(de::Error::custom("skip"));
+                            match s.as_deref() {
+                                Some("user") => role = ClaudeRole::User,
+                                Some("assistant") => role = ClaudeRole::Assistant,
+                                _ => {
+                                    // Non-conversation record (progress, summary, system):
+                                    // abort before touching giant payload tails.
+                                    return Err(de::Error::custom("skip"));
+                                }
                             }
                         }
                         EntryField::IsSidechain
@@ -386,7 +406,7 @@ impl<'de> Deserialize<'de> for ClaudeEntry<'de> {
                             }
                         }
                         EntryField::ToolUseResult => {
-                            // Tool result lines are never typed prompts; abort before
+                            // Tool result lines are never conversation text; abort before
                             // scanning giant `toolUseResult` or `message` values.
                             return Err(de::Error::custom("skip"));
                         }
@@ -400,7 +420,7 @@ impl<'de> Deserialize<'de> for ClaudeEntry<'de> {
                     }
                 }
                 Ok(ClaudeEntry {
-                    is_user,
+                    role,
                     uuid,
                     timestamp,
                     cwd,
@@ -412,44 +432,67 @@ impl<'de> Deserialize<'de> for ClaudeEntry<'de> {
     }
 }
 
-/// The prompt a person typed, from one Claude Code transcript line. Tool
-/// results, subagent turns, slash-command echoes and compact summaries are
-/// not prompts.
-fn prompt(entry: &ClaudeEntry<'_>) -> Option<String> {
-    if !entry.is_user {
+/// One human prompt or Claude plain-text reply from a Claude Code transcript line.
+/// Tool results, thinking blocks, tool_use inputs, subagent turns, slash-command
+/// echoes and compact summaries are skipped.
+fn conversation_turn(entry: &ClaudeEntry<'_>) -> Option<String> {
+    if entry.role == ClaudeRole::Other {
         return None;
     }
     let joined: Cow<'_, str> = match &entry.content {
         ClaudeContent::Str(text) => Cow::Borrowed(text.as_ref()),
-        ClaudeContent::Blocks(blocks) => match blocks.as_slice() {
-            [] => return None,
-            [one] => Cow::Borrowed(one.as_ref()),
-            many => Cow::Owned(many.join("\n")),
-        },
+        ClaudeContent::Blocks {
+            texts,
+            saw_non_text,
+        } => {
+            // User lines with tool_result or non-text blocks are tool echoes, not typed prompts.
+            if entry.role == ClaudeRole::User && *saw_non_text {
+                return None;
+            }
+            match texts.as_slice() {
+                [] => return None,
+                [one] => Cow::Borrowed(one.as_ref()),
+                many => Cow::Owned(many.join("\n")),
+            }
+        }
         ClaudeContent::Invalid => return None,
     };
     let text = joined.trim();
-    if text.is_empty() || text.starts_with('<') || text.starts_with("[Request interrupted") {
+    if text.is_empty()
+        || text.starts_with('<')
+        || text.starts_with("[Request interrupted")
+        || text == "No response requested."
+    {
         return None;
     }
-    Some(clean(cut(text, MAX_TEXT)))
+    match entry.role {
+        ClaudeRole::User => Some(clean(cut(text, MAX_TEXT))),
+        ClaudeRole::Assistant => format_assistant_reply("Claude", text),
+        ClaudeRole::Other => None,
+    }
 }
 
 fn parse_claude_line(
     raw: &[u8],
     fallback: &str,
+    last_cwd: &mut Option<String>,
     since: OffsetDateTime,
     now: OffsetDateTime,
     lines: &mut Vec<Line>,
     counts: &mut ParseCounts,
 ) {
-    if raw.is_empty() || starts_with_non_user_type(raw) {
+    if raw.is_empty() || starts_with_skippable_type(raw) {
         return;
     }
     let Ok(entry) = serde_json::from_slice::<ClaudeEntry<'_>>(raw) else {
         return;
     };
-    let Some(text) = prompt(&entry) else {
+    if let Some(cwd) = entry.cwd.as_deref()
+        && !cwd.is_empty()
+    {
+        *last_cwd = Some(cwd.to_owned());
+    }
+    let Some(text) = conversation_turn(&entry) else {
         return;
     };
     let Some(uuid) = entry.uuid.as_deref() else {
@@ -465,7 +508,8 @@ fn parse_claude_line(
     if !check_window(at, since, now, counts) {
         return;
     }
-    let locator = locator_from_cwd(entry.cwd.as_deref(), fallback);
+    let effective_cwd = entry.cwd.as_deref().or(last_cwd.as_deref());
+    let locator = locator_from_cwd(effective_cwd, fallback);
     let captured = utc_second(at);
     push_line(
         lines,
@@ -500,8 +544,17 @@ pub(super) fn parse_file(
     let since = window_start(now);
     let mut lines = Vec::new();
     let mut counts = ParseCounts::default();
+    let mut last_cwd: Option<String> = None;
     let outcome = reader.stream_file(file, stat.size, start_offset, deadline, false, |raw| {
-        parse_claude_line(raw, fallback, since, now, &mut lines, &mut counts);
+        parse_claude_line(
+            raw,
+            fallback,
+            &mut last_cwd,
+            since,
+            now,
+            &mut lines,
+            &mut counts,
+        );
         ControlFlow::Continue(())
     })?;
     Ok(ClaudeStreamResult {
@@ -518,6 +571,7 @@ fn transcript_lines(bytes: &[u8], fallback: &str, now: OffsetDateTime) -> (Vec<L
     let mut reader = JsonlReader::new();
     let mut lines = Vec::new();
     let mut counts = ParseCounts::default();
+    let mut last_cwd: Option<String> = None;
     let _ = reader.stream_reader(
         std::io::Cursor::new(bytes),
         0,
@@ -525,7 +579,15 @@ fn transcript_lines(bytes: &[u8], fallback: &str, now: OffsetDateTime) -> (Vec<L
         None,
         true,
         |raw| {
-            parse_claude_line(raw, fallback, since, now, &mut lines, &mut counts);
+            parse_claude_line(
+                raw,
+                fallback,
+                &mut last_cwd,
+                since,
+                now,
+                &mut lines,
+                &mut counts,
+            );
             ControlFlow::Continue(())
         },
     );
@@ -705,7 +767,7 @@ mod tests {
     use crate::feed::test_support::{now, texts};
 
     #[test]
-    fn keeps_typed_prompts_only() {
+    fn keeps_typed_prompts_and_assistant_text_replies() {
         let user = |extra: &str, content: &str| {
             format!(
                 r#"{{"type":"user","uuid":"u-{n}","timestamp":"2026-10-14T09:00:00.123Z","cwd":"/home/k/src/widgets","message":{{"role":"user","content":{content}}}{extra}}}"#,
@@ -720,17 +782,28 @@ mod tests {
             user(r#","isMeta":true"#, r#""meta""#),
             user("", r#""<command-name>/clear</command-name>""#),
             user("", r#""use key sk-ant-abc123""#),
-            r#"{"type":"assistant","uuid":"a","timestamp":"2026-10-14T09:00:00Z","message":{"role":"assistant","content":"Done"}}"#.into(),
+            r#"{"type":"assistant","uuid":"a-1","timestamp":"2026-10-14T09:00:10Z","cwd":"/home/k/src/widgets","message":{"role":"assistant","content":[{"type":"thinking","thinking":"internal"},{"type":"text","text":"Fixed the race in refresh_token and opened PR #42."},{"type":"tool_use","id":"t1","name":"Bash","input":{"cmd":"ls"}}]}}"#.into(),
+            // Assistant with only thinking/tool_use (no text) -> skipped.
+            r#"{"type":"assistant","uuid":"a-2","timestamp":"2026-10-14T09:00:12Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hidden"},{"type":"tool_use","id":"t2","name":"Read","input":{"path":"/tmp/x"}}]}}"#.into(),
+            // Sidechain assistant reply -> skipped.
+            r#"{"type":"assistant","isSidechain":true,"uuid":"a-3","timestamp":"2026-10-14T09:00:13Z","message":{"role":"assistant","content":"subagent answer"}}"#.into(),
+            // Assistant reply with secret -> rejected by secret scanner.
+            r#"{"type":"assistant","uuid":"a-sec","timestamp":"2026-10-14T09:00:14Z","message":{"role":"assistant","content":"Found token ghp_abc123456789"}}"#.into(),
             "not json".into(),
         ]
         .join("\n");
         let (lines, secret) = transcript_lines(file.as_bytes(), "-home-k-src-widgets", now());
         assert_eq!(
             texts(&lines),
-            ["Fix the flaky auth refresh test", "Then open a PR"]
+            [
+                "Fix the flaky auth refresh test",
+                "Then open a PR",
+                "Claude: Fixed the race in refresh_token and opened PR #42.",
+            ]
         );
-        assert_eq!(secret, 1);
+        assert_eq!(secret, 2);
         assert_eq!(lines[0].locator(), Some("widgets"));
+        assert_eq!(lines[2].reference(), Some("a-1"));
         assert_eq!(
             rfc3339(lines[0].captured().unwrap()),
             "2026-10-14T09:00:00Z"
@@ -774,18 +847,22 @@ mod tests {
     }
 
     #[test]
-    fn streaming_parser_skips_giant_assistant_and_tool_result_lines() {
+    fn streaming_parser_caps_assistant_text_and_skips_giant_tool_and_thinking_lines() {
         let blob = "x".repeat(300 * 1024);
         let file = [
             // First user prompt.
             r#"{"type":"user","uuid":"u-1","timestamp":"2026-10-14T09:00:00Z","cwd":"/home/k/src/app","message":{"role":"user","content":"First prompt"}}"#.to_owned(),
-            // 300 KiB assistant line with `"type"` first (fast prefix skip).
+            // 300 KiB assistant line with plain text -> capped cleanly to MAX_ASSISTANT_TEXT.
             format!(
-                r#"{{"type":"assistant","uuid":"a-1","timestamp":"2026-10-14T09:01:00Z","message":{{"role":"assistant","content":[{{"type":"text","text":"{blob}"}}]}}}}"#
+                r#"{{"type":"assistant","uuid":"a-1","timestamp":"2026-10-14T09:01:00Z","cwd":"/home/k/src/app","message":{{"role":"assistant","content":[{{"type":"text","text":"{blob}"}}]}}}}"#
             ),
-            // 300 KiB assistant line with `"parentUuid"` before `"type"` (streaming visitor skip).
+            // 300 KiB assistant line with only thinking + tool_use -> skipped completely.
             format!(
                 r#"{{"parentUuid":"u-1","isSidechain":false,"type":"assistant","uuid":"a-2","timestamp":"2026-10-14T09:01:30Z","message":{{"role":"assistant","content":[{{"type":"thinking","thinking":"{blob}"}},{{"type":"tool_use","id":"t1","input":{{"data":"{blob}"}}}}]}}}}"#
+            ),
+            // 300 KiB progress line -> O(1) prefix skipped.
+            format!(
+                r#"{{"type":"progress","uuid":"p-1","timestamp":"2026-10-14T09:01:45Z","data":"{blob}"}}"#
             ),
             // 300 KiB user tool_result block (no toolUseResult field).
             format!(
@@ -803,10 +880,15 @@ mod tests {
         ]
         .join("\n");
         let (lines, secret) = transcript_lines(file.as_bytes(), "fallback", now());
-        assert_eq!(texts(&lines), ["First prompt", "Second\nprompt\npart two"]);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text(), "First prompt");
+        assert!(lines[1].text().starts_with("Claude: xxx"));
+        assert_eq!(lines[1].text().len(), crate::feed::MAX_ASSISTANT_TEXT);
+        assert_eq!(lines[2].text(), "Second\nprompt\npart two");
         assert_eq!(secret, 1);
         assert_eq!(lines[0].reference(), Some("u-1"));
-        assert_eq!(lines[1].reference(), Some("u-2"));
-        assert_eq!(lines[1].locator(), Some("app"));
+        assert_eq!(lines[1].reference(), Some("a-1"));
+        assert_eq!(lines[2].reference(), Some("u-2"));
+        assert_eq!(lines[2].locator(), Some("app"));
     }
 }

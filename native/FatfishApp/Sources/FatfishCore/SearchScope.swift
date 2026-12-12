@@ -30,9 +30,9 @@ public enum Feeder: String, CaseIterable, Hashable, Sendable {
         case .note: "Notes you or your agents write"
         case .window: "The text of the front window, when you press its capture shortcut"
         case .shell: "Commands from your shell history"
-        case .transcript: "Prompts you typed to Claude Code"
-        case .codex: "Prompts you typed to Codex"
-        case .cursor: "Prompts you typed to Cursor"
+        case .transcript: "Conversations with Claude Code"
+        case .codex: "Conversations with Codex"
+        case .cursor: "Conversations with Cursor"
         }
     }
 

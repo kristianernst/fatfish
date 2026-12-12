@@ -36,6 +36,26 @@ const DAYS: i64 = 30;
 const MAX_CHUNK_LINES: usize = 500;
 const MAX_CHUNK_BYTES: usize = 7 * 1024 * 1024;
 const MAX_TEXT: usize = 32 * 1024;
+/// Cap stored assistant replies so explanations and decisions stay searchable
+/// without letting giant generated code dumps drown ranking or quota.
+const MAX_ASSISTANT_TEXT: usize = 4 * 1024;
+
+/// Formats a coding-agent plain-text reply with its speaker prefix (`Claude: ...`,
+/// `Codex: ...`, `Cursor: ...`), cleaned and capped to `MAX_ASSISTANT_TEXT`.
+fn format_assistant_reply(agent: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let prefix = format!("{agent}: ");
+    let body_cap = MAX_ASSISTANT_TEXT.saturating_sub(prefix.len());
+    let cleaned = clean(cut(trimmed, body_cap));
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(format!("{prefix}{cleaned}"))
+}
 
 fn utc_second(at: OffsetDateTime) -> OffsetDateTime {
     let utc = at.to_offset(UtcOffset::UTC);

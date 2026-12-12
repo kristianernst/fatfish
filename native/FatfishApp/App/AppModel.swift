@@ -1020,19 +1020,25 @@ final class AppModel {
         return combined
     }
 
+    private static func redactionSuffix(_ sanitized: SanitizedContext) -> String {
+        guard sanitized.redactionCount > 0 else { return "" }
+        return " (\(sanitized.redactionCount) redacted)"
+    }
+
     func sendToAgent(item: MomentItem, destination: InstalledAgentTarget) async {
         let fullText = (try? await client.text(of: item.id)) ?? item.body
         let stamp = "\(clock.day(item.capturedAt)) · \(clock.time(item.capturedAt))"
-        let brief = AgentHandoffFormatter.prompt(for: item, fullText: fullText, timestamp: stamp)
+        let brief = AgentHandoffFormatter.sanitizedPrompt(for: item, fullText: fullText, timestamp: stamp)
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(brief, forType: .string)
+        NSPasteboard.general.setString(brief.text, forType: .string)
+        let suffix = Self.redactionSuffix(brief)
         if !isSynthetic, let url = destination.appURL {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
-            showToast("Copied for \(destination.destination.name) · press ⌘V")
+            showToast("Copied for \(destination.destination.name)\(suffix) · press ⌘V")
         } else {
-            showToast("Copied for \(destination.destination.name)")
+            showToast("Copied for \(destination.destination.name)\(suffix)")
         }
     }
 
@@ -1044,26 +1050,27 @@ final class AppModel {
             }
         }
         let stamp = "\(clock.day(moment.startedAt)) · \(clock.time(moment.startedAt))"
-        let brief = AgentHandoffFormatter.prompt(for: moment, fullTexts: texts, timestamp: stamp)
+        let brief = AgentHandoffFormatter.sanitizedPrompt(for: moment, fullTexts: texts, timestamp: stamp)
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(brief, forType: .string)
+        NSPasteboard.general.setString(brief.text, forType: .string)
+        let suffix = Self.redactionSuffix(brief)
         if !isSynthetic, let url = destination.appURL {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
-            showToast("Copied for \(destination.destination.name) · press ⌘V")
+            showToast("Copied for \(destination.destination.name)\(suffix) · press ⌘V")
         } else {
-            showToast("Copied for \(destination.destination.name)")
+            showToast("Copied for \(destination.destination.name)\(suffix)")
         }
     }
 
     func copyAgentPrompt(for item: MomentItem) async {
         let fullText = (try? await client.text(of: item.id)) ?? item.body
         let stamp = "\(clock.day(item.capturedAt)) · \(clock.time(item.capturedAt))"
-        let brief = AgentHandoffFormatter.prompt(for: item, fullText: fullText, timestamp: stamp)
+        let brief = AgentHandoffFormatter.sanitizedPrompt(for: item, fullText: fullText, timestamp: stamp)
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(brief, forType: .string)
-        showToast("Copied agent prompt")
+        NSPasteboard.general.setString(brief.text, forType: .string)
+        showToast("Copied context\(Self.redactionSuffix(brief))")
     }
 
     func copyAgentPrompt(for moment: Moment) async {
@@ -1074,10 +1081,10 @@ final class AppModel {
             }
         }
         let stamp = "\(clock.day(moment.startedAt)) · \(clock.time(moment.startedAt))"
-        let brief = AgentHandoffFormatter.prompt(for: moment, fullTexts: texts, timestamp: stamp)
+        let brief = AgentHandoffFormatter.sanitizedPrompt(for: moment, fullTexts: texts, timestamp: stamp)
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(brief, forType: .string)
-        showToast("Copied agent prompt")
+        NSPasteboard.general.setString(brief.text, forType: .string)
+        showToast("Copied context\(Self.redactionSuffix(brief))")
     }
 
     func copyCLIRecallCommand(for item: MomentItem) {

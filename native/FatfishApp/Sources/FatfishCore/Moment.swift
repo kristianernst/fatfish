@@ -72,7 +72,11 @@ public struct Moment: Identifiable, Hashable, Sendable {
         let sorted = items.sorted { ($0.capturedAt, $0.id) > ($1.capturedAt, $1.id) }
         guard let newest = sorted.first, let oldest = sorted.last else { return nil }
         self.id = id ?? oldest.id
-        self.title = title ?? (sorted.first { $0.kind == .appshot } ?? newest).title
+        self.title = title ?? (
+            sorted.first { $0.kind == .appshot }
+                ?? sorted.first { $0.agentReply == nil }
+                ?? newest
+        ).title
         self.items = sorted
         self.startedAt = startedAt ?? oldest.capturedAt
     }

@@ -22,8 +22,8 @@ use super::jsonl::{
     DirListingCache, FileStat, JsonlReader, list_dir, lstat_regular, open_regular_nofollow,
 };
 use super::{
-    DAYS, MAX_TEXT, OptStr, ParseCounts, check_window, clean, cut, home, push_line, utc_second,
-    window_start,
+    DAYS, MAX_TEXT, OptStr, ParseCounts, check_window, clean, cut, format_assistant_reply, home,
+    push_line, utc_second, window_start,
 };
 use crate::{Cli, Fail};
 
@@ -206,6 +206,7 @@ struct CursorPrompt {
     text: String,
     /// Own time from an exact `<timestamp>` tag (JSON RFC3339 filled in by caller).
     own_at: Option<OffsetDateTime>,
+    is_assistant: bool,
 }
 
 enum CursorRole {
@@ -586,8 +587,7 @@ impl<'de> Deserialize<'de> for CursorLine<'de> {
                 let mut timestamp = TimestampField::Absent;
                 let mut content = CursorContent::InvalidShape;
                 while let Some(key) = map.next_key::<LineField>()? {
-                    let skip_body = is_turn_ended
-                        || matches!(role, CursorRole::Assistant | CursorRole::Unknown);
+                    let skip_body = is_turn_ended || matches!(role, CursorRole::Unknown);
                     match key {
                         LineField::Type => {
                             if map.next_value::<OptStr<'de>>()?.0.as_deref() == Some("turn_ended") {
@@ -601,10 +601,7 @@ impl<'de> Deserialize<'de> for CursorLine<'de> {
                             } else {
                                 role = match map.next_value::<OptStr<'de>>()?.0.as_deref() {
                                     Some("user") => CursorRole::User,
-                                    Some("assistant") => {
-                                        content = CursorContent::InvalidShape;
-                                        CursorRole::Assistant
-                                    }
+                                    Some("assistant") => CursorRole::Assistant,
                                     Some(_) => {
                                         content = CursorContent::InvalidShape;
                                         CursorRole::Unknown
@@ -651,20 +648,21 @@ enum CursorPromptOutcome {
     UnknownShape,
 }
 
-/// Typed prompt from one Cursor JSONL record, or quiet skip / exact skip bucket.
+/// Typed user prompt or Cursor assistant plain-text reply from one Cursor JSONL record.
 /// Strip injected context before secret/empty. The `<timestamp>` prefix is never
-/// part of the stored text (only `<user_query>` is kept).
+/// part of the stored text (only `<user_query>` is kept for user turns, and plain
+/// `text` blocks for assistant turns).
 fn cursor_prompt(entry: &CursorLine<'_>) -> CursorPromptOutcome {
     // Control records: {"type":"turn_ended",…} — quiet skip (CursorDump).
     if entry.is_turn_ended {
         return CursorPromptOutcome::SkipQuiet;
     }
-    match entry.role {
-        CursorRole::User => {}
-        CursorRole::Assistant => return CursorPromptOutcome::SkipQuiet,
+    let is_assistant = match entry.role {
+        CursorRole::User => false,
+        CursorRole::Assistant => true,
         CursorRole::Unknown => return CursorPromptOutcome::UnknownRole,
         CursorRole::MissingOrNonStr => return CursorPromptOutcome::UnknownShape,
-    }
+    };
     let joined: Cow<'_, str> = match &entry.content {
         CursorContent::InvalidShape => return CursorPromptOutcome::UnknownShape,
         CursorContent::Str(s) => Cow::Borrowed(s.as_ref()),
@@ -674,6 +672,16 @@ fn cursor_prompt(entry: &CursorLine<'_>) -> CursorPromptOutcome {
             many => Cow::Owned(many.join("\n")),
         },
     };
+    if is_assistant {
+        let Some(reply) = format_assistant_reply("Cursor", &joined) else {
+            return CursorPromptOutcome::SkipQuiet;
+        };
+        return CursorPromptOutcome::Prompt(CursorPrompt {
+            text: reply,
+            own_at: None,
+            is_assistant: true,
+        });
+    }
     // Tag parse before stripping to user_query; malformed tags fall back (not an error).
     let tagged = cursor_tagged_time(&joined);
     // Strip to <user_query> before secret/empty (no tag => harness context only).
@@ -690,6 +698,7 @@ fn cursor_prompt(entry: &CursorLine<'_>) -> CursorPromptOutcome {
     CursorPromptOutcome::Prompt(CursorPrompt {
         text: clean(cut(text, MAX_TEXT)),
         own_at: tagged,
+        is_assistant: false,
     })
 }
 
@@ -756,6 +765,10 @@ fn finalize_cursor_prompts(
     now: OffsetDateTime,
     counts: &mut ParseCounts,
 ) -> Vec<Line> {
+    // Ignore injected/subagent-only transcripts that contain zero real human prompts.
+    if !prompts.iter().any(|(p, _)| !p.is_assistant) {
+        return Vec::new();
+    }
     let since = window_start(now);
     let first_parsed = prompts
         .iter()
@@ -768,10 +781,17 @@ fn finalize_cursor_prompts(
 
     let mut lines = Vec::new();
     let mut prompt_n: u64 = 0;
+    let mut reply_n: u64 = 0;
     let mut last_parsed: Option<OffsetDateTime> = None;
     let locator = (!locator.is_empty()).then_some(locator);
     for (prompt, bad_time) in prompts {
-        prompt_n += 1;
+        let raw_ref = if prompt.is_assistant {
+            reply_n += 1;
+            format!("{session_id}:a:{reply_n}")
+        } else {
+            prompt_n += 1;
+            format!("{session_id}:{prompt_n}")
+        };
         if bad_time {
             counts.skip.bad_timestamp += 1;
             continue;
@@ -793,7 +813,6 @@ fn finalize_cursor_prompts(
         if !check_window(at, since, now, counts) {
             continue;
         }
-        let raw_ref = format!("{session_id}:{prompt_n}");
         let captured = utc_second(at);
         push_line(
             &mut lines,
@@ -1064,13 +1083,15 @@ mod tests {
     }
 
     #[test]
-    fn keeps_typed_cursor_prompts_only() {
+    fn keeps_typed_cursor_prompts_and_assistant_text_replies() {
         let session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         let file = [
             // Typed prompt with harness wrapper.
             r#"{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Wednesday, Oct 14, 2026, 9:00 AM (UTC+0)</timestamp>\n<user_query>Fix the flaky auth refresh test</user_query>"}]}}"#.to_string(),
-            // Assistant + tool_use — skip.
-            r#"{"role":"assistant","message":{"content":[{"type":"text","text":"Done"},{"type":"tool_use","name":"Read","input":{"path":"/x"}}]}}"#.to_string(),
+            // Assistant plain text + tool_use -> keeps text only, drops tool_use.
+            r#"{"role":"assistant","message":{"content":[{"type":"text","text":"Fixed auth refresh and verified tests pass."},{"type":"tool_use","name":"Read","input":{"path":"/x"}}]}}"#.to_string(),
+            // Assistant with only tool_use -> quiet skip.
+            r#"{"role":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"path":"/y"}}]}}"#.to_string(),
             // Injected harness notification — skip.
             r#"{"role":"user","message":{"content":[{"type":"text","text":"<user_query>A subagent has completed its task</user_query>"}]}}"#.to_string(),
             // Attachment-ish context with no user_query — skip.
@@ -1088,12 +1109,21 @@ mod tests {
             cursor_lines(file.as_bytes(), session, "widgets", mtime, None, now());
         assert_eq!(
             texts(&lines),
-            ["Fix the flaky auth refresh test", "Then open a PR"]
+            [
+                "Fix the flaky auth refresh test",
+                "Cursor: Fixed auth refresh and verified tests pass.",
+                "Then open a PR",
+            ]
         );
         assert_eq!(secret, 1);
         assert_eq!(skip.total(), 0, "{skip:?}");
         assert_eq!(lines[0].feeder(), Feeder::Cursor);
         assert_eq!(lines[0].reference(), Some(format!("{session}:1").as_str()));
+        assert_eq!(
+            lines[1].reference(),
+            Some(format!("{session}:a:1").as_str())
+        );
+        assert_eq!(lines[2].reference(), Some(format!("{session}:3").as_str()));
         assert_eq!(lines[0].locator(), Some("widgets"));
         assert_eq!(
             rfc3339(lines[0].captured().unwrap()),
@@ -1506,18 +1536,20 @@ mod tests {
         .join("\n");
         let (lines, secret, skip) =
             cursor_lines(file.as_bytes(), session, "widgets", now(), None, now());
-        assert_eq!(
-            texts(&lines),
-            [
-                "first cursor prompt",
-                "with tool attachment",
-                "final cursor prompt",
-            ]
-        );
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0].text(), "first cursor prompt");
+        assert!(lines[1].text().starts_with("Cursor: zzz"));
+        assert_eq!(lines[1].text().len(), crate::feed::MAX_ASSISTANT_TEXT);
+        assert!(lines[2].text().starts_with("Cursor: zzz"));
+        assert_eq!(lines[2].text().len(), crate::feed::MAX_ASSISTANT_TEXT);
+        assert_eq!(lines[3].text(), "with tool attachment");
+        assert_eq!(lines[4].text(), "final cursor prompt");
         assert_eq!(
             refs(&lines),
             [
                 format!("{session}:1"),
+                format!("{session}:a:1"),
+                format!("{session}:a:2"),
                 format!("{session}:2"),
                 format!("{session}:6"),
             ]
@@ -1525,6 +1557,8 @@ mod tests {
         assert_eq!(
             captured_rfc3339(&lines),
             [
+                "2026-10-14T09:00:00Z",
+                "2026-10-14T09:00:00Z",
                 "2026-10-14T09:00:00Z",
                 "2026-10-14T09:00:00Z",
                 "2026-10-14T09:00:00Z",

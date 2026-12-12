@@ -415,6 +415,13 @@ fn reverse_dns_label(raw: &str) -> Option<String> {
     }
 }
 
+fn is_agent_reply_snippet(snippet: &str) -> bool {
+    let trimmed = snippet.trim_start();
+    trimmed.starts_with("Claude: ")
+        || trimmed.starts_with("Codex: ")
+        || trimmed.starts_with("Cursor: ")
+}
+
 fn derive_title(cluster: &[ParsedHit<'_>], apps: &[String]) -> String {
     let best = cluster
         .iter()
@@ -423,7 +430,11 @@ fn derive_title(cluster: &[ParsedHit<'_>], apps: &[String]) -> String {
             if candidate.is_empty() {
                 return None;
             }
-            let score = title_score(entry.hit.feeder, &candidate);
+            let is_reply = matches!(
+                entry.hit.feeder,
+                Feeder::Transcript | Feeder::Codex | Feeder::Cursor
+            ) && is_agent_reply_snippet(&entry.hit.snippet);
+            let score = title_score(entry.hit.feeder, &candidate, is_reply);
             Some((score, entry.unix_ns, entry.hit.id.as_str(), candidate))
         })
         .max_by(|a, b| {
@@ -441,11 +452,17 @@ fn derive_title(cluster: &[ParsedHit<'_>], apps: &[String]) -> String {
     }
 }
 
-fn title_score(feeder: Feeder, candidate: &str) -> i32 {
+fn title_score(feeder: Feeder, candidate: &str, is_agent_reply: bool) -> i32 {
     let base = match feeder {
         Feeder::Note => 50,
         Feeder::Git => 48,
-        Feeder::Transcript | Feeder::Codex | Feeder::Cursor => 45,
+        Feeder::Transcript | Feeder::Codex | Feeder::Cursor => {
+            if is_agent_reply {
+                36
+            } else {
+                45
+            }
+        }
         Feeder::Window => 42,
         Feeder::Shell => 25,
     };
@@ -505,6 +522,9 @@ fn strip_leading_markers(line: &str) -> String {
             s.strip_prefix("- ")
                 .or_else(|| s.strip_prefix("* "))
                 .or_else(|| s.strip_prefix("• "))
+                .or_else(|| s.strip_prefix("Claude: "))
+                .or_else(|| s.strip_prefix("Codex: "))
+                .or_else(|| s.strip_prefix("Cursor: "))
                 .map(str::trim_start)
         };
         match next {
