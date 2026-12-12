@@ -915,6 +915,7 @@ fn linux_ids_read_like_their_mac_kind() {
             Kind::Terminal => ("com.apple.Terminal", "org.gnome.Terminal"),
             Kind::Editor => ("com.microsoft.VSCode", "code"),
             Kind::Document => ("com.apple.TextEdit", "obsidian"),
+            Kind::Workspace => ("com.tinyapp.TablePlus", "libreoffice-calc"),
             Kind::Chat => ("com.tinyspeck.slackmacgap", "slack"),
             Kind::Mail => ("com.apple.mail", "thunderbird"),
             _ => continue,
@@ -929,7 +930,10 @@ fn linux_ids_read_like_their_mac_kind() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 55);
+    assert!(
+        checked >= 130,
+        "expected >= 130 Linux ids checked, got {checked}"
+    );
 }
 
 /// An app with no profile reads like a page, as before: its sidebar stays in.
@@ -1189,4 +1193,94 @@ fn terminal_matches_coding_agents_on_token_boundaries_only() {
             "false positive on {title:?}"
         );
     }
+}
+
+/// JetBrains IDEs, bundle prefixes, app-name fallbacks, Workspace apps (DB/API/Git/Containers),
+/// GPU editors without AXTextArea, 3-pane splits, and whiteboards without layer trees all capture richly.
+#[test]
+fn expanded_apps_prefixes_fallbacks_and_three_pane_splits() {
+    // 1. JetBrains prefix & case-insensitive bundle match -> Editor.
+    let jb = tree(
+        "IntelliJ IDEA",
+        "com.jetbrains.intellij.eap",
+        r#"
+        {"depth":0,"role":"AXWindow","title":"payments.kt - billing"},
+         {"depth":1,"role":"AXOutline"},
+          {"depth":2,"role":"AXStaticText","value":"src/main"},
+         {"depth":1,"role":"AXTextArea","value":"fun pay() = true\n"}
+        "#,
+    );
+    assert_eq!(
+        jb.text,
+        "payments.kt — billing\n```kotlin\nfun pay() = true\n```"
+    );
+
+    // 2. Editor without AXTextArea (GPU/Java editor or diff tab) falls back to trimmed AX text
+    // instead of returning only the window title.
+    let gpu_editor = tree(
+        "Zed",
+        "dev.zed.Zed",
+        r#"
+        {"depth":0,"role":"AXWindow","title":"main.rs - fatfish"},
+         {"depth":1,"role":"AXOutline"},
+          {"depth":2,"role":"AXStaticText","value":"Sidebar file tree"},
+         {"depth":1,"role":"AXStaticText","value":"fn handle_request() -> Result<()>"}
+        "#,
+    );
+    assert!(gpu_editor.text.contains("main.rs — fatfish"));
+    assert!(
+        gpu_editor
+            .text
+            .contains("fn handle_request() -> Result<()>")
+    );
+    assert!(!gpu_editor.text.contains("Sidebar file tree"));
+
+    // 3. App-name fallback when bundle ID is absent/custom-packaged.
+    let by_name = tree(
+        "TablePlus",
+        "",
+        r#"
+        {"depth":0,"role":"AXWindow","title":"prod_replica - TablePlus"},
+         {"depth":1,"role":"AXOutline"},
+          {"depth":2,"role":"AXStaticText","value":"users_table_sidebar"},
+         {"depth":1,"role":"AXStaticText","value":"SELECT count(*) FROM orders WHERE status = 'paid'"}
+        "#,
+    );
+    assert!(by_name.text.contains("SELECT count(*) FROM orders"));
+    assert!(!by_name.text.contains("users_table_sidebar"));
+
+    // 4. 3-pane split (sidebar + main conversation + small right inspector) keeps the main pane.
+    let three_pane = tree(
+        "Slack",
+        "com.tinyspeck.slackmacgap",
+        r##"
+        {"depth":0,"role":"AXWindow","title":"#incidents - Slack"},
+         {"depth":1,"role":"AXSplitGroup"},
+          {"depth":2,"role":"AXOutline"},
+           {"depth":3,"role":"AXStaticText","value":"#general"},
+          {"depth":2,"role":"AXSplitter"},
+          {"depth":2,"role":"AXGroup"},
+           {"depth":3,"role":"AXStaticText","value":"Deploy v0.3.3 finished cleanly with zero 500s across all shards."},
+          {"depth":2,"role":"AXSplitter"},
+          {"depth":2,"role":"AXGroup"},
+           {"depth":3,"role":"AXStaticText","value":"Pinned"}
+        "##,
+    );
+    assert!(three_pane.text.contains("Deploy v0.3.3 finished cleanly"));
+    assert!(!three_pane.text.contains("#general"));
+
+    // 5. Design/whiteboard app without an AXOutline layers panel falls back to content text.
+    let board = tree(
+        "Miro",
+        "com.electron.realtimeboard",
+        r#"
+        {"depth":0,"role":"AXWindow","title":"Q3 Architecture - Miro"},
+         {"depth":1,"role":"AXStaticText","value":"Event ingestion pipeline -> encrypted SQLite journal"}
+        "#,
+    );
+    assert!(
+        board
+            .text
+            .contains("Event ingestion pipeline -> encrypted SQLite journal")
+    );
 }

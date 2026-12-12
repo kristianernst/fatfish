@@ -62,6 +62,9 @@ enum Kind {
     /// The smallest subtree holding every text area (a note's body, a block editor's blocks),
     /// else the window, without sidebars, under the title or the document's first line.
     Document,
+    /// Structured workspace / developer tool (DB clients, API clients, Git GUIs, containers,
+    /// spreadsheets, calendars, issue trackers): main pane without nav sidebars, under the title.
+    Workspace,
     /// The window without sidebars, its end kept (newest last), under the title.
     Chat,
     /// A chat with a coding or AI agent: like `Chat`, with a blank line before each speaker's
@@ -78,31 +81,68 @@ enum Kind {
 
 /// Apps by bundle id: the Mac's, then the Linux walker's (Flatpak or Snap id, desktop-file id,
 /// else the lowercased X11 class). Browsers read like any unlisted app; they are here to say so.
-const APPS: [(Kind, &[&str]); 9] = [
+const APPS: [(Kind, &[&str]); 10] = [
     (
         Kind::Page,
         &[
             "com.google.Chrome",
+            "com.google.Chrome.beta",
+            "com.google.Chrome.dev",
+            "com.google.Chrome.canary",
             "com.apple.Safari",
             "com.apple.SafariTechnologyPreview",
             "company.thebrowser.Browser",
             "company.thebrowser.dia",
+            "ai.perplexity.comet",
             "com.microsoft.edgemac",
+            "com.microsoft.edgemac.Beta",
+            "com.microsoft.edgemac.Dev",
+            "com.microsoft.edgemac.Canary",
             "com.brave.Browser",
+            "com.brave.Browser.beta",
+            "com.brave.Browser.nightly",
             "org.mozilla.firefox",
             "org.mozilla.firefoxdeveloperedition",
+            "org.mozilla.firefoxbeta",
             "org.mozilla.nightly",
+            "io.gitlab.librewolf-community",
+            "net.mullvad.mullvadbrowser",
+            "net.waterfox.waterfox",
+            "org.mozilla.floorp",
             "com.duckduckgo.macos.browser",
             "app.zen-browser.zen",
             "com.kagi.kagimacos",
+            "com.vivaldi.Vivaldi",
+            "com.operasoftware.Opera",
+            "com.operasoftware.OperaGX",
+            "com.operasoftware.OperaAir",
+            "com.sigmaos.sigmaos.macos",
+            "io.wavebox.wavebox",
+            "com.pushplaylabs.sidekick",
+            "net.imput.helium",
+            "com.electron.min",
             "google-chrome",
             "google-chrome-stable",
+            "google-chrome-beta",
+            "google-chrome-unstable",
             "chromium",
             "chromium-browser",
             "org.chromium.Chromium",
             "firefox",
+            "firefox-esr",
+            "librewolf",
+            "waterfox",
+            "floorp",
             "brave-browser",
             "microsoft-edge",
+            "vivaldi-stable",
+            "vivaldi",
+            "opera",
+            "org.gnome.Epiphany",
+            "epiphany",
+            "org.kde.falkon",
+            "falkon",
+            "qutebrowser",
         ],
     ),
     (
@@ -110,15 +150,29 @@ const APPS: [(Kind, &[&str]); 9] = [
         &[
             "com.apple.Terminal",
             "com.mitchellh.ghostty",
+            "com.mitchellh.ghostty.debug",
             "com.googlecode.iterm2",
             "dev.warp.Warp-Stable",
+            "dev.warp.Warp-Preview",
             "com.github.wez.wezterm",
             "net.kovidgoyal.kitty",
             "org.alacritty",
+            "co.zeit.hyper",
+            "org.tabby",
+            "com.raphaelamorim.rio",
+            "dev.commandline.waveterm",
+            "org.contourterminal.Contour",
+            "com.termius-dmg.mac",
+            "io.codinn.CoreShell",
+            "com.panic.Prompt3",
+            "com.lemonmojo.RoyalTSX.App",
+            "com.vandyke.SecureCRT",
             "org.gnome.Terminal",
             "gnome-terminal",
             "org.gnome.Console",
             "kgx",
+            "org.gnome.Ptyxis",
+            "ptyxis",
             "org.kde.konsole",
             "konsole",
             "org.wezfurlong.wezterm",
@@ -126,7 +180,23 @@ const APPS: [(Kind, &[&str]); 9] = [
             "alacritty",
             "foot",
             "xterm",
+            "uxterm",
             "xfce4-terminal",
+            "com.gexperts.Tilix",
+            "tilix",
+            "terminator",
+            "guake",
+            "yakuake",
+            "terminology",
+            "sakura",
+            "mate-terminal",
+            "lxterminal",
+            "st",
+            "urxvt",
+            "ghostty",
+            "warp-terminal",
+            "tabby",
+            "hyper",
         ],
     ),
     (
@@ -134,24 +204,93 @@ const APPS: [(Kind, &[&str]); 9] = [
         &[
             "com.microsoft.VSCode",
             "com.microsoft.VSCodeInsiders",
+            "com.microsoft.VSCodeExploration",
             "com.todesktop.230313mzl4w4u92", // Cursor
             "com.exafunction.windsurf",
+            "com.exafunction.windsurfNext",
             "com.google.antigravity",
             "com.vscodium",
             "dev.kiro.desktop",
+            "com.trae.app",
+            "com.pearai.app",
+            "com.voideditor.code",
+            "co.posit.positron",
             "com.apple.dt.Xcode",
             "dev.zed.Zed",
             "dev.zed.Zed-Preview",
             "dev.zed.Zed-Nightly",
             "com.sublimetext.4",
+            "com.sublimetext.3",
+            "com.panic.Nova",
+            "com.barebones.bbedit",
+            "com.coteditor.CotEditor",
+            "austincondiff.CodeEdit",
+            "com.neovide.neovide",
+            "org.vim.MacVim",
+            "com.qvacua.VimR",
+            "org.gnu.Emacs",
+            "dev.lapce.Lapce",
+            "com.jetbrains.intellij",
+            "com.jetbrains.intellij.ce",
+            "com.jetbrains.WebStorm",
+            "com.jetbrains.pycharm",
+            "com.jetbrains.pycharm.ce",
+            "com.jetbrains.rustrover",
+            "com.jetbrains.goland",
+            "com.jetbrains.CLion",
+            "com.jetbrains.PhpStorm",
+            "com.jetbrains.rider",
+            "com.jetbrains.rubymine",
+            "com.jetbrains.datagrip",
+            "com.jetbrains.fleet",
+            "com.jetbrains.AppCode",
+            "com.jetbrains.Aqua",
+            "com.jetbrains.Writerside",
+            "com.jetbrains.dataspell",
+            "com.google.android.studio",
+            "com.rstudio.desktop",
+            "org.spyder-ide.Spyder",
+            "org.eclipse.platform.ide",
+            "cc.arduino.IDE2",
+            "com.macromates.TextMate",
+            "dev.pulsar-edit.pulsar",
+            "org.jupyter.jupyterlab-desktop",
+            "org.qt-project.qtcreator",
+            "org.godotengine.godot",
+            "com.unity3d.UnityEditor5.x",
             "code",
             "code-oss",
             "com.visualstudio.code",
             "cursor",
+            "windsurf",
             "codium",
             "com.vscodium.codium",
             "dev.zed.zed",
             "sublime_text",
+            "neovide",
+            "emacs",
+            "gvim",
+            "lapce",
+            "jetbrains-idea",
+            "jetbrains-idea-ce",
+            "jetbrains-webstorm",
+            "jetbrains-pycharm",
+            "jetbrains-pycharm-ce",
+            "jetbrains-rustrover",
+            "jetbrains-goland",
+            "jetbrains-clion",
+            "jetbrains-phpstorm",
+            "jetbrains-rider",
+            "jetbrains-rubymine",
+            "jetbrains-datagrip",
+            "jetbrains-fleet",
+            "android-studio",
+            "geany",
+            "mousepad",
+            "kdevelop",
+            "qtcreator",
+            "eclipse",
+            "rstudio",
         ],
     ),
     (
@@ -161,14 +300,65 @@ const APPS: [(Kind, &[&str]); 9] = [
             "net.shinyfrog.bear",
             "md.obsidian",
             "notion.id",
-            "com.linear",
+            "com.lukilabs.lukiapp", // Craft
+            "com.electron.logseq",
+            "com.roamresearch.desktop-app",
+            "app.reflect.ReflectDesktop",
+            "inc.tana.desktop",
+            "io.capacities.app",
+            "com.anytype.anytype",
+            "project.meta.heptabase",
+            "com.ulyssesapp.mac",
+            "pro.writer.mac", // iA Writer
+            "com.metaclassy.byword",
+            "abnerworks.Typora",
+            "com.brettterpstra.marked2",
+            "com.momenta.agenda.macos",
+            "com.agiletortoise.Drafts-OSX",
+            "com.culturedcode.ThingsMac",
+            "com.todoist.mac.Todoist",
+            "com.omnigroup.OmniFocus4",
+            "com.omnigroup.OmniFocus3",
+            "com.omnigroup.OmniOutliner5",
+            "com.TickTick.task.mac",
             "com.apple.iWork.Pages",
+            "com.apple.freeform",
+            "com.apple.iBooksX",
+            "com.apple.journal",
             "com.microsoft.Word",
+            "com.microsoft.onenote.mac",
             "com.apple.TextEdit",
             "com.apple.Preview",
+            "net.sourceforge.skim-app.skim",
+            "com.readdle.PDFExpert-Mac",
+            "com.adobe.Reader",
+            "com.adobe.Acrobat.Pro",
+            "org.zotero.zotero",
+            "io.readwise.reader",
+            "com.reederapp.5.macOS",
+            "com.ranchero.NetNewsWire-Evergreen",
+            "com.evernote.Evernote",
+            "net.cozic.joplin-desktop",
+            "org.standardnotes.standardnotes",
+            "com.automattic.SimplenoteMac",
+            "com.bloombuilt.dayone-mac",
+            "com.devon-technologies.think3",
+            "com.literatureandlatte.scrivener3",
+            "com.ideasoncanvas.mindnode.macos",
+            "net.xmind.vana.app",
+            "com.goodnotesapp.x",
+            "com.gingerlabs.NotabilityMac",
+            "com.granola.app",
+            "com.goodsnooze.macwhisper",
+            "com.raycast.macos",
             "obsidian",
             "md.obsidian.Obsidian",
             "notion-app",
+            "logseq",
+            "joplin",
+            "anytype",
+            "typora",
+            "zotero",
             "org.gnome.TextEditor",
             "gnome-text-editor",
             "org.gnome.gedit",
@@ -181,6 +371,97 @@ const APPS: [(Kind, &[&str]); 9] = [
             "evince",
             "org.kde.okular",
             "okular",
+            "zathura",
+            "com.github.xournalpp.xournalpp",
+            "com.github.johnfactotum.Foliate",
+        ],
+    ),
+    (
+        Kind::Workspace,
+        &[
+            "com.linear",
+            "com.atlassian.jira",
+            "com.electron.asana",
+            "com.trello.desktop",
+            "com.clickup.desktop-app",
+            "com.monday.desktop",
+            "com.basecamp.bc3-mac",
+            "app.height.desktop",
+            "so.plane.desktop",
+            "io.coda.desktop",
+            "com.airtable.airtable",
+            "com.apple.iWork.Numbers",
+            "com.apple.iWork.Keynote",
+            "com.apple.iCal",
+            "com.apple.reminders",
+            "com.microsoft.Excel",
+            "com.microsoft.Powerpoint",
+            "com.cron.electron", // Notion Calendar
+            "com.flexibits.fantastical2.mac",
+            "com.busymac.busycal3",
+            // Database clients
+            "com.tinyapp.TablePlus",
+            "at.eggerapps.Postico2",
+            "at.eggerapps.Postico",
+            "org.pgadmin.pgadmin4",
+            "org.jkiss.dbeaver.core.product",
+            "com.sequel-ace.sequel-ace",
+            "com.mongodb.compass",
+            "com.redis.RedisInsight-V2",
+            "io.beekeeperstudio.desktop",
+            "com.araeliumgroup.querious",
+            "com.prect.NavicatPremium17",
+            "net.sourceforge.sqlitebrowser",
+            // API, HTTP & network debugging
+            "com.postmanlabs.mac",
+            "com.insomnia.app",
+            "com.usebruno.app",
+            "io.hoppscotch.desktop",
+            "com.luckymarmot.Paw",
+            "com.proxyman.NSProxy",
+            "com.xk72.Charles",
+            "org.wireshark.Wireshark",
+            "io.httpie.desktop",
+            "app.yaak.desktop",
+            "app.kreya.desktop",
+            // Git GUIs
+            "com.github.GitHubClient",
+            "com.DanPristupov.Fork",
+            "com.fournova.Tower3",
+            "com.axosoft.gitkraken",
+            "com.torusknot.SourceTreeNotMAS",
+            "com.sublimemerge",
+            "com.gitbutler.app",
+            "com.syntevo.smartgit",
+            "co.gitup.mac",
+            // Containers, Kubernetes & system developer tools
+            "com.docker.docker",
+            "dev.kdrag0n.MacVirt", // OrbStack
+            "io.rancherdesktop.app",
+            "io.podman_desktop.PodmanDesktop",
+            "com.electron.kontena-lens",
+            "io.kinvolk.headlamp",
+            "com.aptakube.Aptakube",
+            "com.apple.Console",
+            "com.apple.ActivityMonitor",
+            "com.apple.iphonesimulator",
+            // Linux workspaces & dev tools
+            "libreoffice-calc",
+            "libreoffice-impress",
+            "postman",
+            "insomnia",
+            "bruno",
+            "dbeaver",
+            "tableplus",
+            "beekeeper-studio",
+            "pgadmin4",
+            "wireshark",
+            "gitkraken",
+            "sublime_merge",
+            "github-desktop",
+            "docker-desktop",
+            "podman-desktop",
+            "lens",
         ],
     ),
     (
@@ -188,20 +469,56 @@ const APPS: [(Kind, &[&str]); 9] = [
         &[
             "com.tinyspeck.slackmacgap",
             "com.hnc.Discord",
+            "com.hnc.DiscordPTB",
+            "com.hnc.DiscordCanary",
             "com.microsoft.teams2",
+            "com.microsoft.teams",
             "com.apple.MobileSMS",
+            "com.apple.FaceTime",
             "net.whatsapp.WhatsApp",
             "ru.keepcoder.Telegram",
+            "org.telegram.desktop",
             "org.whispersystems.signal-desktop",
             "im.riot.app",
+            "im.beeper.mac",
+            "com.kishanbagaria.jack", // Texts
+            "us.zoom.xos",
+            "com.cisco.webexmeetingsapp",
+            "com.electron.lark",
+            "com.tencent.xinWeChat",
+            "jp.naver.line.mac",
+            "com.viber.osx",
+            "org.zulip.zulip-electron",
+            "Mattermost.Desktop",
+            "chat.rocket",
+            "app.tuple.app",
+            "com.loom.desktop",
+            "co.teamstream.Around",
+            "com.gather.GatherV2",
+            "com.ringcentral.glip",
+            "com.doist.Twist",
+            "org.squidowl.halloy",
+            "com.codeux.apps.textual",
+            "net.limechat.LimeChat",
             "slack",
             "com.slack.Slack",
             "discord",
             "com.discordapp.Discord",
-            "org.telegram.desktop",
             "telegramdesktop",
             "signal",
             "org.signal.Signal",
+            "element-desktop",
+            "zoom",
+            "us.zoom.Zoom",
+            "mattermost-desktop",
+            "zulip",
+            "rocketchat-desktop",
+            "beeper",
+            "org.gnome.Fractal",
+            "im.dino.Dino",
+            "hexchat",
+            "pidgin",
+            "halloy",
         ],
     ),
     (
@@ -210,9 +527,31 @@ const APPS: [(Kind, &[&str]); 9] = [
             "com.anthropic.claudefordesktop",
             "com.openai.codex", // ChatGPT, its Codex build
             "com.openai.chat",
+            "com.openai.atlas",
             "ai.perplexity.mac",
+            "com.google.GeminiMacOS",
             "com.t3tools.t3code",
             "com.conductor.app",
+            "com.quora.poe.electron",
+            "ai.elementlabs.lmstudio",
+            "com.electron.ollama",
+            "jan.ai.app",
+            "app.msty.desktop",
+            "com.anythingllm",
+            "co.podzim.BoltGPT",
+            "com.typingmind.desktop",
+            "com.mindmac.app",
+            "com.block.goose",
+            "ai.opencode.desktop",
+            "com.cherry-ai.CherryStudio",
+            "xyz.chatboxapp.app",
+            "com.sidekicks.app",
+            "com.superset.desktop",
+            "lm-studio",
+            "jan",
+            "msty",
+            "cherrystudio",
+            "chatbox",
         ],
     ),
     (
@@ -222,18 +561,401 @@ const APPS: [(Kind, &[&str]); 9] = [
             "com.microsoft.Outlook",
             "com.superhuman.electron",
             "com.mimestream.Mimestream",
+            "com.readdle.smartemail-Mac", // Spark Classic
+            "com.readdle.SparkDesktop",   // Spark Desktop
+            "it.bloop.airmail2",
+            "io.canarymail.mac",
+            "com.freron.MailMate",
+            "com.postbox-inc.postboxexpress",
+            "ch.protonmail.desktop",
+            "com.hey.app.desktop",
+            "com.shortwave.desktop",
+            "com.fastmail.mac",
+            "com.notion.mail.id",
+            "com.emclient.mail.client",
+            "me.bluemail.mail",
+            "com.mailspring.mailspring",
+            "com.edisonmail.edisonmail",
+            "com.spikenow.spike",
             "thunderbird",
             "org.mozilla.Thunderbird",
+            "eu.betterbird.Betterbird",
+            "betterbird",
             "org.gnome.Evolution",
             "evolution",
+            "org.gnome.Geary",
+            "geary",
+            "org.kde.kmail2",
+            "kmail",
+            "mailspring",
         ],
     ),
-    (Kind::Finder, &["com.apple.finder"]),
-    (Kind::Design, &["com.figma.Desktop"]),
+    (
+        Kind::Finder,
+        &[
+            "com.apple.finder",
+            "com.binarynights.ForkLift",
+            "com.cocoatech.PathFinder",
+            "com.eltima.cmd1",
+            "com.jinghaoshe.qspace.pro",
+            "com.panic.Transmit",
+            "ch.sudo.cyberduck",
+            "org.filezilla-project.filezilla",
+            "io.mountainduck",
+            "org.gnome.Nautilus",
+            "nautilus",
+            "org.kde.dolphin",
+            "dolphin",
+            "thunar",
+            "nemo",
+            "caja",
+            "pcmanfm",
+        ],
+    ),
+    (
+        Kind::Design,
+        &[
+            "com.figma.Desktop",
+            "com.bohemiancoding.sketch3",
+            "com.framer.desktop",
+            "com.adobe.Photoshop",
+            "com.adobe.illustrator",
+            "com.adobe.InDesign",
+            "com.adobe.xd",
+            "com.adobe.PremierePro",
+            "com.adobe.AfterEffects",
+            "com.adobe.LightroomClassicCC7",
+            "com.adobe.mas.lightroomCC",
+            "com.seriflabs.affinitydesigner2",
+            "com.seriflabs.affinityphoto2",
+            "com.seriflabs.affinitypublisher2",
+            "com.pixelmatorteam.pixelmator.x",
+            "com.flyingmeat.Acorn7",
+            "com.canva.CanvaDesktop",
+            "com.electron.realtimeboard", // Miro
+            "com.whimsical.desktop",
+            "org.blenderfoundation.blender",
+            "com.spline.desktop",
+            "app.rive.editor",
+            "com.danielhooper.principle",
+            "com.facebook.OrigamiStudio",
+            "io.protopie.studio",
+            "com.timpler.screenstudio",
+            "com.apple.FinalCut",
+            "com.blackmagic-design.DaVinciResolve",
+            "com.apple.logic10",
+            "com.ableton.live",
+            "org.inkscape.Inkscape",
+            "inkscape",
+            "org.gimp.GIMP",
+            "gimp",
+            "org.kde.krita",
+            "krita",
+            "blender",
+            "figma-linux",
+        ],
+    ),
+];
+
+/// Bundle prefixes for large app families (e.g. JetBrains EAP/Toolbox, Adobe CC, Chrome channels).
+const BUNDLE_PREFIXES: [(Kind, &str); 16] = [
+    (Kind::Editor, "com.jetbrains."),
+    (Kind::Editor, "jetbrains-"),
+    (Kind::Editor, "com.microsoft.vscode"),
+    (Kind::Editor, "dev.zed.zed"),
+    (Kind::Editor, "com.sublimetext."),
+    (Kind::Page, "com.google.chrome."),
+    (Kind::Page, "com.brave.browser."),
+    (Kind::Page, "com.microsoft.edgemac."),
+    (Kind::Page, "org.mozilla.firefox"),
+    (Kind::Page, "com.vivaldi."),
+    (Kind::Page, "com.operasoftware."),
+    (Kind::Terminal, "com.mitchellh.ghostty"),
+    (Kind::Terminal, "dev.warp."),
+    (Kind::Chat, "com.tinyspeck.slackmacgap"),
+    (Kind::Chat, "com.hnc.discord"),
+    (Kind::Design, "com.seriflabs.affinity"),
+];
+
+/// App-name hints used only when a bundle ID is absent, custom-packaged, or unlisted.
+const APP_NAME_HINTS: [(Kind, &[&str]); 9] = [
+    (
+        Kind::Terminal,
+        &[
+            "terminal",
+            "ghostty",
+            "iterm",
+            "iterm2",
+            "warp",
+            "wezterm",
+            "kitty",
+            "alacritty",
+            "hyper",
+            "tabby",
+            "rio",
+            "wave",
+            "termius",
+            "konsole",
+            "tilix",
+            "terminator",
+        ],
+    ),
+    (
+        Kind::Editor,
+        &[
+            "visual studio code",
+            "vs code",
+            "code",
+            "cursor",
+            "windsurf",
+            "antigravity",
+            "vscodium",
+            "kiro",
+            "trae",
+            "zed",
+            "xcode",
+            "sublime text",
+            "nova",
+            "bbedit",
+            "coteditor",
+            "neovide",
+            "macvim",
+            "emacs",
+            "intellij idea",
+            "webstorm",
+            "pycharm",
+            "rustrover",
+            "goland",
+            "clion",
+            "phpstorm",
+            "rider",
+            "rubymine",
+            "datagrip",
+            "fleet",
+            "android studio",
+            "positron",
+            "rstudio",
+        ],
+    ),
+    (
+        Kind::Document,
+        &[
+            "notes",
+            "bear",
+            "obsidian",
+            "notion",
+            "craft",
+            "logseq",
+            "roam research",
+            "reflect",
+            "tana",
+            "capacities",
+            "anytype",
+            "heptabase",
+            "ulysses",
+            "ia writer",
+            "typora",
+            "drafts",
+            "things",
+            "todoist",
+            "omnifocus",
+            "pages",
+            "microsoft word",
+            "word",
+            "onenote",
+            "textedit",
+            "preview",
+            "skim",
+            "pdf expert",
+            "zotero",
+            "granola",
+            "macwhisper",
+            "scrivener",
+            "day one",
+        ],
+    ),
+    (
+        Kind::Workspace,
+        &[
+            "linear",
+            "tableplus",
+            "postico",
+            "pgadmin",
+            "dbeaver",
+            "sequel ace",
+            "mongodb compass",
+            "redis insight",
+            "beekeeper studio",
+            "postman",
+            "insomnia",
+            "bruno",
+            "hoppscotch",
+            "proxyman",
+            "charles",
+            "wireshark",
+            "httpie",
+            "yaak",
+            "github desktop",
+            "fork",
+            "tower",
+            "gitkraken",
+            "sourcetree",
+            "sublime merge",
+            "gitbutler",
+            "docker desktop",
+            "orbstack",
+            "rancher desktop",
+            "podman desktop",
+            "lens",
+            "headlamp",
+            "numbers",
+            "keynote",
+            "microsoft excel",
+            "excel",
+            "microsoft powerpoint",
+            "powerpoint",
+            "calendar",
+            "notion calendar",
+            "fantastical",
+            "reminders",
+            "asana",
+            "trello",
+            "clickup",
+            "airtable",
+            "coda",
+        ],
+    ),
+    (
+        Kind::Chat,
+        &[
+            "slack",
+            "discord",
+            "microsoft teams",
+            "teams",
+            "messages",
+            "facetime",
+            "whatsapp",
+            "telegram",
+            "signal",
+            "element",
+            "beeper",
+            "texts",
+            "zoom",
+            "zoom.us",
+            "webex",
+            "lark",
+            "feishu",
+            "wechat",
+            "zulip",
+            "mattermost",
+            "rocket.chat",
+            "tuple",
+            "loom",
+        ],
+    ),
+    (
+        Kind::Agent,
+        &[
+            "claude",
+            "chatgpt",
+            "codex",
+            "atlas",
+            "perplexity",
+            "gemini",
+            "t3 code",
+            "conductor",
+            "poe",
+            "lm studio",
+            "ollama",
+            "jan",
+            "msty",
+            "anythingllm",
+            "boltai",
+            "typingmind",
+            "goose",
+            "opencode",
+            "cherry studio",
+            "chatbox",
+            "sidekicks",
+        ],
+    ),
+    (
+        Kind::Mail,
+        &[
+            "mail",
+            "microsoft outlook",
+            "outlook",
+            "superhuman",
+            "mimestream",
+            "spark",
+            "spark desktop",
+            "airmail",
+            "canary mail",
+            "mailmate",
+            "proton mail",
+            "hey",
+            "shortwave",
+            "fastmail",
+            "notion mail",
+            "thunderbird",
+            "betterbird",
+            "mailspring",
+        ],
+    ),
+    (
+        Kind::Finder,
+        &[
+            "finder",
+            "forklift",
+            "path finder",
+            "commander one",
+            "qspace",
+            "transmit",
+            "cyberduck",
+            "filezilla",
+            "files",
+            "nautilus",
+            "dolphin",
+        ],
+    ),
+    (
+        Kind::Design,
+        &[
+            "figma",
+            "sketch",
+            "framer",
+            "adobe photoshop",
+            "photoshop",
+            "adobe illustrator",
+            "illustrator",
+            "adobe indesign",
+            "adobe premiere pro",
+            "adobe after effects",
+            "adobe lightroom",
+            "affinity designer",
+            "affinity photo",
+            "affinity publisher",
+            "pixelmator pro",
+            "canva",
+            "miro",
+            "whimsical",
+            "blender",
+            "spline",
+            "rive",
+            "screen studio",
+            "final cut pro",
+            "davinci resolve",
+            "logic pro",
+            "ableton live",
+            "inkscape",
+            "gimp",
+            "krita",
+        ],
+    ),
 ];
 
 /// Coding agents a terminal's title can name, by their command, and what to call them.
-const AGENTS: [(&str, &str); 9] = [
+const AGENTS: [(&str, &str); 19] = [
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("gemini", "Gemini CLI"),
@@ -243,18 +965,46 @@ const AGENTS: [(&str, &str); 9] = [
     ("copilot", "Copilot"),
     ("goose", "Goose"),
     ("amp", "Amp"),
+    ("cline", "Cline"),
+    ("roo", "Roo Code"),
+    ("kiro", "Kiro"),
+    ("droid", "Factory Droid"),
+    ("pi", "Pi"),
+    ("crush", "Crush"),
+    ("vibe", "Mistral Vibe"),
+    ("augment", "Augment"),
+    ("devin", "Devin"),
+    ("openhands", "OpenHands"),
 ];
 
 /// Fence names for file extensions an agent knows better by their language's name.
-const LANGUAGES: [(&str, &str); 8] = [
+const LANGUAGES: [(&str, &str); 26] = [
     ("rs", "rust"),
     ("py", "python"),
     ("js", "javascript"),
+    ("mjs", "javascript"),
+    ("cjs", "javascript"),
+    ("jsx", "jsx"),
     ("ts", "typescript"),
+    ("mts", "typescript"),
+    ("tsx", "tsx"),
     ("rb", "ruby"),
     ("md", "markdown"),
+    ("mdx", "mdx"),
     ("yml", "yaml"),
     ("kt", "kotlin"),
+    ("kts", "kotlin"),
+    ("cs", "csharp"),
+    ("cc", "cpp"),
+    ("cxx", "cpp"),
+    ("hpp", "cpp"),
+    ("hh", "cpp"),
+    ("ex", "elixir"),
+    ("exs", "elixir"),
+    ("erl", "erlang"),
+    ("hs", "haskell"),
+    ("ml", "ocaml"),
+    ("tf", "hcl"),
 ];
 
 #[derive(Deserialize)]
@@ -401,15 +1151,40 @@ fn largest(nodes: &[Node], role: &str) -> Option<usize> {
         .max_by_key(|&i| mass(nodes, i))
 }
 
+fn classify_kind(bundle: &str, app: &str) -> Kind {
+    let clean_bundle = bundle.trim();
+    if !clean_bundle.is_empty() {
+        if let Some(&(kind, _)) = APPS
+            .iter()
+            .find(|(_, ids)| ids.iter().any(|id| id.eq_ignore_ascii_case(clean_bundle)))
+        {
+            return kind;
+        }
+        let lower_bundle = clean_bundle.to_ascii_lowercase();
+        if let Some(&(kind, _)) = BUNDLE_PREFIXES
+            .iter()
+            .find(|(_, prefix)| lower_bundle.starts_with(prefix))
+        {
+            return kind;
+        }
+    }
+    let lower_app = app.trim().to_ascii_lowercase();
+    if !lower_app.is_empty()
+        && let Some(&(kind, _)) = APP_NAME_HINTS
+            .iter()
+            .find(|(_, names)| names.contains(&lower_app.as_str()))
+    {
+        return kind;
+    }
+    Kind::Page
+}
+
 fn text(capture: &CaptureRef<'_>) -> Result<String, Reject> {
     let nodes = capture.nodes;
     let Some(window) = nodes.first() else {
         return Ok(String::new());
     };
-    let kind = APPS
-        .iter()
-        .find(|(_, ids)| ids.contains(&capture.bundle))
-        .map_or(Kind::Page, |&(kind, _)| kind);
+    let kind = classify_kind(capture.bundle, capture.app);
     let named = parts(&window.title, capture.app);
     let title = named.join(" — ");
     let title = title.as_str();
@@ -434,6 +1209,10 @@ fn text(capture: &CaptureRef<'_>) -> Result<String, Reject> {
                 title
             };
             fit(&[head], &clean(&body, &[head]), start)
+        }
+        Kind::Workspace => {
+            let body = render(nodes, 0, false);
+            fit(&[title], &clean(&body, &[title]), start)
         }
         Kind::Chat => {
             let body = render(nodes, 0, false);
@@ -462,7 +1241,19 @@ fn text(capture: &CaptureRef<'_>) -> Result<String, Reject> {
             fit(&[head], &clean(&body, &[head]), start)
         }
         Kind::Finder => fit(&[title], &files(nodes), start),
-        Kind::Design => fit(&[title], &clean(&design(nodes), &[title]), start),
+        Kind::Design => {
+            let structured = design(nodes);
+            let body = if structured.trim().is_empty() {
+                let fallback = render(nodes, 0, false);
+                let has_prose = fallback
+                    .lines()
+                    .any(|line| line.split_whitespace().count() >= 3);
+                if has_prose { fallback } else { String::new() }
+            } else {
+                structured
+            };
+            fit(&[title], &clean(&body, &[title]), start)
+        }
     }
 }
 
@@ -578,7 +1369,10 @@ fn editor(nodes: &[Node], mut parts: Vec<&str>) -> Result<String, Reject> {
         return fit(&[&head], &turns(&render(nodes, pane, false), &head), tail);
     }
     let Some(code) = code.map(|i| nodes[i].value.trim_end().trim_start_matches('\n')) else {
-        return Ok(head);
+        // GPU/Java editors (JetBrains, Zed, Neovide) and welcome/diff tabs may expose text
+        // outside AXTextArea; fall back to sidebar-trimmed content instead of dropping everything.
+        let body = render(nodes, 0, false);
+        return fit(&[&head], &clean(&body, &[&head]), start);
     };
     if looks_secret(code) {
         return Err(Reject::from("secret_detected"));
@@ -815,9 +1609,9 @@ fn render(nodes: &[Node], root: usize, sidebars: bool) -> String {
             _ if CHROME.contains(&role) => true,
             "AXOutline" if !sidebars => true,
             _ if !sidebars && SKIP_LANDMARKS.contains(&node.subrole.as_str()) => true,
-            "AXSplitGroup" if !sidebars => match last_pane(nodes, i) {
-                Some(last) => {
-                    i = last;
+            "AXSplitGroup" if !sidebars => match main_pane(nodes, i) {
+                Some(pane) => {
+                    i = pane;
                     continue;
                 }
                 None => false,
@@ -880,12 +1674,33 @@ fn render(nodes: &[Node], root: usize, sidebars: bool) -> String {
     out
 }
 
-/// The last pane of the split view at `i`, past its splitters.
-fn last_pane(nodes: &[Node], i: usize) -> Option<usize> {
+/// The content pane of the split view at `i`, past its splitters:
+/// - For 2-pane splits (`[sidebar, content]`), keeps the second pane.
+/// - For 3+ pane splits (`[sidebar, main, inspector]`), picks the non-outline pane holding the
+///   most text so right-hand inspector/member sidebars never eclipse the main content pane.
+fn main_pane(nodes: &[Node], i: usize) -> Option<usize> {
     let depth = nodes[i].depth + 1;
-    (i + 1..i + subtree(nodes, i).len())
-        .rev()
-        .find(|&j| nodes[j].depth == depth && nodes[j].role != "AXSplitter")
+    let panes: Vec<usize> = (i + 1..i + subtree(nodes, i).len())
+        .filter(|&j| nodes[j].depth == depth && nodes[j].role != "AXSplitter")
+        .collect();
+    if panes.len() <= 2 {
+        return panes.last().copied();
+    }
+    let is_nav_outline = |pane_idx: usize| -> bool {
+        let sub = subtree(nodes, pane_idx);
+        sub[0].role == "AXOutline"
+            || (sub.len() > 1 && sub[1].role == "AXOutline" && sub[0].role == "AXScrollArea")
+    };
+    panes
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by_key(|&(pos, pane_idx)| {
+            let non_outline = usize::from(!is_nav_outline(pane_idx));
+            let text_mass = mass(nodes, pane_idx);
+            (non_outline, text_mass, pos)
+        })
+        .map(|(_, pane_idx)| pane_idx)
 }
 
 fn or(first: &str, second: &str) -> String {

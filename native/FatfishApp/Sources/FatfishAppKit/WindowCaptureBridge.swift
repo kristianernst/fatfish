@@ -751,53 +751,74 @@ public enum WindowCaptureBridge {
             kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXURLAttribute,
             kAXSelectedAttribute, kAXChildrenAttribute,
         ] as CFArray
-        var nodes: [CapturedNode] = []
-        var totalTextBytes = 0
-        var stack = [(window, 0)]
-        while let (node, depth) = stack.popLast() {
-            // What was left unread could hold the very thing that should stop a capture.
-            guard nodes.count < maxAxNodes, ContinuousClock.now < deadline else { throw .tooLarge }
-            var raw: CFArray?
-            let read = AXUIElementCopyMultipleAttributeValues(node, names, AXCopyMultipleAttributeOptions(rawValue: 0), &raw)
-            let values = read == .success ? raw as? [AnyObject] : nil
-            let isFocused = focused.map { CFEqual($0, node) } == true
-            if let values, values.count == 7 {
-                // Fail closed on any secure text field anywhere in the window: capture NEITHER text NOR pixels.
-                if AXHelper.isSecure(role: values[0], subrole: values[1]) {
-                    throw isFocused ? .secureFieldFocused : .secureFieldPresent
-                }
-                let role = (values[0] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
-                let subrole = (values[1] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
-                let title = (values[2] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
-                let desc = (values[3] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
-                let value: String? = if shouldReadValue(role: role) {
-                    (AXHelper.attribute(node, kAXValueAttribute) as? String).flatMap { rawValue in
-                        rawValue.isEmpty ? nil : sanitizeText(String(rawValue.suffix(maxValueCharacters)))
-                    }
-                } else {
-                    nil
-                }
-                let url = (values[4] as? URL).map { sanitizeText($0.absoluteString) }
-                let selected = (values[5] as? Bool == true) ? true : nil
 
-                for piece in [title, desc, value, url] {
-                    if let piece {
-                        totalTextBytes += piece.utf8.count
-                        if totalTextBytes > maxTotalTextBytes { throw .tooLarge }
+        func performWalk() throws(Refusal) -> [CapturedNode] {
+            var nodes: [CapturedNode] = []
+            var totalTextBytes = 0
+            var stack = [(window, 0)]
+            while let (node, depth) = stack.popLast() {
+                // What was left unread could hold the very thing that should stop a capture.
+                guard nodes.count < maxAxNodes, ContinuousClock.now < deadline else { throw .tooLarge }
+                var raw: CFArray?
+                let read = AXUIElementCopyMultipleAttributeValues(node, names, AXCopyMultipleAttributeOptions(rawValue: 0), &raw)
+                let values = read == .success ? raw as? [AnyObject] : nil
+                let isFocused = focused.map { CFEqual($0, node) } == true
+                if let values, values.count == 7 {
+                    // Fail closed on any secure text field anywhere in the window: capture NEITHER text NOR pixels.
+                    if AXHelper.isSecure(role: values[0], subrole: values[1]) {
+                        throw isFocused ? .secureFieldFocused : .secureFieldPresent
                     }
+                    let role = (values[0] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
+                    let subrole = (values[1] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
+                    let title = (values[2] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
+                    let desc = (values[3] as? String).flatMap { $0.isEmpty ? nil : sanitizeText($0) }
+                    let value: String? = if shouldReadValue(role: role) {
+                        (AXHelper.attribute(node, kAXValueAttribute) as? String).flatMap { rawValue in
+                            rawValue.isEmpty ? nil : sanitizeText(String(rawValue.suffix(maxValueCharacters)))
+                        }
+                    } else {
+                        nil
+                    }
+                    let url = (values[4] as? URL).map { sanitizeText($0.absoluteString) }
+                    let selected = (values[5] as? Bool == true) ? true : nil
+
+                    for piece in [title, desc, value, url] {
+                        if let piece {
+                            totalTextBytes += piece.utf8.count
+                            if totalTextBytes > maxTotalTextBytes { throw .tooLarge }
+                        }
+                    }
+                    nodes.append(CapturedNode(
+                        depth: depth, role: role, subrole: subrole,
+                        title: title, description: desc, value: value, url: url,
+                        selected: selected, focused: isFocused ? true : nil
+                    ))
+                    stack += (values[6] as? [AnyObject] ?? []).compactMap(AXHelper.element).reversed().map { ($0, depth + 1) }
+                } else {
+                    nodes.append(CapturedNode(
+                        depth: depth, role: nil, subrole: nil,
+                        title: nil, description: nil, value: nil, url: nil, selected: nil,
+                        focused: isFocused ? true : nil
+                    ))
                 }
-                nodes.append(CapturedNode(
-                    depth: depth, role: role, subrole: subrole,
-                    title: title, description: desc, value: value, url: url,
-                    selected: selected, focused: isFocused ? true : nil
-                ))
-                stack += (values[6] as? [AnyObject] ?? []).compactMap(AXHelper.element).reversed().map { ($0, depth + 1) }
-            } else {
-                nodes.append(CapturedNode(
-                    depth: depth, role: nil, subrole: nil,
-                    title: nil, description: nil, value: nil, url: nil, selected: nil,
-                    focused: isFocused ? true : nil
-                ))
+            }
+            return nodes
+        }
+
+        var nodes = try performWalk()
+        // Chromium/Electron/CEF apps hydrate their web AX tree asynchronously right after
+        // `AXManualAccessibility = true`. If the first pass only sees a bare window shell,
+        // wait briefly once and re-walk so first-touch captures include full page content.
+        if nodes.count <= 3, ContinuousClock.now + .milliseconds(500) < deadline {
+            Thread.sleep(forTimeInterval: 0.06)
+            if let liveFocused = AXHelper.element(AXHelper.attribute(application, kAXFocusedUIElementAttribute)),
+                AXHelper.isSecure(liveFocused)
+            {
+                throw .secureFieldFocused
+            }
+            let retryNodes = try performWalk()
+            if retryNodes.count > nodes.count {
+                nodes = retryNodes
             }
         }
         return WalkResult(title: windowTitle, frame: windowFrame, nodes: nodes)

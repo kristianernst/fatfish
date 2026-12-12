@@ -78,6 +78,22 @@ struct SupportedAppsTests {
             // System & design
             ("com.apple.finder", .finder),
             ("com.figma.Desktop", .figma),
+            // Expanded catalog: JetBrains, DB, API, Containers, Git GUIs, Meetings, Mail, Spreadsheets, Design
+            ("com.jetbrains.intellij", .editor),
+            ("com.jetbrains.rustrover", .editor),
+            ("com.jetbrains.intellij.eap", .editor),
+            ("com.tinyapp.TablePlus", .database),
+            ("com.postmanlabs.mac", .api),
+            ("dev.kdrag0n.MacVirt", .container),
+            ("com.github.GitHubClient", .devtools),
+            ("us.zoom.xos", .meetings),
+            ("com.readdle.SparkDesktop", .mail),
+            ("com.apple.iWork.Numbers", .spreadsheet),
+            ("com.apple.iWork.Keynote", .presentation),
+            ("com.cron.electron", .calendar),
+            ("com.bohemiancoding.sketch3", .design),
+            ("com.vivaldi.Vivaldi", .browser),
+            ("com.termius-dmg.mac", .terminal),
         ]
         for (bundleID, expected) in cases {
             #expect(SupportedApps.glyph(forAppName: "Unknown", bundleID: bundleID) == expected, "bundle \(bundleID)")
@@ -114,6 +130,13 @@ struct SupportedAppsTests {
         #expect(SupportedApps.glyph(forAppName: "Editor") == .editor)
         #expect(SupportedApps.glyph(forAppName: "Terminal") == .terminal)
         #expect(SupportedApps.glyph(forAppName: "Safari.app") == .safari)
+        #expect(SupportedApps.bundleIDs(forAppName: "IntelliJ IDEA") == ["com.jetbrains.intellij", "com.jetbrains.intellij.ce"])
+        #expect(SupportedApps.bundleIDs(forAppName: "PyCharm") == ["com.jetbrains.pycharm", "com.jetbrains.pycharm.ce"])
+        #expect(SupportedApps.bundleIDs(forAppName: "Craft") == ["com.lukilabs.lukiapp"])
+        #expect(SupportedApps.bundleIDs(forAppName: "TablePlus") == ["com.tinyapp.TablePlus"])
+        #expect(SupportedApps.bundleIDs(forAppName: "Zoom") == ["us.zoom.xos"])
+        #expect(SupportedApps.bundleIDs(forAppName: "Spark") == ["com.readdle.SparkDesktop", "com.readdle.smartemail-Mac"])
+        #expect(SupportedApps.bundleIDs(forAppName: "Sketch") == ["com.bohemiancoding.sketch3"])
         #expect(SupportedApps.glyph(forAppName: "TotallyUnknownApp") == nil)
         #expect(SupportedApps.bundleIDs(forAppName: "TotallyUnknownApp").isEmpty)
     }
