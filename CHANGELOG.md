@@ -2,6 +2,20 @@
 
 High-level notes for shipped releases.
 
+## v0.3.1 (2026-12-12)
+
+- **Git folder scan backfill & one-click MCP agent setup (`src/bin/fatfish/feed_git.rs`, `src/bin/fatfish/mcp.rs`, `fatfish.app`):**
+  - Added `fatfish feed-git --scan <dir>...` to discover non-symlink local git repos up to depth 2 (skipping hidden folders, vendor/build directories, and unborn-HEAD repos), backfill their last 30 days of commits with consent enforcement and deduplication, and emit concise text or JSON summary counts.
+  - Added `fatfish mcp --print-config` to print the zero-network local stdio `mcpServers.fatfish` JSON configuration without requiring prior journal initialization.
+  - Added **Backfill local repos (`Scan folder…`)** under **Settings -> Sources -> Git** and a **Local MCP server (`Copy JSON` / `Claude CLI`)** setup card under **Settings -> Sources -> Agent access**.
+- **Interactive `/onboard` recent-context seeding & one-click brief handoff (`fatfish.app`):**
+  - Made `/onboard`'s **Recent** sidebar interactive (up to 8 recent moments in a compact scroll view): clicking any moment seeds a sanitized, user-confirmed context sentence directly into the live `TaskBrief` without duplicating entries.
+  - Added one-click **Copy brief** and **Send to agent** controls right in `/onboard`'s `BriefColumn` header whenever confirmed brief sentences exist, reusing the native Liquid Glass `SendToAgentPopoverMenu` and on-device `ContextEgressSanitizer`.
+- **Per-app auto-capture exclusions, 30-minute pause & opt-in Obsidian vault suggestions (`fatfish.app`):**
+  - Added user-managed per-app auto-capture exclusions persisted in `UserDefaults`, surfaced as **Exclude `<App>` from auto-capture** / **Allow `<App>` in auto-capture** in window capture right-click menus and removable items under **Settings -> Sources -> Windows -> Auto-capture**.
+  - Added timed **Pause 30m** / **Resume** controls for passive window auto-capture in both **Settings -> Sources -> Windows** and the toolbar **Sources** Liquid Glass dropdown, skipping AX inspection completely while paused.
+  - Added read-only `ObsidianVaultDiscovery` (parsing local `obsidian.json` metadata only outside synthetic mode, never reading vault files or auto-watching) to offer one-click **Watch** suggestions for unwatched local Obsidian vaults under **Settings -> Sources -> Notes**.
+
 ## v0.3.0 (2026-12-12)
 
 - **Native zero-network MCP stdio server & shared Rust egress sanitizer (`src/engine/egress.rs`, `src/bin/fatfish/mcp.rs`):**
