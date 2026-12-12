@@ -915,12 +915,19 @@ private struct CaptureContextMenu: View {
         model.resolvableAppURL(for: item)
     }
 
+    private var canToggleAutoCaptureExclusion: Bool {
+        item.kind == .appshot
+            && model.autoCaptureEnabled
+            && !item.app.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var groups: [[CaptureMenuAction]] {
         CaptureMenuPlan.groups(
             for: surface,
             hasLiveImage: hasLiveImage,
             hasVisibleScreenText: hasVisibleScreenText,
-            canOpenApp: appURL != nil
+            canOpenApp: appURL != nil,
+            canToggleAutoCaptureExclusion: canToggleAutoCaptureExclusion
         )
     }
 
@@ -1174,6 +1181,17 @@ private struct CaptureContextMenu: View {
                     model.dismissMenu()
                     model.openResolvedApp(at: url, name: item.app.name)
                 }
+            }
+
+        case .toggleAutoCaptureExclusion:
+            let excluded = model.isAppExcludedFromAutoCapture(item.app.name)
+            LiquidGlassMenuRow(
+                title: excluded ? "Allow \(item.app.name) in auto-capture" : "Exclude \(item.app.name) from auto-capture",
+                icon: .symbol(excluded ? "eye" : "eye.slash"),
+                onHoverChange: { if $0 { scheduleSubmenu(nil) } }
+            ) {
+                model.dismissMenu()
+                model.toggleAutoCaptureExclusion(appName: item.app.name)
             }
 
         case .forgetCapture:
@@ -1631,6 +1649,9 @@ struct SourcesDropdownPanel: View {
                         SourceQuickToggleRow(source: model.source(feeder))
                         if feeder == .window {
                             AutoCaptureQuickToggleRow(windowSource: model.source(.window))
+                            if model.source(.window).isOn && model.autoCaptureEnabled {
+                                AutoCapturePauseQuickRow()
+                            }
                         }
                     }
                 }
@@ -1748,6 +1769,7 @@ private struct AutoCaptureQuickToggleRow: View {
         @Bindable var model = model
         let palette = AppPalette.of(scheme, contrast: contrast)
         let active = windowSource.isOn && model.autoCaptureEnabled
+        let paused = active && model.isAutoCapturePaused
         HStack(spacing: 9) {
             Image(systemName: "sparkles.rectangle.stack")
                 .font(.metaIcon)
@@ -1761,9 +1783,9 @@ private struct AutoCaptureQuickToggleRow: View {
             Spacer(minLength: 8)
             HStack(spacing: 5) {
                 if active {
-                    StatusDot(color: palette.live)
+                    StatusDot(color: paused ? palette.attention : palette.live)
                 }
-                Text(active ? "On" : "Off")
+                Text(paused ? "Paused" : active ? "On" : "Off")
                     .font(.quiet)
                     .foregroundStyle(palette.ink3.color)
                     .lineLimit(1)
@@ -1780,6 +1802,52 @@ private struct AutoCaptureQuickToggleRow: View {
         .disabled(!windowSource.isOn)
         .opacity(windowSource.isOn ? 1 : 0.45)
         .help("Quietly capture active windows on app switch or pause")
+    }
+}
+
+private struct AutoCapturePauseQuickRow: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hovered = false
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        let paused = model.isAutoCapturePaused
+        let label: String = {
+            if paused, let mins = model.autoCapturePauseRemainingMinutes {
+                return "Resume auto-capture (\(mins)m left)"
+            }
+            return paused ? "Resume auto-capture" : "Pause auto-capture (30m)"
+        }()
+        Button {
+            if paused {
+                model.resumeAutoCapture()
+            } else {
+                model.pauseAutoCapture(minutes: 30)
+            }
+            model.dismissMenu()
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: paused ? "play.circle" : "pause.circle")
+                    .font(.metaIcon)
+                    .foregroundStyle(hovered ? palette.ink.color : palette.ink3.color)
+                    .frame(width: Metric.icon, height: Metric.icon)
+                    .accessibilityHidden(true)
+                Text(label)
+                    .font(.quiet)
+                    .foregroundStyle(hovered ? palette.ink.color : palette.ink2.color)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 22)
+            .padding(.trailing, 8)
+            .frame(height: Metric.menuRowHeight - 2)
+            .background(hovered ? palette.hoverFill : .clear, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
     }
 }
 

@@ -155,4 +155,89 @@ struct AutoCapturePolicyTests {
             #expect(error == .sourceOff)
         }
     }
+
+    @Test func gateRespectsUserExcludedAppsAndTimedPause() {
+        let state = AutoCaptureGateState(policy: .default)
+        let slack = AutoCaptureCandidate(
+            bundleID: "com.tinyspeck.slackmacgap",
+            appName: "Slack",
+            windowTitle: "#general"
+        )
+        let zed = AutoCaptureCandidate(
+            bundleID: "dev.zed.Zed",
+            appName: "Zed",
+            windowTitle: "main.rs"
+        )
+        let pauseEnd = baseTime.addingTimeInterval(1800)
+
+        // Timed pause blocks capture until deadline, then resumes automatically.
+        #expect(state.evaluate(
+            candidate: zed, now: baseTime.addingTimeInterval(60), idleSeconds: 0, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false,
+            pausedUntil: pauseEnd
+        ) == .skip(.paused))
+        #expect(state.evaluate(
+            candidate: zed, now: pauseEnd, idleSeconds: 0, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false,
+            pausedUntil: pauseEnd
+        ) == .capture)
+
+        // User-excluded app blocks by app name (case-insensitive) or bundle ID without blocking other apps.
+        #expect(state.evaluate(
+            candidate: slack, now: baseTime, idleSeconds: 0, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false,
+            userExcludedApps: ["slack"]
+        ) == .skip(.excludedApp))
+        #expect(state.evaluate(
+            candidate: slack, now: baseTime, idleSeconds: 0, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false,
+            userExcludedApps: ["com.tinyspeck.slackmacgap"]
+        ) == .skip(.excludedApp))
+        #expect(state.evaluate(
+            candidate: zed, now: baseTime, idleSeconds: 0, screenLocked: false,
+            windowSourceOn: true, autoCaptureEnabled: true, onboardRecording: false,
+            userExcludedApps: ["Slack"]
+        ) == .capture)
+    }
+
+    @Test func obsidianVaultDiscoveryParsesSanitizesAndFiltersWatchedVaults() {
+        let json = """
+        {
+          "vaults": {
+            "a1": { "path": "/Users/demo/Notes/WorkVault/", "ts": 1700000000 },
+            "a2": { "path": "/Users/demo/Notes/Personal", "ts": 1700000001 },
+            "dup": { "path": "/Users/demo/Notes/WorkVault", "ts": 1700000002 },
+            "bad1": { "path": "relative/vault" },
+            "bad2": { "path": "/Users/demo/../etc/passwd" }
+          }
+        }
+        """
+        let parsed = ObsidianVaultDiscovery.parseVaults(from: Data(json.utf8))
+        #expect(parsed == [
+            ObsidianVaultSuggestion(path: "/Users/demo/Notes/Personal", name: "Personal"),
+            ObsidianVaultSuggestion(path: "/Users/demo/Notes/WorkVault", name: "WorkVault"),
+        ])
+
+        let unwatched = ObsidianVaultDiscovery.unwatchedSuggestions(
+            from: parsed,
+            watchedFolders: ["/Users/demo/Notes/WorkVault/"]
+        )
+        #expect(unwatched == [
+            ObsidianVaultSuggestion(path: "/Users/demo/Notes/Personal", name: "Personal"),
+        ])
+    }
+
+    @Test func captureMenuPlanIncludesAutoCaptureExclusionOnlyWhenEnabled() {
+        let off = CaptureMenuPlan.groups(
+            for: .card, hasLiveImage: true, hasVisibleScreenText: true, canOpenApp: true,
+            canToggleAutoCaptureExclusion: false
+        )
+        #expect(!off.flatMap { $0 }.contains(.toggleAutoCaptureExclusion))
+
+        let on = CaptureMenuPlan.groups(
+            for: .card, hasLiveImage: true, hasVisibleScreenText: true, canOpenApp: true,
+            canToggleAutoCaptureExclusion: true
+        )
+        #expect(on.flatMap { $0 }.contains(.toggleAutoCaptureExclusion))
+    }
 }
