@@ -412,6 +412,12 @@ case "$1" in
     fi
     exit 0
     ;;
+  -dr)
+    if [ -f "$3/Contents/req" ]; then
+      cat "$3/Contents/req"
+    fi
+    exit 0
+    ;;
   -d)
     echo '<plist version="1.0"><dict><key>com.apple.security.device.audio-input</key><true/></dict></plist>'
     exit 0
@@ -512,11 +518,32 @@ if [ "$st" -ne 0 ] || [ -e "$cs_tmp/cs.log" ] ||
 fi
 rm -f "$cs_tmp/pkg/fatfish.app/Contents/sig"
 
-# 7. Locked keychain / failed codesign falls back cleanly without breaking install.
+# 7. Locked keychain / failed codesign falls back cleanly on fresh install.
 rm -rf "$cs_tmp/apps/fatfish.app"
 run_cs_install STUB_CODESIGN_FAIL=1
 if [ "$st" -ne 0 ] || [ ! -x "$cs_tmp/apps/fatfish.app/Contents/MacOS/fatfish" ]; then
   bad "install-bin.sh codesign: failed local re-sign should fall back to release bundle cleanly (exit $st)"
+fi
+
+# 8. Exact leaf certificate hash from existing designated requirement wins over another cert with same CN.
+rm -rf "$cs_tmp/apps/fatfish.app"
+mkdir -p "$cs_tmp/apps/fatfish.app/Contents"
+printf 'Authority=fatfish\n' >"$cs_tmp/apps/fatfish.app/Contents/sig"
+printf 'designated => identifier "org.fatfish.app" and certificate leaf = H"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"\n' >"$cs_tmp/apps/fatfish.app/Contents/req"
+run_cs_install STUB_IDENTITIES="$(printf '  1) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB "fatfish" (CSSMERR_TP_NOT_TRUSTED)\n  2) EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE "fatfish" (CSSMERR_TP_NOT_TRUSTED)')"
+if [ "$st" -ne 0 ] || ! grep -qx 'SignArg=EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE' "$cs_tmp/apps/fatfish.app/Contents/sig"; then
+  bad "install-bin.sh codesign: want exact previous leaf SHA-1 preserved when multiple certs share CN (exit $st)"
+fi
+
+# 9. With FATFISH_REQUIRE_CODESIGN_PRESERVE=1, failed re-sign over cert-signed app aborts and preserves old app.
+rm -rf "$cs_tmp/apps/fatfish.app"
+mkdir -p "$cs_tmp/apps/fatfish.app/Contents"
+printf 'Authority=fatfish\n' >"$cs_tmp/apps/fatfish.app/Contents/sig"
+printf 'keep-existing\n' >"$cs_tmp/apps/fatfish.app/Contents/marker"
+run_cs_install STUB_CODESIGN_FAIL=1 FATFISH_REQUIRE_CODESIGN_PRESERVE=1
+if [ "$st" -eq 0 ] || ! grep -qx 'keep-existing' "$cs_tmp/apps/fatfish.app/Contents/marker" ||
+  ! grep -q 'could not re-sign' "$tmp/err"; then
+  bad "install-bin.sh codesign: FATFISH_REQUIRE_CODESIGN_PRESERVE=1 must abort without downgrading existing cert-signed app (exit $st)"
 fi
 
 if [ "$fails" -ne 0 ]; then

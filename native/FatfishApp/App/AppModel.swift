@@ -301,10 +301,14 @@ final class AppModel {
     @ObservationIgnored private var lastFeederSyncAt: ContinuousClock.Instant?
     @ObservationIgnored private var autoCaptureResumeTask: Task<Void, Never>?
 
-    init(options: LaunchOptions, updater: ReleaseUpdater = ReleaseUpdater()) {
+    init(options: LaunchOptions, updater: ReleaseUpdater? = nil) {
         isSynthetic = options.synthetic
         clock = options.synthetic ? .synthetic : .system
-        self.updater = updater
+        self.updater = updater ?? ReleaseUpdater(
+            installer: TarballReleaseInstaller(
+                expectedSigningAuthority: options.synthetic ? nil : PermissionProbe.signingAuthority
+            )
+        )
         let rawVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
         currentAppVersion = AppVersion(parsing: rawVersion) ?? AppVersion(major: 0, minor: 0, patch: 0)!
         if options.synthetic {
@@ -1883,6 +1887,21 @@ final class AppModel {
             notice = "Cleared the old Screen Recording entry. Turn on fatfish in System Settings, then Quit & Reopen."
         case .requiresManualRemoval:
             notice = "Select fatfish in System Settings, click − to remove the old entry, then drag fatfish back in."
+        }
+    }
+
+    func resetMissingCapturePermissions() async {
+        guard !isSynthetic else { return }
+        let outcome = await PermissionProbe.resetMissingCaptureEntries(
+            accessibilityGranted: permissions.accessibility,
+            screenRecordingGranted: permissions.screenRecording
+        )
+        schedulePermissionRefresh()
+        switch outcome {
+        case .resetAndPrompted:
+            notice = "Cleared old macOS permission entries. Turn on fatfish in System Settings, then Quit & Reopen."
+        case .requiresManualRemoval:
+            notice = "Select fatfish in System Settings, click − to remove the old entry, drag fatfish back in, then Quit & Reopen."
         }
     }
 

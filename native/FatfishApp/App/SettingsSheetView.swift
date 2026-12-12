@@ -567,30 +567,54 @@ struct PermissionsGroup: View {
                 .foregroundStyle(AppPalette.of(scheme, contrast: contrast).ink2.color)
                 .padding(.horizontal, 10)
             }
-            if !model.isSynthetic && PermissionProbe.isAdHocSigned && !model.permissions.allCaptureAllowed {
+            if !model.isSynthetic && !model.permissions.allCaptureAllowed {
                 HStack(alignment: .center, spacing: 8) {
                     Image(systemName: "info.circle")
                         .font(.metaIcon)
                         .accessibilityHidden(true)
-                    Text("If fatfish already looks on in System Settings, select it, click − to remove the old entry, then drag fatfish back in.")
+                    Text(recoveryMessage)
                         .font(.quiet)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
+                    if !model.permissions.screenRecording {
+                        Button("Quit & Reopen") { model.relaunchApp() }
+                            .buttonStyle(PillButtonStyle(compact: true))
+                            .help("Relaunch fatfish so macOS applies Screen Recording access")
+                    }
                     Button("Reset") {
-                        Task {
-                            if !model.permissions.accessibility {
-                                await model.resetAccessibilityPermission()
-                            } else {
-                                await model.resetScreenRecordingPermission()
-                            }
-                        }
+                        Task { await model.resetMissingCapturePermissions() }
                     }
                     .buttonStyle(PillButtonStyle(compact: true))
-                    .help("Try clearing the old macOS permission entry and open System Settings")
+                    .help("Clear stale macOS permission entries from earlier updates and open System Settings")
                 }
                 .foregroundStyle(AppPalette.of(scheme, contrast: contrast).ink3.color)
                 .padding(.horizontal, 10)
             }
+            if !model.isSynthetic {
+                Text(signingSummaryText)
+                    .font(.quiet)
+                    .foregroundStyle(AppPalette.of(scheme, contrast: contrast).ink3.color)
+                    .padding(.horizontal, 10)
+            }
+        }
+    }
+
+    private var recoveryMessage: String {
+        if !model.permissions.accessibility && !model.permissions.screenRecording {
+            return "Already on in System Settings? Reset stale entries from an older update, or remove with − and re-add."
+        }
+        if !model.permissions.screenRecording {
+            return "Already on in System Settings? macOS needs Quit & Reopen (or Reset if granted to an older update)."
+        }
+        return "Already on in System Settings? Reset the stale entry, or select fatfish, click −, and drag it back in."
+    }
+
+    private var signingSummaryText: String {
+        switch PermissionProbe.codeSigningStatus {
+        case .certificate(let authority):
+            return "Signed with \(authority) · permissions stay intact across updates."
+        case .adHoc:
+            return "Ad-hoc build · macOS resets permissions on updates unless signed with a local \"fatfish\" certificate."
         }
     }
 }
@@ -1140,6 +1164,8 @@ struct PermissionFixMenu: View {
 /// network call), a manual check, and a one-click verified update.
 struct UpdatesGroup: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         @Bindable var model = model
@@ -1152,6 +1178,17 @@ struct UpdatesGroup: View {
         ) {
             Toggle("Check daily", isOn: $model.automaticUpdateChecksEnabled)
                 .toggleStyle(SwitchToggleStyle())
+        }
+        if !model.isSynthetic, let duplicate = model.duplicateAppBundles.first {
+            SettingRow(
+                name: "Duplicate copy found",
+                detail: "Remove \(PermissionProbe.displayPath(for: duplicate)) so updates and macOS permissions stay in sync.",
+                symbol: "exclamationmark.triangle"
+            ) {
+                Button("Show") { model.revealBundleInFinder(duplicate) }
+                    .buttonStyle(PillButtonStyle(compact: true))
+                    .help("Show the duplicate fatfish.app in Finder")
+            }
         }
     }
 
