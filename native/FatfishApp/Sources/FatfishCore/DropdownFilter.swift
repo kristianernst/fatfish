@@ -553,6 +553,15 @@ public enum AgentHandoffFormatter {
         }
         return ContextEgressSanitizer.sanitize(lines.joined(separator: "\n"))
     }
+
+    /// Paste-ready sanitized prompt for a `/onboard` Task Brief v1 Markdown handoff.
+    public static func sanitizedPrompt(forBrief title: String, markdown: String) -> SanitizedContext {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let header = cleanTitle.isEmpty ? "Task brief from fatfish" : "Task brief from fatfish: \(cleanTitle)"
+        let body = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        let combined = body.isEmpty ? header : "\(header)\n\n\(body)"
+        return ContextEgressSanitizer.sanitize(combined)
+    }
 }
 
 extension Moment {
