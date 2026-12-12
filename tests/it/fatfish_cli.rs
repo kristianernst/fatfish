@@ -4321,14 +4321,17 @@ fn feed_sync_lists_and_runs_gemini_and_opencode_adapters() {
         0
     );
 
-    // Default: no extra adapters enabled, all three available.
+    // Default: no extra adapters enabled, all available.
     let initial = home.raw(&["feed-sync", "--list-adapters", "--json"], "", false);
     assert_eq!(initial.code, 0, "{initial:?}");
     let init_json = initial.json();
     assert_eq!(init_json[0]["adapters"], serde_json::json!([]));
     assert_eq!(
         init_json[0]["available"],
-        serde_json::json!(["aider", "gemini", "opencode"])
+        serde_json::json!([
+            "aider", "gemini", "opencode", "amp", "cline", "continue", "copilot", "droid", "goose",
+            "kilo", "pi", "roo"
+        ])
     );
 
     // Seed synthetic Gemini CLI + OpenCode sessions under temp HOME (never touching host HOME).
@@ -4627,4 +4630,112 @@ fn fatfish_links_resolve_via_show_cli_and_mcp_get_item() {
         !resource_text.contains("bob@example.com"),
         "{resource_text}"
     );
+}
+
+#[test]
+fn extra_agent_files_require_individual_consent_and_only_ingest_visible_turns() {
+    let home = Home::new("extra-agents");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    assert_eq!(
+        home.raw(&["source", "enable", "transcripts"], "", false)
+            .code,
+        0
+    );
+    let stamp = time::OffsetDateTime::now_utc().unix_timestamp() - 90;
+    let base = if cfg!(target_os = "macos") {
+        "Library/Application Support/Code/User"
+    } else {
+        ".config/Code/User"
+    };
+    let write = |path: &str, body: &str| {
+        let file = home.0.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, body.replace("STAMP", &stamp.to_string())).unwrap();
+    };
+    for (id, ext) in [
+        ("cline", "saoudrizwan.claude-dev"),
+        ("roo", "rooveterinaryinc.roo-cline"),
+        ("kilo", "kilocode.kilo-code"),
+    ] {
+        write(&format!("{base}/globalStorage/{ext}/tasks/123/ui_messages.json"),
+          &r#"[{"type":"say","say":"task","ts":STAMP000,"text":"inspect AGENT"},{"type":"say","say":"text","ts":STAMP000,"text":"AGENT done"},{"type":"say","say":"command_output","ts":STAMP000,"text":"hidden"},{"type":"say","say":"text","ts":STAMP000,"partial":true,"text":"hidden"}]"#.replace("AGENT",id));
+    }
+    write(
+        &format!("{base}/workspaceStorage/a/chatSessions/b.json"),
+        r#"{"requests":[{"timestamp":STAMP000,"message":{"text":"inspect copilot"},"response":[{"value":"copilot done"},{"kind":"thinking","value":"hidden"}]}]}"#,
+    );
+    write(
+        ".continue/sessions/demo.json",
+        r#"{"history":[{"message":{"role":"user","content":"inspect continue"}},{"message":{"role":"assistant","content":"continue done"}}]}"#,
+    );
+    write(
+        ".local/share/amp/threads/T-demo.json",
+        r#"{"created":STAMP000,"messages":[{"role":"user","content":"inspect amp"},{"role":"assistant","content":[{"type":"text","text":"amp done"},{"type":"thinking","text":"hidden"}]}]}"#,
+    );
+    write(
+        ".local/share/goose/sessions/demo.jsonl",
+        r#"{"role":"user","created":STAMP,"content":[{"type":"text","text":"inspect goose"}]}
+{"role":"assistant","created":STAMP,"content":[{"type":"text","text":"goose done"}]}"#,
+    );
+    for (agent, dir) in [("pi", ".pi/agent"), ("droid", ".factory")] {
+        write(&format!("{dir}/sessions/project/test.jsonl"),&r#"{"type":"message","timestamp":STAMP,"message":{"role":"user","content":"inspect AGENT"}}
+{"type":"message","timestamp":STAMP,"message":{"role":"assistant","content":[{"type":"text","text":"AGENT done"},{"type":"toolCall","text":"hidden"}]}}
+{"type":"message","timestamp":STAMP,"message":{"role":"tool","content":"hidden"}}
+{"type":"message","timestamp":STAMP,"message":{"role":"user","content":"ghp_0123456789abcdef"}}
+{"type":"message","timestamp":1,"message":{"role":"user","content":"hidden"}}"#.replace("AGENT",agent));
+    }
+    std::os::unix::fs::symlink(
+        home.0.join(".factory/sessions/project"),
+        home.0.join(".pi/agent/sessions/link"),
+    )
+    .unwrap();
+    let sync = |ids: &[&str]| {
+        let mut args = vec!["feed-sync", "--json", "--budget-ms", "10000"];
+        for id in ids {
+            args.extend(["--enable-adapter", id]);
+        }
+        let result = home.raw(&args, "", false);
+        assert_eq!(result.code, 0, "{result:?}");
+        result.json()[0].clone()
+    };
+    assert_eq!(sync(&[])["stored"], 0);
+    let pi = sync(&["pi"]);
+    assert_eq!(pi["stored"], 2, "{pi}");
+    assert_eq!(pi["skipped_secrets"], 1);
+    let rest = sync(&[
+        "amp", "cline", "continue", "copilot", "droid", "goose", "kilo", "roo",
+    ]);
+    assert_eq!(rest["stored"], 16, "{rest}");
+    assert_eq!(sync(&[])["stored"], 0);
+    let recent = home.raw(
+        &[
+            "recent",
+            "--feeder",
+            "transcript",
+            "--limit",
+            "30",
+            "--json",
+        ],
+        "",
+        false,
+    );
+    assert_eq!(recent.code, 0, "{recent:?}");
+    assert!(!recent.out.contains("hidden"));
+    for label in [
+        "Pi",
+        "Amp",
+        "Cline",
+        "Continue",
+        "Copilot",
+        "Droid",
+        "Goose",
+        "Kilo Code",
+        "Roo Code",
+    ] {
+        assert!(
+            recent.out.contains(&format!("{label}: ")),
+            "{label}: {}",
+            recent.out
+        );
+    }
 }

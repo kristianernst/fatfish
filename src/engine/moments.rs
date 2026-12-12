@@ -417,9 +417,28 @@ fn reverse_dns_label(raw: &str) -> Option<String> {
 
 fn is_agent_reply_snippet(snippet: &str) -> bool {
     let trimmed = snippet.trim_start();
-    trimmed.starts_with("Claude: ")
-        || trimmed.starts_with("Codex: ")
-        || trimmed.starts_with("Cursor: ")
+    [
+        "Claude",
+        "Codex",
+        "Cursor",
+        "Gemini",
+        "OpenCode",
+        "Amp",
+        "Cline",
+        "Continue",
+        "Copilot",
+        "Droid",
+        "Goose",
+        "Kilo Code",
+        "Pi",
+        "Roo Code",
+    ]
+    .iter()
+    .any(|label| {
+        trimmed
+            .strip_prefix(label)
+            .is_some_and(|s| s.starts_with(": "))
+    })
 }
 
 fn derive_title(cluster: &[ParsedHit<'_>], apps: &[String]) -> String {

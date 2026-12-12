@@ -21,6 +21,7 @@ use serde::Serialize;
 use serde_json::json;
 use time::OffsetDateTime;
 
+use super::agents;
 use super::aider;
 use super::cache::{
     CacheEntry, CacheFileId, CacheKey, SLOT_AIDER, SLOT_CLAUDE, SLOT_CODEX, SLOT_CURSOR,
@@ -164,6 +165,7 @@ struct ReadSnapshot {
     aider_enabled: bool,
     gemini_enabled: bool,
     opencode_enabled: bool,
+    extra: Vec<&'static agents::Adapter>,
 }
 
 fn read_snapshot(
@@ -226,6 +228,10 @@ fn read_snapshot(
             aider_enabled,
             gemini_enabled,
             opencode_enabled,
+            extra: agents::ADAPTERS
+                .iter()
+                .filter(|a| adapters.iter().any(|id| id == a.id))
+                .collect(),
         })
     };
 
@@ -277,6 +283,12 @@ enum DirtyWork {
         stat: FileStat,
         path_tag: Option<[u8; 16]>,
     },
+    Agent {
+        adapter: &'static agents::Adapter,
+        path: PathBuf,
+        stat: FileStat,
+        path_tag: Option<[u8; 16]>,
+    },
     OpenCode {
         path: PathBuf,
         stat: FileStat,
@@ -294,6 +306,7 @@ impl DirtyWork {
             | Self::Markdown { path, stat, .. }
             | Self::Aider { path, stat, .. }
             | Self::Gemini { path, stat, .. }
+            | Self::Agent { path, stat, .. }
             | Self::OpenCode { path, stat, .. } => (stat.mtime_sort_key(), path.as_path()),
         }
     }
@@ -438,6 +451,21 @@ pub(crate) fn run_sync(
                             });
                         }
                     }
+                }
+                for &adapter in &snap.extra {
+                    let key = active_key(use_cache, session.as_deref(), owned_key.as_ref());
+                    adapter.discover(sweep_start, |path, stat| {
+                        let (clean, path_tag) =
+                            classify(SLOT_AIDER, &path, &stat, key, stat_cache.as_ref());
+                        if !clean {
+                            dirty.push(DirtyWork::Agent {
+                                adapter,
+                                path,
+                                stat,
+                                path_tag,
+                            })
+                        }
+                    });
                 }
                 if snap.opencode_enabled {
                     let files = opencode::discover_files(sweep_start);
@@ -753,6 +781,30 @@ pub(crate) fn run_sync(
                 }
                 pending_lines.extend(res.lines);
             }
+            DirtyWork::Agent {
+                adapter,
+                path,
+                path_tag,
+                ..
+            } => {
+                let reader = match session.as_deref_mut() {
+                    Some(sess) => sess.reader_mut(),
+                    None => local_reader.as_mut().expect("local reader"),
+                };
+                let Ok((lines, counts, stat)) = agents::parse_file(adapter, &path, now, reader)
+                else {
+                    continue;
+                };
+                report.skipped_secrets += counts.secrets;
+                report.rejected += counts.rejected;
+                if let (Some(k), Some(pt)) = (
+                    active_key(use_cache, session.as_deref(), owned_key.as_ref()),
+                    path_tag,
+                ) {
+                    cache_updates.push(gemini::build_cache_entry(k, pt, &stat, &counts));
+                }
+                pending_lines.extend(lines);
+            }
             DirtyWork::OpenCode { path, path_tag, .. } => {
                 let Ok(res) = opencode::parse_file(&path, now) else {
                     continue;
@@ -905,6 +957,11 @@ impl StatCache {
 
 impl Cli {
     pub(crate) fn feed_sync(&self, wait: Duration) -> Result<u8, Fail> {
+        let known: Vec<_> = KNOWN_ADAPTERS
+            .iter()
+            .copied()
+            .chain(agents::ADAPTERS.iter().map(|a| a.id))
+            .collect();
         let list_adapters = self.args.has("--list-adapters");
         let enable = self.args.all("--enable-adapter");
         let disable = self.args.all("--disable-adapter");
@@ -923,7 +980,7 @@ impl Cli {
                     ("v", json!(1)),
                     ("ok", json!(true)),
                     ("adapters", json!(adapters)),
-                    ("available", json!(KNOWN_ADAPTERS)),
+                    ("available", json!(known)),
                 ]))?;
             } else if adapters.is_empty() {
                 say("No extra agent adapters enabled.")?;
@@ -935,10 +992,10 @@ impl Cli {
             return Ok(0);
         }
         for &name in enable.iter().chain(disable.iter()) {
-            if !KNOWN_ADAPTERS.contains(&name) {
+            if !known.contains(&name) {
                 return Err(Fail::Usage(format!(
                     "Unknown adapter: {name}. Known adapters: {}",
-                    KNOWN_ADAPTERS.join(", ")
+                    known.join(", ")
                 )));
             }
         }

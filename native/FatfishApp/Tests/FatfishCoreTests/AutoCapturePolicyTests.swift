@@ -6,6 +6,22 @@ import Testing
 struct AutoCapturePolicyTests {
     private let baseTime = Date(timeIntervalSince1970: 1_760_000_000)
 
+    @Test func markdownSuggestionsIgnoreLinksAndAlreadyWatchedFolders() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let docs = home.appendingPathComponent("Documents")
+        let logseq = docs.appendingPathComponent("Logseq")
+        try fm.createDirectory(at: logseq, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: home) }
+        try fm.createSymbolicLink(at: docs.appendingPathComponent("Bear"), withDestinationURL: logseq)
+        try Data().write(to: docs.appendingPathComponent("Craft"))
+        let matches = ObsidianVaultDiscovery.markdownFolders(home: home)
+        #expect(matches.map(\.name) == ["Logseq"])
+        #expect(ObsidianVaultDiscovery.unwatchedSuggestions(
+            from: matches, watchedFolders: [logseq.path + "/"]
+        ).isEmpty)
+    }
+
     @Test func respectsConsentIdleLockAndOnboardGates() {
         let state = AutoCaptureGateState()
         let candidate = AutoCaptureCandidate(bundleID: "com.google.Chrome", appName: "Google Chrome", windowTitle: "Linear · Payment flow")
