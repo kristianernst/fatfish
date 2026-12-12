@@ -2,6 +2,20 @@
 
 High-level notes for shipped releases.
 
+## v0.3.0 (2026-12-12)
+
+- **Native zero-network MCP stdio server & shared Rust egress sanitizer (`src/engine/egress.rs`, `src/bin/fatfish/mcp.rs`):**
+  - Added `fatfish mcp`, a zero-network, stdio-only JSON-RPC 2.0 Model Context Protocol server exposing 6 local tools (`recall_context`, `search_memory`, `recent_activity`, `get_item`, `find_similar_screens`, `save_note`), reusing the warm zeroizing `ReaderCache` / `LineReader` / `BackgroundEmbed` / `ViewSweeper` infrastructure and honoring user consent and fail-closed secret gates.
+  - Added a std-only on-device egress sanitizer (`src/engine/egress.rs`) that collapses near-duplicate lines, scrubs credentials/tokens/PEM keys/JWTs/HTTP auth/URL credentials/KV secrets, and de-identifies home paths (`/Users/<name>` -> `~`), emails (`[EMAIL_1]`), non-loopback IPs, Luhn payment cards, and international phones. Enabled by default in `fatfish mcp` and opt-in on the CLI via `fatfish context --sanitize` and `fatfish show --sanitize` (plus `fatfish context --has-image`).
+- **Richer Mac daily-work collection & `/onboard` context (`src/bin/fatfish/feed`, `src/bin/fatfish/onboard`, `fatfish.app`):**
+  - Added opt-in calm **Auto-capture active windows** (default OFF, toggled under Settings -> Sources -> Windows and in the toolbar Sources dropdown) with `AutoCapturePolicy` + `AutoCaptureMonitor`: 2.5s app-switch settle dwell, 30s active-tab poll, 8s global floor, 120s same-window cooldown, 60s refusal backoff, 60s idle pause, screen-lock / display-sleep pause, and Layer-1 app/private-window exclusion checks before touching Accessibility or ScreenCaptureKit.
+  - Added opt-in local collectors for **Gemini CLI** (`~/.gemini/{tmp,history}/*/chats/session-*.json`) and **OpenCode** (`$XDG_DATA_HOME/opencode/storage/message/...` + `part/...`) capturing user prompts and plain-text assistant replies (`Gemini:` / `OpenCode:`), plus `fatfish feed-sync --list-adapters` and opt-in adapter toggles (Gemini CLI, OpenCode, Aider) in Settings -> Sources -> Agents.
+  - Added **Watched folders** (`Add folder…` / remove) under Settings -> Sources -> Notes for one-click Obsidian vault and local Markdown folder syncing.
+  - Expanded `fatfish onboard start` initial journal context from 2h/6 lines to sanitized 24h/16 lines (`budget: 800`) and increased `/onboard` sidebar recent moments to up to 6.
+- **Chronological coding-agent threads & multi-select moment handoff (`fatfish.app`):**
+  - Ordered multi-turn coding-agent conversations (Claude Code, Codex, Cursor, Gemini CLI, OpenCode) chronologically oldest-to-newest in `ReadingColumnView` with a subtle `Thread` pill and `You` vs agent speaker badges.
+  - Added `⌘`-click multi-select and `⇧`-click range selection in the timeline sidebar with a floating native macOS 26 Liquid Glass action bar (`N moments · Copy context · Send to agent · Clear`) that combines, chronologically orders, deduplicates, and sanitizes all selected moments in one click.
+
 ## v0.2.9 (2026-12-12)
 
 - **Full coding-agent conversations & on-device egress sanitization (`src/bin/fatfish/feed`, `src/engine/moments.rs`, `fatfish.app`):**
