@@ -417,12 +417,21 @@ public enum AgentHandoffFormatter {
         return "fatfish show \(ids.joined(separator: " "))"
     }
 
-    /// Paste-ready context brief for one capture/item.
+    /// Paste-ready, egress-sanitized context brief for one capture/item.
     public static func prompt(
         for item: MomentItem,
         fullText: String,
         timestamp: String
     ) -> String {
+        sanitizedPrompt(for: item, fullText: fullText, timestamp: timestamp).text
+    }
+
+    /// Paste-ready context brief for one capture/item with local dedup, secret scrubbing, and de-identification.
+    public static func sanitizedPrompt(
+        for item: MomentItem,
+        fullText: String,
+        timestamp: String
+    ) -> SanitizedContext {
         var meta: [String] = [item.appFilterDisplayName]
         if let provenance = item.provenance,
             provenance.caseInsensitiveCompare(item.appFilterDisplayName) != .orderedSame
@@ -442,15 +451,32 @@ public enum AgentHandoffFormatter {
             lines.append("")
             lines.append(trimmed)
         }
-        return lines.joined(separator: "\n")
+        return ContextEgressSanitizer.sanitize(lines.joined(separator: "\n"))
     }
 
-    /// Paste-ready context brief for a full timeline moment.
+    /// Paste-ready, egress-sanitized context brief for a full timeline moment.
     public static func prompt(
         for moment: Moment,
         fullTexts: [MomentItem.ID: String],
         timestamp: String
     ) -> String {
+        sanitizedPrompt(for: moment, fullTexts: fullTexts, timestamp: timestamp).text
+    }
+
+    /// Paste-ready context brief for a full timeline moment with near-duplicate collapsing,
+    /// secret scrubbing, and de-identification applied before leaving locally.
+    public static func sanitizedPrompt(
+        for moment: Moment,
+        fullTexts: [MomentItem.ID: String],
+        timestamp: String
+    ) -> SanitizedContext {
+        let presentIDs = Set(moment.items.map(\.id))
+        // Order oldest-first for natural conversation reading while skipping redundant visual near-duplicates.
+        let orderedItems = moment.items.reversed().filter { item in
+            guard let dupOf = item.nearDuplicateOf else { return true }
+            return !presentIDs.contains(dupOf)
+        }
+        let itemsToInclude = orderedItems.isEmpty ? moment.items : orderedItems
         var lines: [String] = [
             "Context from fatfish: \(moment.title)",
         ]
@@ -458,7 +484,7 @@ public enum AgentHandoffFormatter {
             lines.append("Time: \(timestamp)")
         }
         lines.append("Recall: `\(cliRecallCommand(for: moment))`")
-        for item in moment.items {
+        for item in itemsToInclude {
             let text = (fullTexts[item.id] ?? item.body).trimmingCharacters(in: .whitespacesAndNewlines)
             lines.append("")
             lines.append("### \(item.title) (\(item.appFilterDisplayName))")
@@ -466,7 +492,312 @@ public enum AgentHandoffFormatter {
                 lines.append(text)
             }
         }
-        return lines.joined(separator: "\n")
+        return ContextEgressSanitizer.sanitize(lines.joined(separator: "\n"))
+    }
+}
+
+/// Speaker attribution extracted from a coding-agent assistant reply (`Claude: ...`, `Codex: ...`, `Cursor: ...`).
+public struct AgentReplyPresentation: Equatable, Sendable {
+    public let agentName: String
+    public let title: String
+    public let body: String
+}
+
+extension MomentItem {
+    /// Parses coding-agent assistant reply prefixes so timeline items visually distinguish
+    /// agent replies from user prompts without changing the underlying journal schema.
+    public var agentReply: AgentReplyPresentation? {
+        guard kind == .code else { return nil }
+        for agent in ["Claude", "Codex", "Cursor"] {
+            let prefix = "\(agent): "
+            if title.hasPrefix(prefix) {
+                let strippedTitle = String(title.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return AgentReplyPresentation(
+                    agentName: agent,
+                    title: strippedTitle.isEmpty ? "\(agent) reply" : strippedTitle,
+                    body: body
+                )
+            }
+        }
+        return nil
+    }
+}
+
+/// Output of the on-device egress sanitizer run whenever context leaves fatfish for an external agent.
+public struct SanitizedContext: Equatable, Sendable {
+    public let text: String
+    public let redactionCount: Int
+    public let deduplicatedLines: Int
+}
+
+/// Fast, zero-network on-device egress pipeline: deduplicates near-identical lines,
+/// scrubs secrets/tokens, and de-identifies emails, home usernames, non-loopback IPs,
+/// phone numbers, and Luhn-valid payment card sequences before context leaves locally.
+public enum ContextEgressSanitizer {
+    public static func sanitize(_ raw: String) -> SanitizedContext {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        let (deduped, droppedLines) = deduplicateLines(normalized)
+        var text = deduped
+        var redactions = 0
+
+        // 1. Secrets & credentials first so tokens are never partially rewritten as PII.
+        redactions += replaceRegex(
+            in: &text,
+            pattern: #"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 -]*PRIVATE KEY-----"#,
+            replacement: "[REDACTED_KEY]"
+        )
+        redactions += replaceRegex(
+            in: &text,
+            pattern: #"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{12,}|sk-ant-[A-Za-z0-9_-]{8,}|sk-proj-[A-Za-z0-9_-]{8,}|sk-svcacct-[A-Za-z0-9_-]{8,}|sk_live_[A-Za-z0-9_]{16,}|rk_live_[A-Za-z0-9_]{16,}|whsec_[A-Za-z0-9_]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|hf_[A-Za-z0-9]{20,}|dop_v1_[0-9a-fA-F]{32,}|sbp_[0-9a-fA-F]{32,}|shpat_[0-9a-fA-F]{24,}|shpca_[0-9a-fA-F]{24,}|npm_[A-Za-z0-9]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})"#,
+            replacement: "[REDACTED_SECRET]"
+        )
+        redactions += replaceRegex(
+            in: &text,
+            pattern: #"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"#,
+            replacement: "[REDACTED_TOKEN]"
+        )
+        redactions += replaceRegex(
+            in: &text,
+            pattern: #"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}"#,
+            replacement: "$1 [REDACTED_TOKEN]"
+        )
+        redactions += replaceRegex(
+            in: &text,
+            pattern: #"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd)(\s*[:=]\s*["']?)[^\s"'`]{8,}(["']?)"#,
+            replacement: "$1$2[REDACTED_SECRET]$3"
+        )
+
+        // 2. De-identification: local OS home usernames, emails, non-loopback IPs, cards, phones.
+        redactions += replaceRegex(
+            in: &text,
+            pattern: #"/(?:Users|home)/[A-Za-z0-9._-]+(?=/|\b)"#,
+            replacement: "~"
+        )
+        redactions += redactEmails(in: &text)
+        redactions += redactNonLoopbackIPs(in: &text)
+        redactions += redactLuhnCards(in: &text)
+        redactions += redactPhones(in: &text)
+
+        return SanitizedContext(
+            text: text,
+            redactionCount: redactions,
+            deduplicatedLines: droppedLines
+        )
+    }
+
+    private static func deduplicateLines(_ input: String) -> (String, Int) {
+        let rawLines = input.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var kept: [String] = []
+        kept.reserveCapacity(rawLines.count)
+        var seenLongBigrams: [Set<String>] = []
+        var seenExactLong: Set<String> = []
+        var dropped = 0
+        var lastNonEmptyNormalized = ""
+
+        for line in rawLines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                // Collapse > 2 consecutive blank lines.
+                if kept.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+                    dropped += 1
+                    continue
+                }
+                kept.append("")
+                continue
+            }
+
+            let structural = trimmed.hasPrefix("#") || trimmed.hasPrefix("```") || trimmed == "---"
+                || trimmed.count <= 3
+            let norm = trimmed.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+
+            if !structural && norm == lastNonEmptyNormalized {
+                dropped += 1
+                continue
+            }
+
+            if !structural && norm.count >= 36 {
+                if seenExactLong.contains(norm) {
+                    dropped += 1
+                    continue
+                }
+                let grams = wordBigrams(norm)
+                if grams.count >= 4,
+                    seenLongBigrams.contains(where: { jaccard($0, grams) >= 0.78 })
+                {
+                    dropped += 1
+                    continue
+                }
+                seenExactLong.insert(norm)
+                if grams.count >= 4 {
+                    seenLongBigrams.append(grams)
+                }
+            }
+
+            kept.append(line)
+            lastNonEmptyNormalized = norm
+        }
+
+        return (kept.joined(separator: "\n"), dropped)
+    }
+
+    private static func wordBigrams(_ normalized: String) -> Set<String> {
+        let words = normalized
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+        guard words.count >= 2 else { return [] }
+        var out: Set<String> = []
+        out.reserveCapacity(words.count - 1)
+        for idx in 0..<(words.count - 1) {
+            out.insert("\(words[idx]) \(words[idx + 1])")
+        }
+        return out
+    }
+
+    private static func jaccard(_ lhs: Set<String>, _ rhs: Set<String>) -> Double {
+        let unionCount = lhs.union(rhs).count
+        guard unionCount > 0 else { return 0 }
+        return Double(lhs.intersection(rhs).count) / Double(unionCount)
+    }
+
+    private static func replaceRegex(in text: inout String, pattern: String, replacement: String) -> Int {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return 0 }
+        let full = NSRange(text.startIndex..<text.endIndex, in: text)
+        let matches = regex.matches(in: text, options: [], range: full)
+        guard !matches.isEmpty else { return 0 }
+        text = regex.stringByReplacingMatches(in: text, options: [], range: full, withTemplate: replacement)
+        return matches.count
+    }
+
+    private static func redactEmails(in text: inout String) -> Int {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"#,
+            options: []
+        ) else { return 0 }
+        let full = NSRange(text.startIndex..<text.endIndex, in: text)
+        let matches = regex.matches(in: text, options: [], range: full)
+        guard !matches.isEmpty else { return 0 }
+
+        var mapping: [String: String] = [:]
+        var nextIndex = 1
+        var mutable = text
+        var count = 0
+        // Pre-assign stable left-to-right indices, then replace right-to-left.
+        var replacements: [(Range<String.Index>, String)] = []
+        for match in matches {
+            guard let range = Range(match.range, in: text) else { continue }
+            let rawEmail = String(text[range])
+            let key = rawEmail.lowercased()
+            let placeholder: String
+            if let existing = mapping[key] {
+                placeholder = existing
+            } else {
+                placeholder = "[EMAIL_\(nextIndex)]"
+                mapping[key] = placeholder
+                nextIndex += 1
+            }
+            replacements.append((range, placeholder))
+        }
+        for (range, placeholder) in replacements.reversed() {
+            mutable.replaceSubrange(range, with: placeholder)
+            count += 1
+        }
+        text = mutable
+        return count
+    }
+
+    private static func redactNonLoopbackIPs(in text: inout String) -> Int {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?<![A-Za-z0-9.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![A-Za-z0-9.])"#,
+            options: []
+        ) else { return 0 }
+        let full = NSRange(text.startIndex..<text.endIndex, in: text)
+        let matches = regex.matches(in: text, options: [], range: full)
+        guard !matches.isEmpty else { return 0 }
+
+        var mutable = text
+        var count = 0
+        for match in matches.reversed() {
+            guard let fullRange = Range(match.range, in: text) else { continue }
+            var octets: [Int] = []
+            for group in 1...4 {
+                guard let r = Range(match.range(at: group), in: text),
+                    let val = Int(text[r]),
+                    (0...255).contains(val)
+                else {
+                    octets.removeAll()
+                    break
+                }
+                octets.append(val)
+            }
+            guard octets.count == 4 else { continue }
+            // Preserve loopback and unspecified addresses used in local dev URLs.
+            if octets[0] == 127 || (octets[0] == 0 && octets[1] == 0 && octets[2] == 0 && octets[3] == 0) {
+                continue
+            }
+            mutable.replaceSubrange(fullRange, with: "[REDACTED_IP]")
+            count += 1
+        }
+        text = mutable
+        return count
+    }
+
+    private static func redactLuhnCards(in text: inout String) -> Int {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?<![A-Za-z0-9])\d(?:[ -]?\d){12,18}(?![A-Za-z0-9])"#,
+            options: []
+        ) else { return 0 }
+        let full = NSRange(text.startIndex..<text.endIndex, in: text)
+        let matches = regex.matches(in: text, options: [], range: full)
+        guard !matches.isEmpty else { return 0 }
+
+        var mutable = text
+        var count = 0
+        for match in matches.reversed() {
+            guard let range = Range(match.range, in: text) else { continue }
+            let raw = String(text[range]).trimmingCharacters(in: .whitespaces)
+            let digits = raw.compactMap(\.wholeNumberValue)
+            guard (13...19).contains(digits.count), passesLuhn(digits) else { continue }
+            mutable.replaceSubrange(range, with: "[REDACTED_CARD]")
+            count += 1
+        }
+        text = mutable
+        return count
+    }
+
+    private static func redactPhones(in text: inout String) -> Int {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?<![A-Za-z0-9/._-])\+[1-9]\d{0,2}(?:[\s.-]?\(?\d{2,4}\)?){2,5}\b"#,
+            options: []
+        ) else { return 0 }
+        let full = NSRange(text.startIndex..<text.endIndex, in: text)
+        let matches = regex.matches(in: text, options: [], range: full)
+        guard !matches.isEmpty else { return 0 }
+
+        var mutable = text
+        var count = 0
+        for match in matches.reversed() {
+            guard let range = Range(match.range, in: text) else { continue }
+            let digits = text[range].filter(\.isNumber).count
+            guard (8...15).contains(digits) else { continue }
+            mutable.replaceSubrange(range, with: "[REDACTED_PHONE]")
+            count += 1
+        }
+        text = mutable
+        return count
+    }
+
+    private static func passesLuhn(_ digits: [Int]) -> Bool {
+        var sum = 0
+        for (idx, digit) in digits.reversed().enumerated() {
+            if idx % 2 == 1 {
+                let doubled = digit * 2
+                sum += doubled > 9 ? doubled - 9 : doubled
+            } else {
+                sum += digit
+            }
+        }
+        return sum > 0 && sum % 10 == 0
     }
 }
 

@@ -21,8 +21,8 @@ use super::jsonl::{
     open_regular_nofollow,
 };
 use super::{
-    DAYS, MAX_TEXT, NonNull, OptStr, ParseCounts, check_window, clean, cut, home, locator_from_cwd,
-    push_line, utc_second, window_start,
+    DAYS, MAX_TEXT, NonNull, OptStr, ParseCounts, check_window, clean, cut, format_assistant_reply,
+    home, locator_from_cwd, push_line, rfc3339, short_hash, utc_second, window_start,
 };
 use crate::{Cli, Fail};
 
@@ -92,6 +92,7 @@ enum PayloadKind {
 enum RoleKind {
     MissingOrNonStr,
     User,
+    Assistant,
     KnownSkip,
     Unknown,
 }
@@ -100,6 +101,7 @@ enum CodexPart<'de> {
     Invalid,
     Ignore,
     InputText(Cow<'de, str>),
+    OutputText(Cow<'de, str>),
 }
 
 impl<'de> Deserialize<'de> for CodexPart<'de> {
@@ -138,25 +140,31 @@ impl<'de> Deserialize<'de> for CodexPart<'de> {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                // None = unseen, Some(None) = non-string, Some(Some(true)) = input_text,
-                // Some(Some(false)) = other string type (quiet drop).
-                let mut kind: Option<Option<bool>> = None;
+                enum PartKind {
+                    Unseen,
+                    NonStr,
+                    InputText,
+                    OutputText,
+                    Other,
+                }
+                let mut kind = PartKind::Unseen;
                 let mut text: Option<Cow<'de, str>> = None;
                 while let Some(key) = map.next_key::<PartField>()? {
                     match key {
-                        PartField::Type => match map.next_value::<OptStr<'de>>()?.0 {
-                            Some(s) if s == "input_text" => kind = Some(Some(true)),
+                        PartField::Type => match map.next_value::<OptStr<'de>>()?.0.as_deref() {
+                            Some("input_text") => kind = PartKind::InputText,
+                            Some("output_text") => kind = PartKind::OutputText,
                             Some(_) => {
-                                kind = Some(Some(false));
+                                kind = PartKind::Other;
                                 text = None;
                             }
                             None => {
-                                kind = Some(None);
+                                kind = PartKind::NonStr;
                                 text = None;
                             }
                         },
                         PartField::Text => {
-                            if matches!(kind, Some(None) | Some(Some(false))) {
+                            if matches!(kind, PartKind::NonStr | PartKind::Other) {
                                 map.next_value::<IgnoredAny>()?;
                             } else {
                                 text = map.next_value::<OptStr<'de>>()?.0;
@@ -168,12 +176,16 @@ impl<'de> Deserialize<'de> for CodexPart<'de> {
                     }
                 }
                 match kind {
-                    Some(Some(true)) => match text {
+                    PartKind::InputText => match text {
                         Some(text) => Ok(CodexPart::InputText(text)),
                         None => Ok(CodexPart::Invalid),
                     },
-                    Some(Some(false)) => Ok(CodexPart::Ignore),
-                    _ => Ok(CodexPart::Invalid),
+                    PartKind::OutputText => match text {
+                        Some(text) => Ok(CodexPart::OutputText(text)),
+                        None => Ok(CodexPart::Invalid),
+                    },
+                    PartKind::Other => Ok(CodexPart::Ignore),
+                    PartKind::Unseen | PartKind::NonStr => Ok(CodexPart::Invalid),
                 }
             }
 
@@ -210,7 +222,10 @@ impl<'de> Deserialize<'de> for CodexPart<'de> {
 enum CodexContent<'de> {
     Missing,
     InvalidShape,
-    Texts(Vec<Cow<'de, str>>),
+    Parts {
+        inputs: Vec<Cow<'de, str>>,
+        outputs: Vec<Cow<'de, str>>,
+    },
 }
 
 impl<'de> Deserialize<'de> for CodexContent<'de> {
@@ -224,7 +239,8 @@ impl<'de> Deserialize<'de> for CodexContent<'de> {
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut texts = Vec::new();
+                let mut inputs = Vec::new();
+                let mut outputs = Vec::new();
                 while let Some(part) = seq.next_element::<CodexPart<'de>>()? {
                     match part {
                         CodexPart::Ignore => {}
@@ -240,20 +256,29 @@ impl<'de> Deserialize<'de> for CodexContent<'de> {
                                 Cow::Borrowed(s) => {
                                     let stripped = strip_codex_prefix(s);
                                     if !stripped.is_empty() {
-                                        texts.push(Cow::Borrowed(stripped));
+                                        inputs.push(Cow::Borrowed(stripped));
                                     }
                                 }
                                 Cow::Owned(s) => {
                                     let stripped = strip_codex_prefix(&s);
                                     if !stripped.is_empty() {
-                                        texts.push(Cow::Owned(stripped.to_owned()));
+                                        inputs.push(Cow::Owned(stripped.to_owned()));
                                     }
+                                }
+                            }
+                        }
+                        CodexPart::OutputText(text) => {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                match text {
+                                    Cow::Borrowed(s) => outputs.push(Cow::Borrowed(s.trim())),
+                                    Cow::Owned(s) => outputs.push(Cow::Owned(s.trim().to_owned())),
                                 }
                             }
                         }
                     }
                 }
-                Ok(CodexContent::Texts(texts))
+                Ok(CodexContent::Parts { inputs, outputs })
             }
 
             fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
@@ -365,9 +390,8 @@ impl<'de> Deserialize<'de> for CodexPayload<'de> {
                             } else {
                                 role = match map.next_value::<OptStr<'de>>()?.0.as_deref() {
                                     Some("user") => RoleKind::User,
-                                    Some("assistant" | "developer" | "system" | "tool") => {
-                                        RoleKind::KnownSkip
-                                    }
+                                    Some("assistant") => RoleKind::Assistant,
+                                    Some("developer" | "system" | "tool") => RoleKind::KnownSkip,
                                     Some(_) => RoleKind::Unknown,
                                     None => RoleKind::MissingOrNonStr,
                                 };
@@ -515,15 +539,16 @@ impl<'de> Deserialize<'de> for CodexLine<'de> {
 }
 
 enum CodexPromptOutcome {
-    Prompt(String),
+    UserPrompt(String),
+    AssistantReply(String),
     SkipQuiet,
     UnknownPayload,
     UnknownRole,
     UnknownShape,
 }
 
-/// Classify a `response_item` payload into a user prompt, quiet skip, or exact
-/// `SkipCounts` bucket without allocating a DOM tree.
+/// Classify a `response_item` payload into a user prompt, Codex plain-text reply,
+/// quiet skip, or exact `SkipCounts` bucket without allocating a DOM tree.
 fn codex_prompt(payload: CodexPayload<'_>) -> CodexPromptOutcome {
     let CodexPayload::Object {
         kind,
@@ -539,26 +564,34 @@ fn codex_prompt(payload: CodexPayload<'_>) -> CodexPromptOutcome {
         PayloadKind::Unknown => return CodexPromptOutcome::UnknownPayload,
         PayloadKind::MissingOrNonStr => return CodexPromptOutcome::UnknownShape,
     }
-    match role {
-        RoleKind::User => {}
+    let is_assistant = match role {
+        RoleKind::User => false,
+        RoleKind::Assistant => true,
         RoleKind::KnownSkip => return CodexPromptOutcome::SkipQuiet,
         RoleKind::Unknown => return CodexPromptOutcome::UnknownRole,
         RoleKind::MissingOrNonStr => return CodexPromptOutcome::UnknownShape,
-    }
-    let CodexContent::Texts(texts) = content else {
+    };
+    let CodexContent::Parts { inputs, outputs } = content else {
         return CodexPromptOutcome::UnknownShape;
     };
-    let joined: Cow<'_, str> = match texts.as_slice() {
+    let slice = if is_assistant { &outputs } else { &inputs };
+    let joined: Cow<'_, str> = match slice.as_slice() {
         [] => return CodexPromptOutcome::SkipQuiet,
         [one] => Cow::Borrowed(one.as_ref()),
         many => Cow::Owned(many.join("\n")),
     };
     let text = joined.trim();
-    // Strip injected context before the empty check (and before secret skip).
     if text.is_empty() {
         return CodexPromptOutcome::SkipQuiet;
     }
-    CodexPromptOutcome::Prompt(clean(cut(text, MAX_TEXT)))
+    if is_assistant {
+        match format_assistant_reply("Codex", text) {
+            Some(reply) => CodexPromptOutcome::AssistantReply(reply),
+            None => CodexPromptOutcome::SkipQuiet,
+        }
+    } else {
+        CodexPromptOutcome::UserPrompt(clean(cut(text, MAX_TEXT)))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -595,8 +628,9 @@ fn parse_codex_line(
         counts.skip.unknown_shape += 1;
         return;
     };
-    let text = match codex_prompt(payload) {
-        CodexPromptOutcome::Prompt(text) => text,
+    let (text, is_assistant) = match codex_prompt(payload) {
+        CodexPromptOutcome::UserPrompt(text) => (text, false),
+        CodexPromptOutcome::AssistantReply(text) => (text, true),
         CodexPromptOutcome::SkipQuiet => return,
         CodexPromptOutcome::UnknownPayload => {
             counts.skip.unknown_payload += 1;
@@ -611,8 +645,11 @@ fn parse_codex_line(
             return;
         }
     };
-    // Advance before time/secret filters so refs stay fixed as prompts age out.
-    *prompt_n += 1;
+    // Advance user ordinal only on human prompts so existing refs and resumable
+    // `feed-stat.v1` counters stay fixed as prompts age out.
+    if !is_assistant {
+        *prompt_n += 1;
+    }
     let Some(at) = entry
         .timestamp
         .as_deref()
@@ -624,8 +661,13 @@ fn parse_codex_line(
     if !check_window(at, since, now, counts) {
         return;
     }
-    let raw_ref = format!("{thread_id}:{}", *prompt_n);
     let captured = utc_second(at);
+    let raw_ref = if is_assistant {
+        let stamp = rfc3339(captured);
+        format!("{thread_id}:a:{}", short_hash(&[&stamp, &text]))
+    } else {
+        format!("{thread_id}:{}", *prompt_n)
+    };
     push_line(
         lines,
         counts,
@@ -1197,7 +1239,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_typed_codex_prompts_only() {
+    fn keeps_typed_codex_prompts_and_assistant_replies() {
         let thread = "11111111-1111-4111-8111-111111111111";
         let file = [
             codex_meta_line(thread, None, "/home/k/src/widgets"),
@@ -1206,12 +1248,14 @@ mod tests {
             r#"{"timestamp":"2026-10-14T09:01:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Then open a PR"},{"type":"input_image","image_url":"file://x.png"}]}}"#.to_string(),
             // Injected AGENTS.md then real prompt in one message.
             r###"{"timestamp":"2026-10-14T09:02:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /home/k/src/widgets\n\n<INSTRUCTIONS>\nrules\n</INSTRUCTIONS>"},{"type":"input_text","text":"## My request for Codex:\nShip the fix"}]}}"###.to_string(),
-            // Assistant / developer / tool / reasoning — skip.
-            r#"{"timestamp":"2026-10-14T09:03:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}"#.into(),
+            // Assistant plain-text reply -> kept with Codex prefix; developer / tool / reasoning -> skipped.
+            r#"{"timestamp":"2026-10-14T09:03:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Fixed auth refresh and opened PR #9."}]}}"#.into(),
             r#"{"timestamp":"2026-10-14T09:03:01Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"sys"}]}}"#.into(),
             r#"{"timestamp":"2026-10-14T09:03:02Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{}"}}"#.into(),
             r#"{"timestamp":"2026-10-14T09:03:03Z","type":"response_item","payload":{"type":"reasoning","summary":[]}}"#.into(),
-            // Secret after strip.
+            // Assistant reply with secret -> rejected by secret gate.
+            r#"{"timestamp":"2026-10-14T09:03:04Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Found key ghp_abc123456789"}]}}"#.into(),
+            // Secret user prompt after strip.
             codex_user(r#""use key sk-ant-abc123""#),
             // Known non-prompt outer types — quiet skip.
             r#"{"timestamp":"2026-10-14T09:04:00Z","type":"event_msg","payload":{"type":"token_count"}}"#.into(),
@@ -1223,13 +1267,20 @@ mod tests {
             [
                 "Fix the flaky auth refresh test",
                 "Then open a PR",
-                "Ship the fix"
+                "Ship the fix",
+                "Codex: Fixed auth refresh and opened PR #9.",
             ]
         );
-        assert_eq!(secret, 1);
+        assert_eq!(secret, 2);
         assert_eq!(skip.total(), 0);
         assert_eq!(lines[0].feeder(), Feeder::Codex);
         assert_eq!(lines[0].reference(), Some(format!("{thread}:1").as_str()));
+        assert!(
+            lines[3]
+                .reference()
+                .unwrap()
+                .starts_with(&format!("{thread}:a:"))
+        );
         assert_eq!(lines[0].locator(), Some("widgets"));
         assert_eq!(
             rfc3339(lines[0].captured().unwrap()),
@@ -1562,8 +1613,27 @@ mod tests {
         ]
         .join("\n");
         let (lines, secret, skip) = codex_lines(file.as_bytes(), thread, "widgets", now());
-        assert_eq!(texts(&lines), ["first real prompt", "second real prompt"]);
-        assert_eq!(refs(&lines), [format!("{thread}:1"), format!("{thread}:4")]);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].text(), "first real prompt");
+        assert!(lines[1].text().starts_with("Codex: yyy"));
+        assert_eq!(lines[1].text().len(), crate::feed::MAX_ASSISTANT_TEXT);
+        assert!(lines[2].text().starts_with("Codex: yyy"));
+        assert_eq!(lines[2].text().len(), crate::feed::MAX_ASSISTANT_TEXT);
+        assert_eq!(lines[3].text(), "second real prompt");
+        assert_eq!(lines[0].reference(), Some(format!("{thread}:1").as_str()));
+        assert!(
+            lines[1]
+                .reference()
+                .unwrap()
+                .starts_with(&format!("{thread}:a:"))
+        );
+        assert!(
+            lines[2]
+                .reference()
+                .unwrap()
+                .starts_with(&format!("{thread}:a:"))
+        );
+        assert_eq!(lines[3].reference(), Some(format!("{thread}:4").as_str()));
         assert_eq!(secret, 1);
         assert_eq!(
             skip,

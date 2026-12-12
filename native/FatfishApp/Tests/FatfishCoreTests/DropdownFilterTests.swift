@@ -249,4 +249,75 @@ struct DropdownFilterTests {
         ).flatMap { $0 }
         #expect(similar == [.openInLightbox, .copyImage, .saveImageAs, .sendToAgent, .filterByApp, .openApp, .forgetCapture])
     }
+
+    @Test func egressSanitizerDeduplicatesScrubsSecretsAndDeidentifiesPII() {
+        let raw = """
+        Opened /Users/kristian/tools/fatfish/src/main.rs with alice@example.org and bob@acme.io.
+        Sent follow-up to alice@example.org from 198.51.100.42 (local server 127.0.0.1:8080 ok).
+        Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456
+        GITHUB_TOKEN=ghp_1234567890abcdef123456
+        api_key = "super-secret-value-99"
+        Call +45 12 34 56 78 if billing fails.
+        This exact long diagnostic line repeats verbatim across screenshots in the burst.
+        This exact long diagnostic line repeats verbatim across screenshots in the burst.
+        This exact long diagnostic line repeats verbatim across screenshots in the burst today.
+        """
+        let clean = ContextEgressSanitizer.sanitize(raw)
+        #expect(clean.redactionCount >= 7)
+        #expect(clean.deduplicatedLines >= 2)
+        #expect(clean.text.contains("~/tools/fatfish/src/main.rs"))
+        #expect(!clean.text.contains("/Users/kristian"))
+        #expect(clean.text.contains("[EMAIL_1]"))
+        #expect(clean.text.contains("[EMAIL_2]"))
+        #expect(!clean.text.contains("alice@example.org"))
+        #expect(!clean.text.contains("bob@acme.io"))
+        // alice@example.org maps consistently to [EMAIL_1] both times.
+        #expect(clean.text.components(separatedBy: "[EMAIL_1]").count == 3)
+        // Public IP scrubbed, loopback dev server preserved.
+        #expect(clean.text.contains("[REDACTED_IP]"))
+        #expect(!clean.text.contains("198.51.100.42"))
+        #expect(clean.text.contains("127.0.0.1:8080"))
+        // Secrets scrubbed.
+        #expect(!clean.text.contains("ghp_1234567890abcdef123456"))
+        #expect(!clean.text.contains("super-secret-value-99"))
+        #expect(!clean.text.contains("eyJhbGciOiJIUzI1NiJ9"))
+        #expect(!clean.text.contains("+45 12 34 56 78"))
+        #expect(clean.text.contains("[REDACTED_PHONE]"))
+    }
+
+    @Test func detectsAgentReplyPresentationAndSanitizesHandoffPrompts() {
+        let userTurn = MomentItem(
+            id: "u1", kind: .code, app: AppIdentity(name: "Claude Code"),
+            place: "ash-conference", title: "ok so 663 signed in?",
+            body: "why do you then say 443?",
+            capturedAt: Self.baseDate.addingTimeInterval(-30), feeder: .transcript
+        )
+        let replyTurn = MomentItem(
+            id: "a1", kind: .code, app: AppIdentity(name: "Claude Code"),
+            place: "ash-conference",
+            title: "Claude: 663 is total sign-ins; 443 is unique accounts",
+            body: "Checked /Users/alice/src/metrics.sql for ops@ash.io",
+            capturedAt: Self.baseDate, feeder: .transcript
+        )
+        #expect(userTurn.agentReply == nil)
+        #expect(replyTurn.agentReply?.agentName == "Claude")
+        #expect(replyTurn.agentReply?.title == "663 is total sign-ins; 443 is unique accounts")
+
+        let moment = Moment(id: "m-chat", items: [replyTurn, userTurn])!
+        let handoff = AgentHandoffFormatter.sanitizedPrompt(
+            for: moment,
+            fullTexts: [
+                "u1": "why do you then say 443?",
+                "a1": "Checked /Users/alice/src/metrics.sql for ops@ash.io",
+            ],
+            timestamp: "Today · 15:30"
+        )
+        #expect(handoff.redactionCount == 2)
+        #expect(handoff.text.contains("~/src/metrics.sql"))
+        #expect(handoff.text.contains("[EMAIL_1]"))
+        // Chronological order: user prompt appears before Claude's reply.
+        let userPos = handoff.text.range(of: "### ok so 663 signed in?")!.lowerBound
+        let replyPos = handoff.text.range(of: "### Claude: 663 is total sign-ins")!.lowerBound
+        #expect(userPos < replyPos)
+    }
 }
