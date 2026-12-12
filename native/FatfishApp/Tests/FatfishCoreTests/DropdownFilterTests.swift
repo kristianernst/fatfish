@@ -320,4 +320,85 @@ struct DropdownFilterTests {
         let replyPos = handoff.text.range(of: "### Claude: 663 is total sign-ins")!.lowerBound
         #expect(userPos < replyPos)
     }
+
+    @Test func ordersConversationThreadsChronologicallyAndCombinesMultiSelectMoments() {
+        let turn1 = MomentItem(
+            id: "t1", kind: .code, app: AppIdentity(name: "Claude Code"),
+            place: "fatfish", title: "check logins again please", body: "",
+            capturedAt: Self.baseDate.addingTimeInterval(-180), feeder: .transcript
+        )
+        let turn2 = MomentItem(
+            id: "t2", kind: .code, app: AppIdentity(name: "Claude Code"),
+            place: "fatfish", title: "Claude: 663 total sign-ins today",
+            body: "Checked /Users/alice/dev/fatfish",
+            capturedAt: Self.baseDate.addingTimeInterval(-120), feeder: .transcript
+        )
+        let turn3 = MomentItem(
+            id: "t3", kind: .code, app: AppIdentity(name: "Claude Code"),
+            place: "fatfish", title: "ok so 663 signed in?", body: "",
+            capturedAt: Self.baseDate.addingTimeInterval(-60), feeder: .transcript
+        )
+        // Stored newest-first in Moment.items, displayed oldest-first in Moment.readingItems.
+        let chatMoment = Moment(id: "m-chat", items: [turn3, turn2, turn1])!
+        #expect(chatMoment.isConversationThread)
+        #expect(chatMoment.readingItems.map(\.id) == ["t1", "t2", "t3"])
+
+        // Mixed window + note moment keeps newest-first reading order.
+        let winItem = MomentItem(
+            id: "w1", kind: .appshot, app: AppIdentity(name: "Google Chrome"),
+            title: "Linear", body: "Issue details", capturedAt: Self.baseDate.addingTimeInterval(-300),
+            hasImage: true, feeder: .window
+        )
+        let noteItem = MomentItem(
+            id: "n1", kind: .note, app: AppIdentity(name: "Notes"),
+            title: "Standup", body: "Contact bob@example.org", capturedAt: Self.baseDate.addingTimeInterval(-240),
+            feeder: .note
+        )
+        let mixedMoment = Moment(id: "m-mixed", items: [noteItem, winItem])!
+        #expect(!mixedMoment.isConversationThread)
+        #expect(mixedMoment.readingItems.map(\.id) == ["n1", "w1"])
+
+        // Multi-moment handoff orders moments chronologically and sanitizes across all moments.
+        let combined = AgentHandoffFormatter.sanitizedPrompt(
+            for: [chatMoment, mixedMoment],
+            fullTexts: [
+                "t2": "Checked /Users/alice/dev/fatfish with bob@example.org",
+                "n1": "Contact bob@example.org",
+            ],
+            timestamps: ["m-mixed": "Today · 14:00", "m-chat": "Today · 15:30"]
+        )
+        #expect(combined.text.contains("Context from fatfish (2 moments)"))
+        #expect(combined.text.contains("~/dev/fatfish"))
+        #expect(combined.text.contains("[EMAIL_1]"))
+        #expect(!combined.text.contains("bob@example.org"))
+        let mixedPos = combined.text.range(of: "## Linear")!.lowerBound
+        let chatPos = combined.text.range(of: "## ok so 663 signed in?")!.lowerBound
+        #expect(mixedPos < chatPos)
+
+        // Multi-select helper: ⌘-click toggles and ⇧-click selects contiguous range.
+        let order = ["m1", "m2", "m3", "m4"]
+        let cmdAdd = MomentSelectionHelper.updatedSelection(
+            current: [], anchor: "m1", clicked: "m3", in: order, command: true, shift: false
+        )
+        #expect(cmdAdd.selection == ["m1", "m3"])
+        #expect(cmdAdd.primary == "m3")
+
+        let shiftRange = MomentSelectionHelper.updatedSelection(
+            current: [], anchor: "m2", clicked: "m4", in: order, command: false, shift: true
+        )
+        #expect(shiftRange.selection == ["m2", "m3", "m4"])
+        #expect(shiftRange.primary == "m4")
+
+        let cmdRemove = MomentSelectionHelper.updatedSelection(
+            current: ["m1", "m3"], anchor: "m3", clicked: "m3", in: order, command: true, shift: false
+        )
+        #expect(cmdRemove.selection == ["m1"])
+        #expect(cmdRemove.primary == "m1")
+
+        let plain = MomentSelectionHelper.updatedSelection(
+            current: ["m1", "m3"], anchor: "m1", clicked: "m2", in: order, command: false, shift: false
+        )
+        #expect(plain.selection.isEmpty)
+        #expect(plain.primary == "m2")
+    }
 }

@@ -254,6 +254,14 @@ struct TimelineContent: View {
                                 InspectOverlay(item: item).transition(.opacity)
                             }
                         }
+                        .overlay(alignment: .bottom) {
+                            if model.hasMultiSelection && model.lightboxItem == nil && model.inspected == nil {
+                                MultiSelectionBar()
+                                    .padding(.bottom, 18)
+                                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                            }
+                        }
+                        .animation(reduceMotion ? Motion.reduced : Motion.quick, value: model.hasMultiSelection)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .animation(reduceMotion ? Motion.reduced : Motion.quick, value: model.inspected?.id)
                         .animation(reduceMotion ? Motion.reduced : Motion.quick, value: model.lightboxItem?.id)
@@ -346,6 +354,8 @@ struct TimelineContent: View {
                 model.closeLightbox()
             } else if model.inspected != nil {
                 model.inspect(nil)
+            } else if model.hasMultiSelection {
+                model.clearMultiSelection()
             } else if pane == .reading {
                 pane = .timeline
                 model.itemSelection = nil
@@ -361,7 +371,7 @@ struct TimelineContent: View {
 
     /// Space opens pictured items in the multimodal Lightbox and non-pictured items in InspectOverlay.
     private func openSelectedOrFirstItem() {
-        guard let items = model.selected?.items else { return }
+        guard let items = model.selected?.readingItems else { return }
         let target = items.first { $0.id == model.itemSelection }
             ?? items.first(where: \.hasImage)
             ?? items.first
@@ -428,7 +438,12 @@ private struct TimelineColumn: View {
                         .padding(.bottom, 6)
                         .accessibilityAddTraits(.isHeader)
                     ForEach(section.moments) { moment in
-                        MomentRow(moment: moment, selected: moment.id == model.selection)
+                        let inBatch = model.hasMultiSelection && model.selectedMomentIDs.contains(moment.id)
+                        MomentRow(
+                            moment: moment,
+                            selected: moment.id == model.selection || inBatch,
+                            checked: inBatch
+                        )
                             .id(moment.id)
                             .onTapGesture { choose(moment) }
                             .onSecondaryClick { point in
@@ -447,10 +462,93 @@ private struct TimelineColumn: View {
     }
 
     private func choose(_ moment: Moment) {
-        if model.lightboxItem != nil { model.closeLightbox() }
-        if model.inspected != nil { model.inspect(nil) }
-        model.selection = moment.id
+        let flags = NSEvent.modifierFlags
+        model.chooseMoment(
+            moment,
+            command: flags.contains(.command),
+            shift: flags.contains(.shift)
+        )
         takeKeyboard()
+    }
+}
+
+/// Floating Liquid Glass action capsule shown when multiple moments are selected (⌘-click or ⇧-click).
+private struct MultiSelectionBar: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hoveredCopy = false
+    @State private var hoveredSend = false
+    @State private var hoveredClear = false
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        let moments = model.selectedMoments
+        HStack(spacing: 6) {
+            Text("\(moments.count) moments")
+                .font(.compactControl.weight(.semibold))
+                .foregroundStyle(palette.ink.color)
+                .monospacedDigit()
+                .padding(.leading, 8)
+                .padding(.trailing, 4)
+
+            Button {
+                Task { await model.copyAgentPrompt(for: moments) }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "doc.on.doc")
+                        .font(.metaIcon)
+                        .accessibilityHidden(true)
+                    Text("Copy context")
+                        .font(.compactControl)
+                }
+                .foregroundStyle(palette.ink.color)
+                .padding(.horizontal, 10)
+                .frame(height: Metric.compactControlHeight)
+                .background(hoveredCopy ? palette.selection.color : palette.quietFill, in: .capsule)
+                .contentShape(.capsule)
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveredCopy = $0 }
+            .help("Copy combined, chronologically ordered sanitized context for selected moments")
+
+            Button {
+                model.openSendToAgentMenu(.moments(moments), at: MenuAnchor.currentPointer())
+            } label: {
+                HStack(spacing: 5) {
+                    AgentCompanionMark(side: 13)
+                    Text("Send to agent")
+                        .font(.compactControl)
+                }
+                .foregroundStyle(palette.ink.color)
+                .padding(.horizontal, 10)
+                .frame(height: Metric.compactControlHeight)
+                .background(hoveredSend ? palette.selection.color : palette.quietFill, in: .capsule)
+                .contentShape(.capsule)
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveredSend = $0 }
+            .help("Send combined sanitized moments to a coding agent")
+
+            Button {
+                model.clearMultiSelection()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.metaIcon)
+                    .foregroundStyle(hoveredClear ? palette.ink.color : palette.ink3.color)
+                    .frame(width: Metric.compactControlHeight, height: Metric.compactControlHeight)
+                    .background(hoveredClear ? palette.hoverFill : .clear, in: .circle)
+                    .contentShape(.circle)
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveredClear = $0 }
+            .help("Clear selection (Esc)")
+            .accessibilityLabel("Clear multi-selection")
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .glassSurface(in: .capsule, style: .menu)
+        .shadow(color: .black.opacity(scheme == .dark ? 0.36 : 0.14), radius: 16, y: 8)
     }
 }
 
@@ -461,6 +559,7 @@ private struct MomentRow: View {
     @Environment(\.colorSchemeContrast) private var contrast
     let moment: Moment
     let selected: Bool
+    var checked: Bool = false
     @State private var hovered = false
 
     var body: some View {
@@ -480,7 +579,13 @@ private struct MomentRow: View {
                 .font(selected ? .rowTitleSelected : .rowTitle)
                 .foregroundStyle(selected || hovered ? palette.ink.color : palette.ink2.color)
                 .lineLimit(1)
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
+            if checked {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.metaIcon)
+                    .foregroundStyle(palette.live.color)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.horizontal, Metric.rowInset)
         .frame(height: Metric.rowHeight)

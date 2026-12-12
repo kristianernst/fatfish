@@ -1297,6 +1297,8 @@ private struct SendToAgentPopoverMenu: View {
         switch subject {
         case .moment(let moment):
             moment.items.first { $0.hasImage && !model.media.missingPictures.contains($0.id) }
+        case .moments(let moments):
+            moments.lazy.flatMap(\.items).first { $0.hasImage && !model.media.missingPictures.contains($0.id) }
         case .item(let item):
             (item.hasImage && !model.media.missingPictures.contains(item.id)) ? item : nil
         }
@@ -1324,6 +1326,8 @@ private struct SendToAgentPopoverMenu: View {
                 switch subject {
                 case .moment(let moment):
                     Task { await model.sendToAgent(moment: moment, destination: destination) }
+                case .moments(let moments):
+                    Task { await model.sendToAgent(moments: moments, destination: destination) }
                 case .item(let item):
                     Task { await model.sendToAgent(item: item, destination: destination) }
                 }
@@ -1333,6 +1337,8 @@ private struct SendToAgentPopoverMenu: View {
                 switch subject {
                 case .moment(let moment):
                     Task { await model.copyAgentPrompt(for: moment) }
+                case .moments(let moments):
+                    Task { await model.copyAgentPrompt(for: moments) }
                 case .item(let item):
                     Task { await model.copyAgentPrompt(for: item) }
                 }
@@ -1342,6 +1348,8 @@ private struct SendToAgentPopoverMenu: View {
                 switch subject {
                 case .moment(let moment):
                     model.copyCLIRecallCommand(for: moment)
+                case .moments(let moments):
+                    model.copyCLIRecallCommand(for: moments)
                 case .item(let item):
                     model.copyCLIRecallCommand(for: item)
                 }

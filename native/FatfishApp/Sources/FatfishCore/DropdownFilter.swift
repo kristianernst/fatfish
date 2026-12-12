@@ -494,6 +494,143 @@ public enum AgentHandoffFormatter {
         }
         return ContextEgressSanitizer.sanitize(lines.joined(separator: "\n"))
     }
+
+    /// Builds a CLI recall command targeting multiple selected moments' items (up to 8 IDs).
+    public static func cliRecallCommand(for moments: [Moment]) -> String {
+        let chronological = moments.sorted { $0.startedAt < $1.startedAt }
+        var seen: Set<String> = []
+        var ids: [String] = []
+        for moment in chronological {
+            for item in moment.items.reversed() where seen.insert(item.id).inserted {
+                ids.append(item.id)
+                if ids.count == 8 { break }
+            }
+            if ids.count == 8 { break }
+        }
+        guard !ids.isEmpty else { return "fatfish recent" }
+        let flags = ids.map { "--id \($0)" }.joined(separator: " ")
+        return "fatfish show \(flags) --sanitize"
+    }
+
+    /// Paste-ready context brief combining multiple selected moments chronologically with
+    /// cross-moment deduplication, secret scrubbing, and de-identification applied on-device.
+    public static func sanitizedPrompt(
+        for moments: [Moment],
+        fullTexts: [MomentItem.ID: String],
+        timestamps: [Moment.ID: String]
+    ) -> SanitizedContext {
+        let chronological = moments.sorted { $0.startedAt < $1.startedAt }
+        if chronological.count == 1, let only = chronological.first {
+            return sanitizedPrompt(
+                for: only,
+                fullTexts: fullTexts,
+                timestamp: timestamps[only.id] ?? ""
+            )
+        }
+        var lines: [String] = [
+            "Context from fatfish (\(chronological.count) moments)",
+            "Recall: `\(cliRecallCommand(for: chronological))`",
+        ]
+        for moment in chronological {
+            let stamp = timestamps[moment.id] ?? ""
+            let heading = stamp.isEmpty ? "## \(moment.title)" : "## \(moment.title) (\(stamp))"
+            lines.append("")
+            lines.append(heading)
+            let presentIDs = Set(moment.items.map(\.id))
+            let orderedItems = moment.items.reversed().filter { item in
+                guard let dupOf = item.nearDuplicateOf else { return true }
+                return !presentIDs.contains(dupOf)
+            }
+            let itemsToInclude = orderedItems.isEmpty ? moment.items : orderedItems
+            for item in itemsToInclude {
+                let text = (fullTexts[item.id] ?? item.body).trimmingCharacters(in: .whitespacesAndNewlines)
+                lines.append("")
+                lines.append("### \(item.title) (\(item.appFilterDisplayName))")
+                if !text.isEmpty {
+                    lines.append(text)
+                }
+            }
+        }
+        return ContextEgressSanitizer.sanitize(lines.joined(separator: "\n"))
+    }
+}
+
+extension Moment {
+    /// True when this moment holds a multi-turn coding-agent conversation (Claude Code, Codex,
+    /// Cursor, Gemini CLI, OpenCode) that reads naturally oldest-to-newest like a chat thread.
+    public var isConversationThread: Bool {
+        guard items.count >= 2 else { return false }
+        if items.contains(where: { $0.agentReply != nil }) {
+            return true
+        }
+        let agentTurnCount = items.reduce(into: 0) { count, item in
+            switch item.feeder {
+            case .transcript, .codex, .cursor:
+                count += 1
+            case nil:
+                if item.kind == .code,
+                    ["claude", "codex", "cursor", "gemini", "opencode"].contains(where: {
+                        item.app.name.lowercased().contains($0)
+                    })
+                {
+                    count += 1
+                }
+            default:
+                break
+            }
+        }
+        return agentTurnCount >= 2
+    }
+
+    /// Items ordered for the reading column: chronological oldest-to-newest for coding-agent
+    /// conversation threads, preserving newest-first order for general activity moments.
+    public var readingItems: [MomentItem] {
+        isConversationThread ? Array(items.reversed()) : items
+    }
+}
+
+/// Pure multi-selection state transition helper for ⌘-click toggling and ⇧-click range selection
+/// across the timeline sidebar.
+public enum MomentSelectionHelper {
+    public static func updatedSelection(
+        current: Set<Moment.ID>,
+        anchor: Moment.ID?,
+        clicked: Moment.ID,
+        in orderedIDs: [Moment.ID],
+        command: Bool,
+        shift: Bool
+    ) -> (selection: Set<Moment.ID>, primary: Moment.ID) {
+        if shift,
+            let anchor,
+            let startIdx = orderedIDs.firstIndex(of: anchor),
+            let endIdx = orderedIDs.firstIndex(of: clicked)
+        {
+            let range = min(startIdx, endIdx)...max(startIdx, endIdx)
+            var next = command ? current : Set<Moment.ID>()
+            for idx in range {
+                next.insert(orderedIDs[idx])
+            }
+            return (next, clicked)
+        }
+        if command {
+            var next = current
+            if next.isEmpty, let anchor {
+                next.insert(anchor)
+            }
+            if next.contains(clicked) {
+                if next.count > 1 {
+                    next.remove(clicked)
+                    let nextPrimary = orderedIDs.first { next.contains($0) } ?? clicked
+                    return (next, nextPrimary)
+                }
+                return ([clicked], clicked)
+            } else {
+                next.insert(clicked)
+                return (next, clicked)
+            }
+        }
+        return ([], clicked)
+    }
 }
 
 /// Speaker attribution extracted from a coding-agent assistant reply (`Claude: ...`, `Codex: ...`, `Cursor: ...`).
