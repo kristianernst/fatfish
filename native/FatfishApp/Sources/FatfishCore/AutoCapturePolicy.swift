@@ -191,3 +191,19 @@ public struct AutoCaptureGateState: Equatable, Sendable {
         lastRefusedAt = nil
     }
 }
+
+/// Zero-network local MCP setup snippets matching `fatfish mcp --print-config`.
+public enum MCPSetupSnippet {
+    public static let configJSON = """
+    {
+      "mcpServers": {
+        "fatfish": {
+          "command": "fatfish",
+          "args": ["mcp"]
+        }
+      }
+    }
+    """
+
+    public static let claudeCodeCommand = "claude mcp add fatfish -- fatfish mcp"
+}

@@ -251,7 +251,13 @@ struct SourcesGroup: View {
         VStack(alignment: .leading, spacing: 0) {
             GroupedCard(spacing: 2) {
                 ForEach(Self.workspaceFeeders, id: \.self) { feeder in
-                    if feeder == .note {
+                    if feeder == .git {
+                        VStack(alignment: .leading, spacing: 4) {
+                            SourceRow(source: model.source(feeder))
+                            GitBackfillRow(source: model.source(.git))
+                        }
+                        .padding(.bottom, 4)
+                    } else if feeder == .note {
                         VStack(alignment: .leading, spacing: 4) {
                             SourceRow(source: model.source(feeder))
                             NoteVoiceDictationRow()
@@ -281,6 +287,12 @@ struct SourcesGroup: View {
                     ForEach(ExtraAgentAdapter.allCases) { adapter in
                         ExtraAgentAdapterRow(adapter: adapter)
                     }
+                }
+                SectionLabel(text: "Agent access", inset: 14)
+                    .padding(.top, 10)
+                    .padding(.bottom, 5)
+                GroupedCard(spacing: 2) {
+                    MCPAgentSetupRow()
                 }
             }
             if !model.onboardHotkeyRegistered {
@@ -714,6 +726,74 @@ struct SourceRow: View {
         case .failed: "Stopped"
         case .off: ""
         case .live, .idle, .enabled: source.lastActiveAt.map(model.clock.ago) ?? ""
+        }
+    }
+}
+
+/// One-click local folder scan to backfill the last 30 days of git commits.
+struct GitBackfillRow: View {
+    @Environment(AppModel.self) private var model
+    let source: SourceStatus
+
+    var body: some View {
+        SettingRow(
+            name: "Backfill local repos",
+            detail: model.isScanningGitRepos
+                ? "Scanning folders for git repositories…"
+                : "Import the last 30 days of commits from a code folder.",
+            symbol: "clock.arrow.circlepath",
+            help: "Choose a folder of local git repositories to import the last 30 days of commits",
+            indent: subIndent,
+            compact: true
+        ) {
+            Button(model.isScanningGitRepos ? "Scanning…" : "Scan folder…") {
+                Task { await model.pickAndScanGitFolder() }
+            }
+            .buttonStyle(PillButtonStyle(compact: true))
+            .disabled(!source.isOn || model.isScanningGitRepos)
+        }
+        .disabled(!source.isOn)
+        .opacity(source.isOn ? 1 : 0.5)
+    }
+}
+
+/// Zero-network local MCP setup copy controls for coding agents.
+struct MCPAgentSetupRow: View {
+    @Environment(AppModel.self) private var model
+    @State private var copiedKind: String?
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        SettingRow(
+            name: "Local MCP server",
+            detail: "Zero-network memory for Claude Code, Cursor, Codex, and Zed.",
+            symbol: "cable.connector",
+            help: "Copy local stdio MCP configuration for coding agents"
+        ) {
+            Button(copiedKind == "json" ? "Copied" : "Copy JSON") {
+                model.copyMCPConfigJSON()
+                flash("json")
+            }
+            .buttonStyle(PillButtonStyle(compact: true))
+            .help("Copy mcpServers JSON config matching fatfish mcp --print-config")
+            Button(copiedKind == "claude" ? "Copied" : "Claude CLI") {
+                model.copyMCPClaudeCommand()
+                flash("claude")
+            }
+            .buttonStyle(PillButtonStyle(compact: true))
+            .help("Copy `claude mcp add fatfish -- fatfish mcp`")
+        }
+        .onDisappear { resetTask?.cancel() }
+    }
+
+    private func flash(_ kind: String) {
+        copiedKind = kind
+        resetTask?.cancel()
+        resetTask = Task {
+            try? await Task.sleep(for: .milliseconds(1600))
+            if !Task.isCancelled, copiedKind == kind {
+                copiedKind = nil
+            }
         }
     }
 }

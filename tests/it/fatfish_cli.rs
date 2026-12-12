@@ -4404,3 +4404,102 @@ fn feed_sync_lists_and_runs_gemini_and_opencode_adapters() {
     );
     assert!(recent.out.contains("Check opencode adapter ingest"));
 }
+
+#[test]
+fn mcp_print_config_outputs_valid_local_stdio_json_without_init() {
+    let home = Home::new("mcp-print-config");
+    let out = home.raw(&["mcp", "--print-config"], "", false);
+    assert_eq!(out.code, 0, "{out:?}");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&out.out).expect("mcp --print-config must print valid JSON");
+    assert_eq!(parsed["mcpServers"]["fatfish"]["command"], "fatfish");
+    assert_eq!(
+        parsed["mcpServers"]["fatfish"]["args"],
+        serde_json::json!(["mcp"])
+    );
+}
+
+#[test]
+fn feed_git_scan_discovers_repos_backfills_dedupes_and_checks_consent() {
+    let home = Home::new("feed-git-scan");
+    assert_eq!(home.raw(&["init"], "", false).code, 0);
+
+    let workspace = home.0.join("dev-workspace");
+    let repo_a = workspace.join("repo-alpha");
+    let repo_b = workspace.join("nested").join("repo-beta");
+    let repo_empty = workspace.join("empty-repo");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::create_dir_all(&repo_empty).unwrap();
+
+    let init_git = |dir: &Path| {
+        let st = Command::new("git")
+            .args(["init", "-q"])
+            .arg(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+    let commit_git = |dir: &Path, msg: &str| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                msg,
+            ])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+
+    init_git(&repo_a);
+    commit_git(&repo_a, "Ship scan discovery for alpha");
+    init_git(&repo_b);
+    commit_git(&repo_b, "Ship scan discovery for beta");
+    init_git(&repo_empty); // Unborn HEAD must be skipped cleanly.
+
+    let ws_str = workspace.to_str().unwrap();
+
+    // While git source is off, --scan must refuse cleanly with source_disabled.
+    let off = home.raw(&["feed-git", "--scan", ws_str, "--json"], "", false);
+    assert_ne!(off.code, 0, "{off:?}");
+    assert_eq!(off.json()[0]["ok"], false);
+    assert_eq!(off.json()[0]["code"], "source_disabled");
+
+    // Enable git and scan the workspace folder.
+    assert_eq!(home.raw(&["source", "enable", "git"], "", false).code, 0);
+    let first = home.raw(&["feed-git", "--scan", ws_str, "--json"], "", false);
+    assert_eq!(first.code, 0, "{first:?}");
+    let summary = &first.json()[0];
+    assert_eq!(summary["ok"], true);
+    assert_eq!(summary["repos"], 2);
+    assert_eq!(summary["stored"], 2);
+    assert_eq!(summary["duplicates"], 0);
+    assert_eq!(summary["rejected"], 0);
+
+    // Re-running --scan deduplicates cleanly.
+    let second = home.raw(&["feed-git", "--scan", ws_str, "--json"], "", false);
+    assert_eq!(second.code, 0, "{second:?}");
+    let summary2 = &second.json()[0];
+    assert_eq!(summary2["repos"], 2);
+    assert_eq!(summary2["stored"], 0);
+    assert_eq!(summary2["duplicates"], 2);
+
+    // Both commits appear in recent git items with their repo locators.
+    let recent = home.raw(&["recent", "--feeder", "git", "--json"], "", false);
+    assert_eq!(recent.code, 0, "{recent:?}");
+    assert!(recent.out.contains("Ship scan discovery for alpha"));
+    assert!(recent.out.contains("Ship scan discovery for beta"));
+}

@@ -213,6 +213,7 @@ Example
 
 const FEED_GIT: &str = "\
 Usage: fatfish feed-git <repo>...
+       fatfish feed-git --scan <dir>...
        fatfish feed-git hook install [--chain]
        <repo>
        fatfish feed-git hook uninstall <repo>
@@ -260,6 +261,8 @@ warns while git is off. status shows the hook.
 uninstall --global unsets it.
 
 Options
+  --scan    Find git repos under <dir> (depth 2)
+            and backfill each repo's last 30 days
   --chain   With hook install, keep the existing
             hook and run it before fatfish
   --global  With hook, every repo on this machine
@@ -267,6 +270,7 @@ Options
 
 Example
   fatfish feed-git ~/src/widgets
+  fatfish feed-git --scan ~/src
   fatfish feed-git hook status ~/src/widgets
 ";
 
@@ -794,6 +798,7 @@ EOF.
 
 const MCP: &str = "\
 Usage: fatfish mcp [--home DIR] [--wait SECS]
+       fatfish mcp --print-config
 
 Serve a local Model Context Protocol (MCP) JSON-RPC
 2.0 server over stdin and stdout. Uses stdio pipes
@@ -803,6 +808,9 @@ deduplicated and scrubbed on-device by default.
 Tools: recall_context, search_memory, recent_activity,
 get_item, find_similar_screens, save_note. Closes on
 EOF.
+
+Options
+  --print-config  Print local MCP JSON config and exit
 ";
 
 const VERSION: &str = "\
