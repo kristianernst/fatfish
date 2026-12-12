@@ -44,7 +44,8 @@ public enum RelaunchHelper {
           /bin/sleep 0.1
           i=$((i + 1))
         done
-        /usr/bin/open -n -- "$app"
+        /bin/sleep 0.3
+        /usr/bin/open -- "$app"
         """
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")

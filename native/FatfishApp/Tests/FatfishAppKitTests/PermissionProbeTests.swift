@@ -86,6 +86,9 @@ import Testing
         #expect(PermissionProbe.isAdHocFlags(SecCodeSignatureFlags.adhoc.rawValue | SecCodeSignatureFlags.runtime.rawValue))
         #expect(!PermissionProbe.isAdHocFlags(0))
         #expect(!PermissionProbe.isAdHocFlags(SecCodeSignatureFlags.runtime.rawValue))
+        #expect(PermissionProbe.classifySigning(flags: SecCodeSignatureFlags.adhoc.rawValue, leafCommonName: "fatfish") == .adHoc)
+        #expect(PermissionProbe.classifySigning(flags: SecCodeSignatureFlags.runtime.rawValue, leafCommonName: "fatfish") == .certificate(authority: "fatfish"))
+        #expect(PermissionProbe.classifySigning(flags: SecCodeSignatureFlags.runtime.rawValue, leafCommonName: nil) == .adHoc)
     }
 
     @Test func detectsDuplicateAppBundleWhenBothApplicationsDirsContainFatfish() throws {

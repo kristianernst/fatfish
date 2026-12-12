@@ -57,7 +57,11 @@ public final class GitHubReleaseTransport: ReleaseUpdateTransport, Sendable {
         "release-assets.githubusercontent.com",
     ]
 
-    public init() {}
+    private let expectedSigningAuthority: String?
+
+    public init(expectedSigningAuthority: String? = nil) {
+        self.expectedSigningAuthority = expectedSigningAuthority
+    }
 
     public static func isAllowedDownloadHost(_ host: String?) -> Bool {
         guard let host = host?.lowercased(), !host.isEmpty else { return false }
@@ -302,7 +306,11 @@ public struct TarballReleaseInstaller: ReleaseUpdateInstaller, Sendable {
         let stderr: Data
     }
 
-    public init() {}
+    private let expectedSigningAuthority: String?
+
+    public init(expectedSigningAuthority: String? = nil) {
+        self.expectedSigningAuthority = expectedSigningAuthority
+    }
 
     public static func sha256Hex(of data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -564,17 +572,28 @@ public struct TarballReleaseInstaller: ReleaseUpdateInstaller, Sendable {
             }
 
             let home = fm.homeDirectoryForCurrentUser.path
+            let user = NSUserName()
+            var installEnv: [String: String] = [
+                "HOME": home,
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                "TMPDIR": NSTemporaryDirectory(),
+                "FATFISH_APP_DIR": appDirectory.path,
+                "FATFISH_BIN_DIR": binDirectory.path,
+            ]
+            if !user.isEmpty {
+                installEnv["USER"] = user
+                installEnv["LOGNAME"] = user
+            }
+            if let authority = expectedSigningAuthority, !authority.isEmpty {
+                installEnv["FATFISH_PREV_AUTHORITY"] = authority
+                installEnv["FATFISH_REQUIRE_CODESIGN_PRESERVE"] = "1"
+            }
             let installResult: ProcessResult
             do {
                 installResult = try Self.runProcess(
                     executableURL: URL(fileURLWithPath: "/bin/sh"),
                     arguments: [installScript.path, unpacked.path],
-                    environment: [
-                        "HOME": home,
-                        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-                        "FATFISH_APP_DIR": appDirectory.path,
-                        "FATFISH_BIN_DIR": binDirectory.path,
-                    ],
+                    environment: installEnv,
                     timeout: 60
                 )
             } catch {

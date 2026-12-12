@@ -84,12 +84,20 @@ fi
 
 # Print the first matching 40-hex SHA-1 identity hash from `security find-identity` so codesign
 # never fails with "ambiguous" when expired and valid certificates share a common name.
+#   hash "<40-hex>"         matches an exact leaf SHA-1 hash (case-insensitive), not expired/revoked.
 #   exact "<name>"          matches exact quoted CN; allows CSSMERR_TP_NOT_TRUSTED (self-signed local certs).
 #   valid-prefix "<prefix>" matches trusted, non-expired, non-revoked identities with that CN prefix.
 find_signing_identity_hash() {
   mode="$1"
   pattern="$2"
   case "$mode" in
+    hash)
+      security find-identity -p codesigning 2>/dev/null |
+        grep -vE 'CSSMERR_TP_CERT_EXPIRED|CSSMERR_TP_CERT_REVOKED' |
+        grep -i "$pattern" |
+        sed -n 's/^[[:space:]]*[0-9][0-9]*)[[:space:]]*\([0-9A-Fa-f]\{40\}\)[[:space:]].*/\1/p' |
+        sed -n 1p
+      ;;
     exact)
       security find-identity -p codesigning 2>/dev/null |
         grep -F "\"$pattern\"" |
@@ -107,24 +115,41 @@ find_signing_identity_hash() {
   esac
 }
 
-# Preserve or upgrade to a stable local code-signing identity (previous bundle authority, local
-# "fatfish" cert, or valid Developer ID / Apple Development cert) when installing an ad-hoc release
-# bundle so macOS TCC keeps Accessibility, Screen Recording, and Microphone permissions across
-# updates. Never overwrites a bundle that already carries a certificate signature.
+# Preserve or upgrade to a stable local code-signing identity (previous bundle leaf SHA-1,
+# previous authority, local "fatfish" cert, or valid Developer ID / Apple Development cert)
+# when installing an ad-hoc release bundle so macOS TCC keeps Accessibility, Screen Recording,
+# and Microphone permissions across updates. Never overwrites a bundle that already carries a
+# certificate signature. When FATFISH_REQUIRE_CODESIGN_PRESERVE=1 and the existing bundle was
+# certificate-signed, fails closed rather than silently downgrading to ad-hoc.
 preserve_macos_codesign() {
   [ "$os" = Darwin ] || return 0
   [ "${FATFISH_SKIP_CODESIGN:-0}" = 1 ] && return 0
   command -v codesign >/dev/null 2>&1 || return 0
   command -v security >/dev/null 2>&1 || return 0
 
+  had_cert_sig=0
+  prev_label=""
   sign_id="${FATFISH_CODESIGN_IDENTITY:-}"
   if [ -z "$sign_id" ]; then
     codesign -dvv "$app_new" 2>&1 | grep -q '^Signature=adhoc$' || return 0
     if [ -d "$app_dest" ]; then
+      prev_leaf="$(codesign -dr - "$app_dest" 2>&1 | sed -n 's/.*certificate leaf = H"\([0-9A-Fa-f]\{40\}\)".*/\1/p' | sed -n 1p)"
       prev_auth="$(codesign -dvv "$app_dest" 2>&1 | sed -n 's/^Authority=//p' | sed -n 1p)"
-      if [ -n "$prev_auth" ]; then
+      if [ -n "$prev_leaf" ] || [ -n "$prev_auth" ]; then
+        had_cert_sig=1
+        prev_label="${prev_auth:-$prev_leaf}"
+      fi
+      if [ -n "$prev_leaf" ]; then
+        sign_id="$(find_signing_identity_hash hash "$prev_leaf")"
+      fi
+      if [ -z "$sign_id" ] && [ -n "$prev_auth" ]; then
         sign_id="$(find_signing_identity_hash exact "$prev_auth")"
       fi
+    fi
+    if [ -z "$sign_id" ] && [ -n "${FATFISH_PREV_AUTHORITY:-}" ]; then
+      had_cert_sig=1
+      prev_label="${prev_label:-$FATFISH_PREV_AUTHORITY}"
+      sign_id="$(find_signing_identity_hash exact "$FATFISH_PREV_AUTHORITY")"
     fi
     if [ -z "$sign_id" ]; then
       sign_id="$(find_signing_identity_hash exact "fatfish")"
@@ -136,18 +161,24 @@ preserve_macos_codesign() {
       sign_id="$(find_signing_identity_hash valid-prefix "Apple Development: ")"
     fi
   fi
-  [ -n "$sign_id" ] || return 0
+  if [ -z "$sign_id" ]; then
+    if [ "${FATFISH_REQUIRE_CODESIGN_PRESERVE:-0}" = 1 ] && [ "$had_cert_sig" = 1 ]; then
+      die "could not find signing certificate ($prev_label) to preserve macOS permissions; $app_dest left unchanged"
+    fi
+    return 0
+  fi
 
   ent_tmp="$(mktemp "$apps/.fatfish-ent.XXXXXX")"
+  sign_err=""
   if codesign -d --entitlements - --xml "$app_new" >"$ent_tmp" 2>/dev/null && grep -q '<plist' "$ent_tmp"; then
-    if codesign --force --sign "$sign_id" --options runtime --timestamp=none --entitlements "$ent_tmp" "$app_new" >/dev/null 2>&1 &&
+    if sign_err="$(codesign --force --sign "$sign_id" --options runtime --timestamp=none --entitlements "$ent_tmp" "$app_new" 2>&1)" &&
       codesign --verify --strict "$app_new" >/dev/null 2>&1; then
       rm -f "$ent_tmp"
       ent_tmp=""
       return 0
     fi
   else
-    if codesign --force --sign "$sign_id" --options runtime --timestamp=none "$app_new" >/dev/null 2>&1 &&
+    if sign_err="$(codesign --force --sign "$sign_id" --options runtime --timestamp=none "$app_new" 2>&1)" &&
       codesign --verify --strict "$app_new" >/dev/null 2>&1; then
       rm -f "$ent_tmp"
       ent_tmp=""
@@ -156,9 +187,13 @@ preserve_macos_codesign() {
   fi
   rm -f "$ent_tmp"
   ent_tmp=""
-  # Best-effort only: if local signing fails (e.g. locked keychain), restore the intact bundle.
+  if [ "${FATFISH_REQUIRE_CODESIGN_PRESERVE:-0}" = 1 ] && [ "$had_cert_sig" = 1 ]; then
+    die "could not re-sign with $prev_label (unlock your login keychain and retry so macOS keeps permissions); $app_dest left unchanged"
+  fi
+  # Best-effort fallback for fresh installs / unlocked-free CLI runs: restore the intact bundle.
   rm -rf "$app_new"
   cp -R "$dir/fatfish.app" "$app_new" || die "copy failed; $app_dest left unchanged"
+  command -v xattr >/dev/null 2>&1 && xattr -dr com.apple.quarantine "$app_new" >/dev/null 2>&1 || true
 }
 
 # A macOS release carries the window app. Copy it beside the old one, move the
@@ -176,6 +211,8 @@ if [ -d "$dir/fatfish.app" ]; then
     app_new=""
     die "copy failed; $app_dest left unchanged"
   fi
+  # Strip any quarantine attribute so macOS App Translocation never moves the bundle away from TCC.
+  command -v xattr >/dev/null 2>&1 && xattr -dr com.apple.quarantine "$app_new" >/dev/null 2>&1 || true
   preserve_macos_codesign
   if [ -e "$app_dest" ]; then
     if ! mv "$app_dest" "$app_old"; then

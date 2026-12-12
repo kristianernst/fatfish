@@ -51,21 +51,57 @@ public enum PermissionProbe {
     public static let runningAppIcon: NSImage = appIconImage(for: runningAppURL)
     public static let fallbackAppIcon: NSImage = appIconImage(for: nil)
 
-    /// True when the running app bundle carries an ad-hoc code signature (per-build CDHash),
-    /// which causes macOS TCC to invalidate Accessibility and Screen Recording on updates.
-    /// Strictly inspects our own code signature; never touches the Keychain.
-    public static let isAdHocSigned: Bool = {
+    public enum CodeSigningStatus: Equatable, Sendable {
+        case certificate(authority: String)
+        case adHoc
+    }
+
+    /// Cached code-signing info for the running app bundle. Strictly inspects our own static code
+    /// signature embedded in the binary; never queries or touches the user's Keychain.
+    private static let selfSigningInfo: (isAdHoc: Bool, authority: String?) = {
         var selfCode: SecCode?
-        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode else { return false }
+        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode else { return (false, nil) }
         var staticCode: SecStaticCode?
-        guard SecCodeCopyStaticCode(selfCode, [], &staticCode) == errSecSuccess, let staticCode else { return false }
+        guard SecCodeCopyStaticCode(selfCode, [], &staticCode) == errSecSuccess, let staticCode else { return (false, nil) }
         var info: CFDictionary?
         guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-            let dict = info as? [String: Any],
-            let flags = dict[kSecCodeInfoFlags as String] as? UInt32
-        else { return false }
-        return isAdHocFlags(flags)
+            let dict = info as? [String: Any]
+        else { return (false, nil) }
+        let flags = dict[kSecCodeInfoFlags as String] as? UInt32 ?? 0
+        let adHoc = isAdHocFlags(flags)
+        var commonName: String?
+        if !adHoc,
+            let certs = dict[kSecCodeInfoCertificates as String] as? [SecCertificate],
+            let leaf = certs.first
+        {
+            var cfName: CFString?
+            if SecCertificateCopyCommonName(leaf, &cfName) == errSecSuccess, let name = cfName as String?, !name.isEmpty {
+                commonName = name
+            }
+        }
+        return (adHoc, commonName)
     }()
+
+    /// True when the running app bundle carries an ad-hoc code signature (per-build CDHash),
+    /// which causes macOS TCC to invalidate Accessibility and Screen Recording on updates.
+    public static let isAdHocSigned: Bool = selfSigningInfo.isAdHoc
+
+    /// Leaf certificate common name (e.g. `"fatfish"` or `"Apple Development: ..."`), or `nil` when ad-hoc.
+    public static let signingAuthority: String? = selfSigningInfo.authority
+
+    /// Human-readable signing classification for the running bundle.
+    public static let codeSigningStatus: CodeSigningStatus = classifySigning(
+        flags: isAdHocSigned ? SecCodeSignatureFlags.adhoc.rawValue : 0,
+        leafCommonName: signingAuthority
+    )
+
+    public static func classifySigning(flags: UInt32, leafCommonName: String?) -> CodeSigningStatus {
+        guard !isAdHocFlags(flags) else { return .adHoc }
+        if let name = leafCommonName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return .certificate(authority: name)
+        }
+        return .adHoc
+    }
 
     public static func isAdHocFlags(_ flags: UInt32) -> Bool {
         (flags & SecCodeSignatureFlags.adhoc.rawValue) != 0
@@ -239,6 +275,33 @@ public enum PermissionProbe {
         }
         openSettings(for: .screenRecording)
         return .requiresManualRemoval
+    }
+
+    /// Resets every currently ungranted capture permission (Accessibility and/or Screen Recording)
+    /// in one explicit user action so stale entries from earlier builds clear cleanly together.
+    @discardableResult
+    public static func resetMissingCaptureEntries(
+        accessibilityGranted: Bool,
+        screenRecordingGranted: Bool,
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier
+    ) async -> ResetOutcome {
+        var anyReset = false
+        if !accessibilityGranted {
+            if await resetTCC(service: "Accessibility", bundleIdentifier: bundleIdentifier) {
+                anyReset = true
+                try? await Task.sleep(for: .milliseconds(120))
+                _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+            }
+        }
+        if !screenRecordingGranted {
+            if await resetTCC(service: "ScreenCapture", bundleIdentifier: bundleIdentifier) {
+                anyReset = true
+                try? await Task.sleep(for: .milliseconds(120))
+                _ = CGRequestScreenCaptureAccess()
+            }
+        }
+        openSettings(for: !accessibilityGranted ? .accessibility : .screenRecording)
+        return anyReset ? .resetAndPrompted : .requiresManualRemoval
     }
 
     private static func resetTCC(service: String, bundleIdentifier: String?) async -> Bool {
