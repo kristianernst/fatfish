@@ -136,7 +136,8 @@ public struct AppFilterOption: Identifiable, Hashable, Sendable {
     private static func isCodingAgent(_ glyph: SupportedAppGlyph?) -> Bool {
         guard let glyph else { return false }
         switch glyph {
-        case .claude, .codex, .cursor, .gemini, .perplexity, .t3code, .conductor, .aider, .opencode, .copilot, .goose, .amp:
+        case .claude, .codex, .cursor, .gemini, .perplexity, .t3code, .conductor, .aider, .opencode,
+            .copilot, .goose, .amp, .cline, .continueDev, .pi, .droid:
             return true
         default:
             return false
@@ -146,7 +147,8 @@ public struct AppFilterOption: Identifiable, Hashable, Sendable {
     private static func categoryLabel(for glyph: SupportedAppGlyph?) -> String? {
         guard let glyph else { return nil }
         switch glyph {
-        case .claude, .codex, .cursor, .gemini, .perplexity, .t3code, .conductor, .aider, .opencode, .copilot, .goose, .amp:
+        case .claude, .codex, .cursor, .gemini, .perplexity, .t3code, .conductor, .aider, .opencode,
+            .copilot, .goose, .amp, .cline, .continueDev, .pi, .droid:
             return "Agent"
         case .vscode, .vscodium, .zed, .windsurf, .antigravity, .kiro, .xcode, .sublime, .editor:
             return "Editor"
@@ -156,10 +158,16 @@ public struct AppFilterOption: Identifiable, Hashable, Sendable {
             return "Browser"
         case .figma, .design:
             return "Design"
-        case .obsidian, .notion, .bear, .document, .preview, .note:
+        case .obsidian, .notion, .bear, .document, .preview, .note, .spreadsheet, .presentation:
             return "Docs"
+        case .calendar:
+            return "Calendar"
         case .linear:
             return "Issues"
+        case .devtools, .database, .api, .container:
+            return "DevTools"
+        case .meetings:
+            return "Meetings"
         case .slack, .discord, .messages, .telegram, .whatsapp, .signal, .element, .chat:
             return "Chat"
         case .mail, .superhuman, .thunderbird:
@@ -169,7 +177,7 @@ public struct AppFilterOption: Identifiable, Hashable, Sendable {
         case .window:
             return "Window"
         case .finder:
-            return "System"
+            return "Files"
         }
     }
 }
@@ -329,74 +337,6 @@ public enum ItemClipboardFormatter {
         )
         return "\(slug)-\(stamp).png"
     }
-}
-
-/// Curated coding-agent and workspace apps a person can hand captured context to from a right-click menu.
-public struct AgentDestination: Identifiable, Hashable, Sendable {
-    public let id: String
-    public let name: String
-    public let glyph: SupportedAppGlyph
-    public let bundleIDs: [String]
-    public let category: String
-
-    public init(id: String, name: String, glyph: SupportedAppGlyph, bundleIDs: [String], category: String) {
-        self.id = id
-        self.name = name
-        self.glyph = glyph
-        self.bundleIDs = bundleIDs
-        self.category = category
-    }
-
-    public static let catalog: [AgentDestination] = [
-        AgentDestination(
-            id: "claude", name: "Claude", glyph: .claude,
-            bundleIDs: ["com.anthropic.claudefordesktop"], category: "Agent"
-        ),
-        AgentDestination(
-            id: "codex", name: "Codex", glyph: .codex,
-            bundleIDs: ["com.openai.codex", "com.openai.chat"], category: "Agent"
-        ),
-        AgentDestination(
-            id: "cursor", name: "Cursor", glyph: .cursor,
-            bundleIDs: ["com.todesktop.230313mzl4w4u92"], category: "Agent"
-        ),
-        AgentDestination(
-            id: "t3code", name: "T3 Code", glyph: .t3code,
-            bundleIDs: ["com.t3tools.t3code"], category: "Agent"
-        ),
-        AgentDestination(
-            id: "antigravity", name: "Antigravity", glyph: .antigravity,
-            bundleIDs: ["com.google.antigravity"], category: "Agent"
-        ),
-        AgentDestination(
-            id: "gemini", name: "Gemini", glyph: .gemini,
-            bundleIDs: ["com.google.GeminiMacOS"], category: "Agent"
-        ),
-        AgentDestination(
-            id: "conductor", name: "Conductor", glyph: .conductor,
-            bundleIDs: ["com.conductor.app"], category: "Agent"
-        ),
-        AgentDestination(
-            id: "vscode", name: "VS Code", glyph: .vscode,
-            bundleIDs: ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders"], category: "Editor"
-        ),
-        AgentDestination(
-            id: "zed", name: "Zed", glyph: .zed,
-            bundleIDs: ["dev.zed.Zed", "dev.zed.Zed-Preview", "dev.zed.Zed-Nightly"], category: "Editor"
-        ),
-        AgentDestination(
-            id: "ghostty", name: "Ghostty", glyph: .ghostty,
-            bundleIDs: ["com.mitchellh.ghostty"], category: "Terminal"
-        ),
-        AgentDestination(
-            id: "warp", name: "Warp", glyph: .warp,
-            bundleIDs: ["dev.warp.Warp-Stable"], category: "Terminal"
-        ),
-        AgentDestination(
-            id: "iterm", name: "iTerm", glyph: .iterm,
-            bundleIDs: ["com.googlecode.iterm2"], category: "Terminal"
-        ),
-    ]
 }
 
 /// Canonical `fatfish://` links resolved natively by `fatfish show <link>`, `fatfish mcp` (`get_item`),
