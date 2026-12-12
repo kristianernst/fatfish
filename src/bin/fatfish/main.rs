@@ -11,6 +11,7 @@ mod feed;
 mod feed_git;
 mod help;
 mod image_note;
+mod mcp;
 mod media;
 mod onboard;
 mod rows;
@@ -29,6 +30,7 @@ use fatfish::clock::MonotonicClock;
 use fatfish::engine::{
     Ask, Brief, Consent, DEFAULT_CONTEXT_MAX_IMAGES, Engine, Error, Hit, Hold, Init, Line,
     MAX_CONTEXT_IMAGES, Paths, Preview, Query, Reader, Reads, Selector, Status,
+    sanitize_context_brief, sanitize_egress,
 };
 use fatfish::ids::Feeder;
 use fatfish::journal::RUNTIME_TELEMETRY_OFF;
@@ -107,7 +109,7 @@ fn options(command: &str) -> &'static [&'static str] {
             "--moments",
             "--has-image",
         ],
-        "show" => &["--id", "--image", "--out"],
+        "show" => &["--id", "--image", "--out", "--sanitize"],
         "similar" => &["--id", "--limit", "--max-distance", "--since"],
         "forget" => &["--id", "--feeder", "--ref", "--all", "--yes", "--dry-run"],
         "context" => &[
@@ -116,6 +118,8 @@ fn options(command: &str) -> &'static [&'static str] {
             "--feeder",
             "--with-images",
             "--max-images",
+            "--has-image",
+            "--sanitize",
         ],
         "embed" => &[
             "--backfill",
@@ -452,6 +456,9 @@ impl Cli {
         if command == "rpc" {
             return self.rpc(wait);
         }
+        if command == "mcp" {
+            return self.mcp(wait);
+        }
         let paths = self.paths.as_ref().expect("resolved");
         let clock = Rc::new(MonotonicClock::default());
         if command == "init" {
@@ -517,8 +524,11 @@ impl Cli {
             }
             "context" => {
                 let (terms, brief) = brief.expect("context brief");
-                let (brief, exit) = context(&reader()?, &terms, &brief, &local_offset)
+                let (mut brief, exit) = context(&reader()?, &terms, &brief, &local_offset)
                     .map_err(|e| self.since_usage(e))?;
+                if self.args.has("--sanitize") {
+                    brief = sanitize_context_brief(&brief).text;
+                }
                 write_all_flushed(std::io::stdout().lock(), brief.as_bytes())?;
                 Ok(exit)
             }
@@ -599,7 +609,11 @@ impl Cli {
             hits
         };
         let now = OffsetDateTime::now_utc();
+        let sanitize = self.args.has("--sanitize");
         for (index, mut hit) in hits.into_iter().enumerate() {
+            if sanitize {
+                hit.snippet = sanitize_egress(&hit.snippet).text;
+            }
             if self.json {
                 emit(show_item(&hit))?;
             } else {
@@ -1096,6 +1110,7 @@ impl Cli {
             since: query.since.clone(),
             feeders: query.feeders.clone(),
             max_images,
+            images_only: query.images_only,
         };
         Ok((terms, brief))
     }

@@ -11,6 +11,8 @@ this machine, served back to you as context.
 ## At the start of a task
     fatfish context "<terms>" --budget 800
 - Use 2 to 8 terms taken from the task. Keep the default budget.
+- Add `--sanitize` to deduplicate and scrub paths, emails, IPs,
+  cards, phones, and credentials before quoting into a prompt.
 - Picking up or continuing work ("where was I", yesterday's
   work)? Run `fatfish context --since 1d` with no terms.
 - Need more than the trailer shows? Run `fatfish search`.
@@ -18,6 +20,12 @@ this machine, served back to you as context.
   with an id from `recent --json` or `search --json`.
 - Empty: `Nothing relevant on this machine yet.` or
   `Nothing captured yet.` (exit 0). Carry on.
+
+## MCP server (zero-network stdio)
+Agents with MCP support can also connect directly to `fatfish mcp`
+over stdio pipes (no sockets, no network, sanitized by default):
+- Tools: `recall_context`, `search_memory`, `recent_activity`,
+  `get_item`, `find_similar_screens`, `save_note`.
 
 ## Pictures
 - `[appshot]` marks an item that has a picture. Read the text first.

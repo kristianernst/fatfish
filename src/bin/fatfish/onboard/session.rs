@@ -149,6 +149,7 @@ pub(super) fn start(
                     since: Some("2h".to_owned()),
                     feeders: Vec::new(),
                     max_images: 0,
+                    images_only: false,
                 },
             )
             .ok()

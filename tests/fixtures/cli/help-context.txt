@@ -23,6 +23,8 @@ Options
                   the 15-minute views cache (default 3)
   --max-images N  Max images to attach, 1 to 8
                   (implies --with-images)
+  --has-image     Only items with a retained image
+  --sanitize      Scrub secrets, paths and PII
 
 Example
   fatfish context "fix auth token refresh test" \

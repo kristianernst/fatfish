@@ -4,6 +4,7 @@
 
 mod consent;
 mod context;
+pub mod egress;
 mod import;
 mod ingest;
 mod keyfile;
@@ -18,6 +19,7 @@ mod tests;
 mod views;
 
 pub use consent::{Ask, Consent, Hold, Set};
+pub use egress::{SanitizedOutput, sanitize as sanitize_egress, sanitize_context_brief};
 pub(crate) use ingest::Item;
 pub use ingest::{Ingested, Issue, Line, Reject};
 pub use keyfile::read_key_bytes;
@@ -282,6 +284,8 @@ pub struct Brief {
     pub feeders: Vec<Feeder>,
     /// Maximum images materialized beneath selected bullets (`0` = text only, `1..=8` with `--with-images`).
     pub max_images: usize,
+    /// When true, consider only items with a live retained image payload.
+    pub images_only: bool,
 }
 
 impl Default for Brief {
@@ -291,6 +295,7 @@ impl Default for Brief {
             since: None,
             feeders: Vec::new(),
             max_images: 0,
+            images_only: false,
         }
     }
 }
@@ -1532,7 +1537,7 @@ pub trait Reads {
                 .map(|s| since(self.journal(), s))
                 .transpose()?,
             feeders: brief.feeders.clone(),
-            images_only: false,
+            images_only: brief.images_only,
         };
         let journal = self.journal();
         let terms = (!words.is_empty()).then_some(terms);

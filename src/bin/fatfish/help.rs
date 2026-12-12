@@ -36,6 +36,7 @@ Commands
   onboard   Guided task briefing and capture
   session   Bounded work capture session
   rpc       Serve JSONL requests on stdin/stdout
+  mcp       Serve MCP JSON-RPC 2.0 on stdin/stdout
   version   Show which release is running
 
 Options for every command
@@ -77,6 +78,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("onboard", ONBOARD),
     ("session", SESSION),
     ("rpc", RPC),
+    ("mcp", MCP),
     ("version", VERSION),
 ];
 
@@ -510,7 +512,7 @@ Example
 
 const SHOW: &str = "\
 Usage: fatfish show --id ID [--id ID...] [--image]
-       [--out PATH] [--json]
+       [--out PATH] [--sanitize] [--json]
 
 Print one or more stored items with their whole text,
 not the snippet search and recent print. With --image,
@@ -530,6 +532,7 @@ Options
   --image     Materialize retained images (1 to 8 ids)
   --out PATH  Write one --image to PATH (must not
               exist)
+  --sanitize  Scrub secrets, paths and PII on output
   --json      Print JSON on a terminal too
 
 Example
@@ -593,6 +596,8 @@ Options
                   the 15-minute views cache (default 3)
   --max-images N  Max images to attach, 1 to 8
                   (implies --with-images)
+  --has-image     Only items with a retained image
+  --sanitize      Scrub secrets, paths and PII
 
 Example
   fatfish context \"fix auth token refresh test\" \\
@@ -782,6 +787,19 @@ Uses stdio pipes only, with no network or sockets.
 
 Commands: status, recent, moments, search, show,
 show_image, similar, note, capture, sync. Closes on
+EOF.
+";
+
+const MCP: &str = "\
+Usage: fatfish mcp [--home DIR] [--wait SECS]
+
+Serve a local Model Context Protocol (MCP) JSON-RPC
+2.0 server over stdin and stdout. Uses stdio pipes
+only, with no network or sockets. Tool output is
+deduplicated and scrubbed on-device by default.
+
+Tools: recall_context, search_memory, recent_activity,
+get_item, find_similar_screens, save_note. Closes on
 EOF.
 ";
 
