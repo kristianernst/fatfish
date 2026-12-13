@@ -194,7 +194,7 @@ impl Review {
                     store.turns(0)?,
                 ))
             })?;
-        frames.retain(HotFrameRow::shareable);
+        HotFrameRow::retain_shareable(&mut frames);
         frames.sort_by_key(|f| (f.ts_ms, f.seq));
 
         events.retain(HotEventRow::shareable);

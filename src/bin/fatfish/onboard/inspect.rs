@@ -155,7 +155,7 @@ pub(super) fn poll(
         .poll_with_meta(after_seq)
         .map_err(|e| CmdFail::blocked("internal", e))?;
     // The cursor covers every raw row, including guesses superseded in this batch.
-    frames.retain(HotFrameRow::shareable);
+    HotFrameRow::retain_shareable(&mut frames);
     events.retain(|e| e.shareable());
     let words = HotWordRow::for_review(&words);
     if args.json {
@@ -310,7 +310,7 @@ pub(super) fn scene(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
     let mut frames = store
         .frames(Some(n), 0)
         .map_err(|e| CmdFail::blocked("internal", e))?;
-    frames.retain(HotFrameRow::shareable);
+    HotFrameRow::retain_shareable(&mut frames);
     let events: Vec<_> = store
         .events(0)
         .map_err(|e| CmdFail::blocked("internal", e))?
@@ -374,7 +374,7 @@ pub(super) fn frames(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, 
     let mut frames = store
         .frames(scene_id, 0)
         .map_err(|e| CmdFail::blocked("internal", e))?;
-    frames.retain(HotFrameRow::shareable);
+    HotFrameRow::retain_shareable(&mut frames);
     if args.json {
         let frames_json: Vec<FrameInspectView<'_>> =
             frames.iter().map(FrameInspectView::from_row).collect();

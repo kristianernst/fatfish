@@ -5,12 +5,29 @@ use crate::onboard::hot::{HotEventRow, HotFrameRow, HotSceneRow, HotWordRow};
 
 use crate::appshot::redact::check_window_exclusion_with_app;
 pub(super) use crate::onboard::contains_sensitive_text as has_secret_text;
+use std::collections::HashMap;
 
 // Inspecting an earlier draft must respect today's exclusions too. Keep this
 // at the read boundary, so filtering a delta never rolls back its raw cursor.
 impl HotFrameRow {
     pub fn shareable(&self) -> bool {
         !self.tainted && !frame_has_secret(self)
+    }
+
+    /// Repeated clicks often have identical AX/OCR text. Borrow the exact bytes
+    /// for one bounded batch, but always check each frame's own window and metadata.
+    pub fn retain_shareable(frames: &mut Vec<Self>) {
+        let mut scanned = HashMap::new();
+        for frame in frames.iter_mut() {
+            if scanned.len() == super::MAX_CACHED_FRAMES {
+                scanned.clear();
+            }
+            let text = frame.ax_diff.as_str();
+            frame.tainted = frame.tainted
+                || frame_metadata_has_secret(frame)
+                || *scanned.entry(text).or_insert_with(|| has_secret_text(text));
+        }
+        frames.retain(|frame| !frame.tainted);
     }
 }
 
@@ -38,6 +55,10 @@ impl HotWordRow {
 }
 
 pub(in crate::onboard) fn frame_has_secret(frame: &HotFrameRow) -> bool {
+    frame_metadata_has_secret(frame) || has_secret_text(&frame.ax_diff)
+}
+
+fn frame_metadata_has_secret(frame: &HotFrameRow) -> bool {
     check_window_exclusion_with_app(&frame.bundle, &frame.app, &frame.window_title, false).is_some()
         || [
             &frame.trigger,
@@ -49,7 +70,6 @@ pub(in crate::onboard) fn frame_has_secret(frame: &HotFrameRow) -> bool {
         ]
         .iter()
         .any(|text| has_secret_text(text))
-        || has_secret_text(&frame.ax_diff)
 }
 
 pub(super) fn event_has_secret(event: &HotEventRow) -> bool {

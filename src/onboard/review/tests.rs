@@ -1312,6 +1312,52 @@ fn recovers_scenes_when_hot_scenes_is_empty_or_partially_deleted_by_taint() {
 }
 
 #[test]
+fn repeated_screen_text_never_bypasses_frame_privacy_checks() {
+    let h = TempHot::new("repeated-screen", "stopped");
+    h.add_frame(
+        1_000,
+        "visual",
+        "Safari",
+        "com.apple.Safari",
+        "Orders",
+        &ocr("Orders"),
+    );
+    let base = h.store.frames(None, 0).unwrap().remove(0);
+    let mut frames = vec![base.clone(); 12];
+    frames[1].tainted = true;
+    frames[2].bundle = "com.apple.passwords".into();
+    frames[3].app = "Bitwarden".into();
+    frames[4].window_title = "Private Browsing".into();
+    frames[5].url = "https://example.invalid/?password=syntheticexample123".into();
+    frames[6].trigger = "ghp_fake".into();
+    frames[7].dirty_rect_json = r#"{"note":"ghp_fake"}"#.into();
+    // Detect a credential wrapped across lines on first sight, on a cache hit,
+    // and after enough distinct screens to evict the original entry.
+    frames[8].ax_diff = ocr("Orders\nghp\n_fake");
+    frames[9].ax_diff = frames[8].ax_diff.clone();
+    frames[10].ax_diff = ocr("Orders\nShipped");
+    frames.extend((0..MAX_CACHED_FRAMES).map(|i| HotFrameRow {
+        ax_diff: ocr(&format!("Order {i}")),
+        ..base.clone()
+    }));
+    frames.push(frames[8].clone());
+    frames.push(base);
+    for (i, frame) in frames.iter_mut().enumerate() {
+        frame.seq = i as i64;
+    }
+
+    let expected: Vec<_> = frames
+        .iter()
+        .filter(|f| f.shareable())
+        .map(|f| f.seq)
+        .collect();
+    assert_eq!(&expected[..3], &[0, 10, 11]);
+    assert_eq!(expected.len(), MAX_CACHED_FRAMES + 4);
+    HotFrameRow::retain_shareable(&mut frames);
+    assert_eq!(frames.iter().map(|f| f.seq).collect::<Vec<_>>(), expected);
+}
+
+#[test]
 fn adversarial_secrets_never_leak_from_frames_events_split_speech_or_turns() {
     let h = TempHot::new("secrets", "stopped");
 
