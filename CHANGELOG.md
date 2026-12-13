@@ -2,6 +2,15 @@
 
 High-level notes for shipped releases.
 
+## v0.3.3 (2026-12-13)
+
+- Window capture recognizes more editors, browsers, design tools, terminals and workspaces. It handles split panes and slow-loading accessibility trees, and the Mac timeline can use icons from installed apps.
+- **Settings → Sources → Additional agents** adds opt-in file imports for Amp, Cline, Continue, VS Code Chat (including Copilot), Droid, legacy Goose, Kilo Code, Pi and Roo Code. These adapters require the Claude Code transcript source. Turning that source on also collects Claude Code history.
+- **Notes** can suggest six common Markdown export folders in Documents on request. Choose **Watch** to start syncing a folder.
+- **Shell** accepts explicit PowerShell, Nushell, tcsh and ash history files. Automatic history discovery stays unchanged.
+
+See [Optional file imports](README.md#optional-file-imports) for supported formats and limits.
+
 ## v0.3.2 (2026-12-12)
 
 - **First-class `Copy link` & `fatfish://` URIs across CLI, MCP, and `fatfish.app` (`src/bin/fatfish/main.rs`, `src/bin/fatfish/mcp.rs`, `fatfish.app`):**
