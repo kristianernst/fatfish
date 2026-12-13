@@ -281,7 +281,9 @@ Usage: fatfish feed-shell [--no-cache]
 Store shell commands from the last 30 days, oldest
 first. With no file, it reads $HISTFILE, else
 ~/.zsh_history, ~/.bash_history and fish_history.
-zsh, bash and fish histories are read. A history
+For other shells pass a file explicitly: PowerShell
+(*_history.txt), Nushell (history.txt), tcsh
+(.history) or ash (.ash_history). A history
 without times keeps its newest 500 commands, dated
 when they're stored. A re-run stores nothing new:
 each command is kept once, by its time and text.
@@ -438,7 +440,7 @@ Codex, Cursor and watched Markdown folders) in one
 resumable pass using the HMAC stat cache. Unchanged
 files do zero writer opens.
 
-Extra agent adapters (aider, gemini, opencode) are off
+Extra agent adapters (--list-adapters --json) are off
 by default until opted in with --enable-adapter.
 
 Options

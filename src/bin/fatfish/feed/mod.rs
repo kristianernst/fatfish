@@ -3,6 +3,7 @@
 //! 256 KiB reader and HMAC-authenticated `feed-stat.v1` cache. Anything that
 //! looks like it holds a secret is skipped here, not sent.
 
+mod agents;
 mod aider;
 mod cache;
 mod claude;

@@ -1,4 +1,4 @@
-//! `fatfish feed-shell`: shell history feeder (zsh, bash, and fish).
+//! Shell histories. Additional formats require an explicit file or HISTFILE.
 
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -284,10 +284,57 @@ fn looks_like_fish_history(bytes: &[u8], locator: &str) -> bool {
     false
 }
 
-/// Ingest lines for one history file (zsh, bash, or fish), oldest first, plus counts.
+/// Additional formats are selected by filename only. Do not treat arbitrary
+/// .history files or binary shell databases as a new default source.
+fn explicit_history(bytes: &[u8], name: &str) -> Option<Vec<Command>> {
+    let powershell = name.ends_with("_history.txt");
+    if !powershell && !matches!(name, "history.txt" | "history" | "ash_history") {
+        return None;
+    }
+    let Ok(input) = std::str::from_utf8(bytes) else {
+        return Some(Vec::new());
+    };
+    if input.contains('\0') {
+        return Some(Vec::new());
+    }
+    // A generic HISTFILE named .history may also be bash or zsh.
+    if name == "history" && !input.lines().any(|line| line.starts_with("#+")) {
+        return None;
+    }
+    let mut commands = Vec::new();
+    let mut pending = String::new();
+    let mut at = None;
+    for line in input.trim_start_matches('\u{feff}').lines() {
+        if name == "history"
+            && let Some(marker) = line.strip_prefix("#+")
+            && let Ok(seconds) = marker.trim().parse::<i64>()
+        {
+            at = Some(seconds);
+            continue;
+        }
+        if powershell && line.bytes().rev().take_while(|b| *b == b'`').count() % 2 == 1 {
+            pending.push_str(&line[..line.len() - 1]);
+            pending.push('\n');
+            continue;
+        }
+        pending.push_str(line);
+        let mut text = std::mem::take(&mut pending);
+        if name == "history.txt" {
+            text = text.replace("<\\n>", "\n");
+        }
+        commands.push(Command {
+            at: at.take(),
+            text,
+        });
+    }
+    Some(commands)
+}
+
 fn parse_shell_bytes(bytes: &[u8], locator: &str, now: OffsetDateTime) -> (Vec<Line>, ParseCounts) {
     let since = window_start(now);
-    let commands = if looks_like_fish_history(bytes, locator) {
+    let commands = if let Some(commands) = explicit_history(bytes, locator) {
+        commands
+    } else if looks_like_fish_history(bytes, locator) {
         parse_fish_history(bytes)
     } else {
         parse_history(bytes)
@@ -530,6 +577,35 @@ mod tests {
     use super::*;
     use crate::feed::test_support::{now, texts};
     use std::fs;
+
+    #[test]
+    fn explicit_shell_formats_keep_multiline_secrets_together() {
+        let (ps, skipped) = shell_lines(
+            b"Get-Item `\r\nfoo\r\nSet-Thing -Password `\r\nhidden\r\n",
+            "ConsoleHost_history.txt",
+            now(),
+        );
+        assert_eq!(texts(&ps), ["Get-Item \nfoo"]);
+        assert_eq!(skipped, 1);
+        let (nu, _) = shell_lines(b"echo foo<\\n>echo bar\n", "history.txt", now());
+        assert_eq!(texts(&nu), ["echo foo\necho bar"]);
+        let (tcsh, _) = shell_lines(
+            b"#+1791972000\ncargo test\n#+1700000000\necho stale\n",
+            "history",
+            now(),
+        );
+        assert_eq!(texts(&tcsh), ["cargo test"]);
+        assert!(tcsh[0].captured().is_some());
+        assert_eq!(
+            texts(&shell_lines(b"make check\n", "ash_history", now()).0),
+            ["make check"]
+        );
+        assert!(
+            shell_lines(b"binary\0data", "history.txt", now())
+                .0
+                .is_empty()
+        );
+    }
 
     #[test]
     fn reads_zsh_extended_and_bash_timed_history() {

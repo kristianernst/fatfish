@@ -6,6 +6,15 @@ public enum ExtraAgentAdapter: String, CaseIterable, Identifiable, Hashable, Sen
     case gemini
     case opencode
     case aider
+    case amp
+    case cline
+    case continueChat = "continue"
+    case copilot
+    case droid
+    case goose
+    case kilo
+    case pi
+    case roo
 
     public var id: String { rawValue }
 
@@ -14,6 +23,15 @@ public enum ExtraAgentAdapter: String, CaseIterable, Identifiable, Hashable, Sen
         case .gemini: "Gemini CLI"
         case .opencode: "OpenCode"
         case .aider: "Aider"
+        case .amp: "Amp"
+        case .cline: "Cline"
+        case .continueChat: "Continue"
+        case .copilot: "VS Code Chat (Copilot)"
+        case .droid: "Droid"
+        case .goose: "Goose"
+        case .kilo: "Kilo Code"
+        case .pi: "Pi"
+        case .roo: "Roo Code"
         }
     }
 
@@ -22,6 +40,15 @@ public enum ExtraAgentAdapter: String, CaseIterable, Identifiable, Hashable, Sen
         case .gemini: "Local Gemini CLI session history under ~/.gemini"
         case .opencode: "Local OpenCode conversations under ~/.local/share/opencode"
         case .aider: "Local .aider.input.history files in watched folders or home"
+        case .amp: "Local Amp thread files"
+        case .cline: "Cline task messages in VS Code and compatible editors"
+        case .continueChat: "Local Continue session files"
+        case .copilot: "All workspace chat JSON sessions in VS Code and compatible editors"
+        case .droid: "Factory Droid message logs"
+        case .goose: "Legacy Goose JSONL sessions"
+        case .kilo: "Kilo Code task messages in VS Code and compatible editors"
+        case .pi: "Local Pi coding agent sessions"
+        case .roo: "Roo Code task messages in VS Code and compatible editors"
         }
     }
 
@@ -30,6 +57,15 @@ public enum ExtraAgentAdapter: String, CaseIterable, Identifiable, Hashable, Sen
         case .gemini: .gemini
         case .opencode: .opencode
         case .aider: .aider
+        case .amp: .amp
+        case .cline: .vscode
+        case .continueChat: .vscode
+        case .copilot: .copilot
+        case .droid: .terminal
+        case .goose: .goose
+        case .kilo: .vscode
+        case .pi: .terminal
+        case .roo: .vscode
         }
     }
 }
@@ -303,6 +339,22 @@ public enum ObsidianVaultDiscovery {
                 return false
             }
             return meta.isDirectory == true && meta.isSymbolicLink != true
+        }
+    }
+
+    /// On-demand suggestions only. Check directory metadata without listing notes.
+    public static func markdownFolders(home: URL) -> [ObsidianVaultSuggestion] {
+        let documents = home.appendingPathComponent("Documents", isDirectory: true)
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        func directory(_ url: URL) -> Bool {
+            guard let meta = try? url.resourceValues(forKeys: keys) else { return false }
+            return meta.isDirectory == true && meta.isSymbolicLink != true
+        }
+        guard directory(documents) else { return [] }
+        return ["Bear", "Craft", "iA Writer", "Logseq", "Notion", "Zettlr"].compactMap { name in
+            let url = documents.appendingPathComponent(name, isDirectory: true)
+            guard directory(url) else { return nil }
+            return ObsidianVaultSuggestion(path: url.path, name: name)
         }
     }
 

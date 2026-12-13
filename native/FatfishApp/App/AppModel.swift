@@ -1802,9 +1802,7 @@ final class AppModel {
         isUpdatingCollectionConfig = true
         defer { isUpdatingCollectionConfig = false }
         do {
-            if on && !source(.transcript).isOn {
-                try await client.setSource(.transcript, .enable)
-            }
+            guard !on || source(.transcript).isOn else { return }
             try await client.setAgentAdapter(adapter, enabled: on)
             notice = nil
             await refreshCollectionConfig()

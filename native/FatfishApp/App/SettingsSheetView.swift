@@ -284,9 +284,18 @@ struct SourcesGroup: View {
                     ForEach(agentFeeders, id: \.self) { feeder in
                         SourceRow(source: model.source(feeder))
                     }
-                    ForEach(ExtraAgentAdapter.allCases) { adapter in
-                        ExtraAgentAdapterRow(adapter: adapter)
+                    DisclosureGroup("Additional agents") {
+                        if !model.source(.transcript).isOn {
+                            Text("These agents share the Claude Code source. Turning it on also collects Claude Code history.")
+                                .font(.quiet)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        ForEach(ExtraAgentAdapter.allCases) { adapter in
+                            ExtraAgentAdapterRow(adapter: adapter)
+                        }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
                 }
                 SectionLabel(text: "Agent access", inset: 14)
                     .padding(.top, 10)
@@ -936,6 +945,7 @@ struct WatchedFoldersRow: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     let source: SourceStatus
+    @State private var found: [ObsidianVaultSuggestion]?
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
@@ -981,9 +991,31 @@ struct WatchedFoldersRow: View {
                 .padding(.vertical, 3)
             }
             if source.isOn {
-                ForEach(model.suggestedObsidianVaults) { vault in
+                if !model.isSynthetic {
+                    Button("Find Markdown folders in Documents…") {
+                        let home = FileManager.default.homeDirectoryForCurrentUser
+                        Task {
+                            found = await Task.detached(priority: .utility) {
+                                ObsidianVaultDiscovery.markdownFolders(home: home)
+                            }.value
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.quiet)
+                    .padding(.leading, 9 + subIndent + Metric.settingIconWidth + 10)
+                    if found?.isEmpty == true {
+                        Text("No matching folders found. Use Add folder to choose one.")
+                            .font(.quiet)
+                            .padding(.leading, 9 + subIndent + Metric.settingIconWidth + 10)
+                    }
+                }
+                let additional = ObsidianVaultDiscovery.unwatchedSuggestions(
+                    from: found ?? [],
+                    watchedFolders: model.watchedFolders + model.suggestedObsidianVaults.map(\.path)
+                )
+                ForEach(model.suggestedObsidianVaults + additional) { vault in
                     HStack(spacing: 8) {
-                        Text("Obsidian vault · \(vault.name)")
+                        Text(PermissionProbe.displayPath(for: URL(fileURLWithPath: vault.path)))
                             .font(.quiet)
                             .foregroundStyle(palette.ink3.color)
                             .lineLimit(1)
@@ -1006,7 +1038,7 @@ struct WatchedFoldersRow: View {
     }
 }
 
-/// Opt-in extra coding-agent adapters (Gemini CLI, OpenCode, Aider) routed through local sync.
+/// Opt-in extra coding-agent adapters routed through local sync.
 struct ExtraAgentAdapterRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
@@ -1015,21 +1047,22 @@ struct ExtraAgentAdapterRow: View {
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        let isOn = model.enabledAdapters.contains(adapter) && model.source(.transcript).isOn
+        let isOn = model.enabledAdapters.contains(adapter)
         SettingRow(
             name: adapter.label,
             glyph: adapter.glyph,
             help: adapter.summary
         ) {
             if isOn {
-                Text("On").font(.quiet).foregroundStyle(palette.ink3.color)
+                Text(model.source(.transcript).isOn ? "On" : "Inactive")
+                    .font(.quiet).foregroundStyle(palette.ink3.color)
             }
             Toggle(adapter.label, isOn: Binding(
                 get: { isOn },
                 set: { on in Task { await model.setAgentAdapter(adapter, on: on) } }
             ))
             .toggleStyle(SwitchToggleStyle())
-            .disabled(model.isUpdatingCollectionConfig)
+            .disabled(model.isUpdatingCollectionConfig || (!isOn && !model.source(.transcript).isOn))
         }
     }
 }
