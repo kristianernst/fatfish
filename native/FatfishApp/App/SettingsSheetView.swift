@@ -252,14 +252,8 @@ struct CaptureSwitchRow: View {
     }
 
     private var detail: String {
-        if pending == nil && model.hasPartialCapture {
-            return "Using your previous settings. Turn off to stop all capture."
-        }
-        let summary = "Active window text and screenshots, shell history, agent chats, Git and notes."
-        if !model.autoCaptureExcludedApps.isEmpty {
-            return summary + " Turning this on includes previously excluded apps."
-        }
-        return summary
+        if pending == nil { return model.captureMenuState.detail }
+        return CaptureMenuState.summary(includingExclusions: !model.autoCaptureExcludedApps.isEmpty)
     }
 
     var body: some View {
@@ -269,7 +263,7 @@ struct CaptureSwitchRow: View {
             Toggle("Capture", isOn: choice)
                 .toggleStyle(SwitchToggleStyle(accented: true))
                 .accessibilityHint(detail)
-                .disabled(model.isUpdatingCollectionConfig || (pending == nil && (try? model.status?.get()) == nil))
+                .disabled(pending == nil ? !model.captureMenuState.canChange : model.isUpdatingCollectionConfig)
         }
     }
 }
@@ -284,8 +278,7 @@ struct SourcesGroup: View {
                 if model.hasPartialCapture {
                     SettingRow(
                         name: "Include all apps",
-                        detail: "Active window text and screenshots, shell history, agent chats, Git and notes."
-                            + (model.autoCaptureExcludedApps.isEmpty ? "" : " Replaces previous app exclusions."),
+                        detail: CaptureMenuState.summary(includingExclusions: !model.autoCaptureExcludedApps.isEmpty),
                         symbol: "square.stack.3d.up.fill", compact: true
                     ) {
                         Button("Enable all") {

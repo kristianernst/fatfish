@@ -37,7 +37,7 @@ This verifies the release SHA-256 and installs `fatfish` to `~/.local/bin`, plus
 
   Upgrading keeps existing settings. If only some sources are enabled, **Enable all** applies the new choice. Turning capture on for all apps replaces old app exclusions. Built-in exclusions for sensitive apps and private browsing still apply. Turning it off stops sync and window capture without deleting existing entries.
 
-  Right-click the Dock icon → **Options → Keep in Dock** to pin it. Closing the window keeps the menu bar fish icon, background feeder sync, and global shortcuts running. Customize **Capture front window** (default: press **Left ⌥ + Right ⌥** simultaneously) and **Explain a task** (default: `⌃⌥⌘O`) anytime in **Settings → Shortcuts**.
+  Click the fish in the menu bar or right-click its Dock icon to switch capture on or off, pause or resume automatic window capture, capture the front window, explain a task or open Capture settings. A 30-minute window pause leaves file sync running. Use **Options → Keep in Dock** to pin the app. Closing the window keeps the menu bar fish icon, background feeder sync, and global shortcuts running. Customize **Capture front window** (default: press **Left ⌥ + Right ⌥** simultaneously) and **Explain a task** (default: `⌃⌥⌘O`) anytime in **Settings → Shortcuts**.
 
 - **Linux / CLI:**
   ```sh

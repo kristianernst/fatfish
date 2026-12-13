@@ -177,7 +177,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBar = StatusBarController(
             fish: fish,
             open: { [weak self] in self?.showTimeline() },
-            openSettings: { [weak self] in self?.openSettings() },
+            openSettings: { [weak self] in self?.openSettings(.sources) },
+            setCapture: { [weak self] on in
+                Task { @MainActor [weak self] in
+                    guard let self, model.captureMenuState.canChange, on != model.captureOn else { return }
+                    if !(await model.setAllCapture(on)), let message = model.notice {
+                        showTimeline()
+                        model.showToast(message)
+                    }
+                }
+            },
+            setWindowsPaused: { [model] paused in model.setWindowsPaused(paused) },
             capture: { [model] in Task { await model.capture() } },
             onboard: { [weak self] in self?.explainTask() },
             checkForUpdates: { [weak self] in self?.openUpdates() },
@@ -201,6 +211,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !LaunchOptions.current.background {
             showTimeline()
         }
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        statusBar?.makeDockMenu()
     }
 
     func applicationDidBecomeActive(_: Notification) {
@@ -413,6 +427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         withObservationTracking {
             followOnboard()
             statusBar?.state = model.fishState
+            statusBar?.captureState = model.captureMenuState
             statusBar?.availableUpdate = model.updateState.availableUpdate
             statusBar?.captureShortcut = model.captureShortcut
             statusBar?.onboardShortcut = model.onboardShortcut

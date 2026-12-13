@@ -28,7 +28,20 @@ enum QACapture {
             print("QA FAIL: setup did not enable all capture")
             return 1
         }
+        setup.setWindowsPaused(true)
+        guard setup.captureMenuState.canPause, setup.isAutoCapturePaused, setup.captureOn,
+            setup.source(.transcript).isOn else {
+            print("QA FAIL: window pause changed other capture sources")
+            return 1
+        }
+        setup.setWindowsPaused(false)
+        guard !setup.isAutoCapturePaused else {
+            print("QA FAIL: window capture did not resume")
+            return 1
+        }
+        setup.setWindowsPaused(true)
         guard await setup.setAllCapture(false), !setup.captureOn, !setup.autoCaptureEnabled,
+            !setup.isAutoCapturePaused, !setup.captureMenuState.canPause,
             Feeder.allCases.allSatisfy({ setup.source($0).state == .off })
         else {
             print("QA FAIL: capture switch left a source on")

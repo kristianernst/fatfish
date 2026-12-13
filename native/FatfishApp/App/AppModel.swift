@@ -233,8 +233,10 @@ final class AppModel {
     /// Existing preferences survive upgrades until the person changes the capture switch.
     private(set) var autoCaptureEnabled = false {
         didSet {
-            guard !isSynthetic, autoCaptureEnabled != oldValue else { return }
-            UserDefaults.standard.set(autoCaptureEnabled, forKey: Self.autoCaptureEnabledKey)
+            guard autoCaptureEnabled != oldValue else { return }
+            if !isSynthetic {
+                UserDefaults.standard.set(autoCaptureEnabled, forKey: Self.autoCaptureEnabledKey)
+            }
             if !autoCaptureEnabled {
                 resumeAutoCapture(silent: true)
             }
@@ -1582,6 +1584,22 @@ final class AppModel {
             || (enabledAdapters.map { $0.count != ExtraAgentAdapter.allCases.count } ?? false)
     }
 
+    var captureMenuState: CaptureMenuState {
+        CaptureMenuState(
+            isOn: captureOn,
+            canChange: !showsFirstRunSetup && !isUpdatingCollectionConfig && (try? status?.get()) != nil,
+            canPause: source(.window).isOn && autoCaptureEnabled,
+            pausedUntil: autoCapturePausedUntil,
+            isPartial: hasPartialCapture,
+            hasExclusions: !autoCaptureExcludedApps.isEmpty
+        )
+    }
+
+    func setWindowsPaused(_ paused: Bool) {
+        guard captureMenuState.canPause, paused != isAutoCapturePaused else { return }
+        if paused { pauseAutoCapture(minutes: 30) } else { resumeAutoCapture() }
+    }
+
     /// The CLI commits all sources and adapters before this process can start monitoring.
     @discardableResult
     func setAllCapture(_ on: Bool) async -> Bool {
@@ -1686,14 +1704,7 @@ final class AppModel {
         return until > Date()
     }
 
-    var autoCapturePauseRemainingMinutes: Int? {
-        guard let until = autoCapturePausedUntil else { return nil }
-        let remaining = until.timeIntervalSinceNow
-        guard remaining > 0 else { return nil }
-        return max(1, Int(ceil(remaining / 60.0)))
-    }
-
-    func pauseAutoCapture(minutes: Int = 30) {
+    private func pauseAutoCapture(minutes: Int = 30) {
         let clamped = max(1, minutes)
         let deadline = Date().addingTimeInterval(TimeInterval(clamped * 60))
         autoCapturePausedUntil = deadline
@@ -1708,7 +1719,7 @@ final class AppModel {
         showToast("Auto-capture paused for \(clamped)m")
     }
 
-    func resumeAutoCapture(silent: Bool = false) {
+    private func resumeAutoCapture(silent: Bool = false) {
         let wasPaused = isAutoCapturePaused
         autoCapturePausedUntil = nil
         autoCaptureResumeTask?.cancel()

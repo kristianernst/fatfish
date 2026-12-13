@@ -1324,7 +1324,7 @@ struct SourcesDropdownPanel: View {
     var body: some View {
         GlassMenuPanel(width: Metric.sourcesDropdownWidth, style: .menu) {
             CaptureSwitchRow(compact: true)
-            if model.source(.window).isOn && model.autoCaptureEnabled {
+            if model.captureMenuState.canPause {
                 AutoCapturePauseQuickRow()
             }
             MenuGroupGap()
@@ -1372,18 +1372,9 @@ private struct AutoCapturePauseQuickRow: View {
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
         let paused = model.isAutoCapturePaused
-        let label: String = {
-            if paused, let mins = model.autoCapturePauseRemainingMinutes {
-                return "Resume window capture (\(mins)m left)"
-            }
-            return paused ? "Resume window capture" : "Pause windows for 30 min"
-        }()
+        let label = model.captureMenuState.pauseTitle()
         Button {
-            if paused {
-                model.resumeAutoCapture()
-            } else {
-                model.pauseAutoCapture(minutes: 30)
-            }
+            model.setWindowsPaused(!paused)
             model.dismissMenu()
         } label: {
             HStack(spacing: 9) {
