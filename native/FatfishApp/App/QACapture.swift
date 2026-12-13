@@ -12,6 +12,35 @@ enum QACapture {
         let model = AppModel(options: .current)
         await model.refresh()
 
+        // A mixed legacy installation stays mixed until the person acts. Exercise both
+        // choices on a separate synthetic backend so the normal plates keep their fixtures.
+        let setup = AppModel(options: .current)
+        await setup.refresh()
+        guard setup.isSynthetic, setup.hasPartialCapture, !setup.autoCaptureEnabled else {
+            print("QA FAIL: opening the app changed existing capture settings")
+            return 1
+        }
+        setup.setupStep = .sources
+        await setup.finishSetup(capture: true)
+        guard setup.setupStep == nil, setup.captureOn, !setup.hasPartialCapture,
+            setup.autoCaptureEnabled, setup.source(.window).imagesEnabled
+        else {
+            print("QA FAIL: setup did not enable all capture")
+            return 1
+        }
+        guard await setup.setAllCapture(false), !setup.captureOn, !setup.autoCaptureEnabled,
+            Feeder.allCases.allSatisfy({ setup.source($0).state == .off })
+        else {
+            print("QA FAIL: capture switch left a source on")
+            return 1
+        }
+        setup.setupStep = .sources
+        await setup.finishSetup(capture: false)
+        guard setup.setupStep == nil, !setup.captureOn else {
+            print("QA FAIL: finishing with capture off started collection")
+            return 1
+        }
+
         // 1. Assert live AppKit NSWindow geometry invariants on the real production window builder
         //    (catches the 804x706 shrink bug and the 780pt Settings-taller-than-window overflow bug).
         let (window, sizingOptions) = makeTimelineWindow(model: model)
@@ -85,14 +114,31 @@ enum QACapture {
             print("QA FAIL: Pictures scope included items without hasImage == true: \(pictureItems.map { "\($0.id):\($0.hasImage)" })")
             return 1
         }
-        let scopeHost = NSHostingView(rootView: ScopeBar().environment(model))
-        let scopeFit = scopeHost.fittingSize
-        guard scopeFit.width <= Metric.minTimelineWidth else {
-            print("QA FAIL: ScopeBar width \(scopeFit.width) overflows minTimelineWidth \(Metric.minTimelineWidth)")
+        // Reserve room for the traffic lights even with the narrowest sidebar.
+        var initialSize: CGSize?
+        for scope in SearchScope.allCases {
+            let size = NSHostingView(rootView: ScopeBar(selection: .constant(scope))).fittingSize
+            guard size.width > 0, size.width + 100 <= Metric.minTimelineWidth,
+                size.height <= Metric.toolbarHeight, size == (initialSize ?? size)
+            else {
+                print("QA FAIL: \(scope.label) changes toolbar geometry or overflows: \(size)")
+                return 1
+            }
+            initialSize = size
+        }
+        window.setContentSize(Metric.minWindow)
+        window.layoutIfNeeded()
+        guard let zoom = window.standardWindowButton(.zoomButton),
+            let control = window.toolbar?.visibleItems?.compactMap(\.view).first,
+            control.bounds.size == initialSize
+        else {
+            print("QA FAIL: missing or compressed timeline filters at minimum width")
             return 1
         }
-        guard scopeFit.height <= Metric.compactControlHeight + 16 else {
-            print("QA FAIL: ScopeBar height \(scopeFit.height) wrapped awkwardly onto multiple lines")
+        let filterFrame = control.convert(control.bounds, to: nil)
+        let zoomFrame = zoom.convert(zoom.bounds, to: nil)
+        guard filterFrame.minX > zoomFrame.maxX, filterFrame.maxX <= Metric.minTimelineWidth else {
+            print("QA FAIL: toolbar filters \(filterFrame) must fit between \(zoomFrame) and the sidebar edge")
             return 1
         }
         // Verify resizable sidebar clamping stays safe across min, default, and wide windows.
@@ -305,7 +351,18 @@ enum QACapture {
                 await model.refresh()
                 model.setSyntheticUpdateState(.available(nextRelease))
             }
+            + both("04a-permission-820x520", size: Metric.minWindow, view: AnyView(
+                WindowStandIn(size: Metric.minWindow).overlay(alignment: .bottom) {
+                    PermissionToast(message: CaptureOutcome.permissionNeeded.sentence, dismiss: {})
+                        .padding(.bottom, 18)
+                }
+            )) {
+                model.scope = .appshots
+                await model.refreshTimeline()
+            }
             + both("05-settings-in-window-1080x720", size: Metric.window, view: AnyView(WindowWithSheetStandIn(size: Metric.window))) {
+                model.clearSearch()
+                await model.refreshTimeline()
                 model.settingsTab = .sources
             }
             + both("06-settings-in-window-820x520", size: Metric.minWindow, view: AnyView(WindowWithSheetStandIn(size: Metric.minWindow))) {
@@ -336,9 +393,17 @@ enum QACapture {
             }
             + both("13-settings-sources-820x520", size: Metric.minWindow, view: AnyView(WindowWithSheetStandIn(size: Metric.minWindow))) {
                 model.setupStep = nil
+                await model.setAllCapture(true)
                 model.settingsTab = .sources
             }
+            + both("13a-capture-menu-820x520", size: Metric.minWindow, view: AnyView(
+                WindowStandIn(size: Metric.minWindow)
+                    .overlay { LiquidGlassMenuHost().padding(.top, Metric.toolbarHeight) }
+            )) {
+                model.openSourcesDropdown()
+            }
             + both("14-pictures-scope-1080x720", size: Metric.window, view: AnyView(WindowStandIn(size: Metric.window))) {
+                model.dismissMenu()
                 model.closeLightbox()
                 model.query = ""
                 model.scope = .pictures

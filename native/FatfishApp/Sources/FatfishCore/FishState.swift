@@ -8,24 +8,38 @@ public enum FishState: Hashable, Sendable {
 
     /// `status` is nil until the first answer. A busy journal says nothing: it passes.
     public init(status: Result<JournalStatus, FatfishError>?, permissions: PermissionStatus) {
-        switch status {
-        case nil, .failure(.busy):
-            self = .idle
-        case .failure(let error):
-            self = .attention(error.sentence)
-        case .success(let status):
-            let window = status.source(.window)
-            if case .gap(_, let feeder) = status.continuity {
-                self = .attention(feeder.map { "\($0.label) stopped" } ?? "Some capture may be missing")
-            } else if let failed = status.sources.first(where: { $0.state == .failed }) {
-                self = .attention("\(failed.feeder.label) stopped")
-            } else if window.isOn, !permissions.accessibility {
-                self = .attention(CaptureOutcome.permissionNeeded.sentence)
-            } else if window.isOn, window.imagesEnabled, !permissions.screenRecording {
-                self = .attention("Allow Screen Recording for window pictures")
+        if let message = Self.sourceMessage(status) {
+            self = .attention(message)
+        } else if case .success(let health) = status {
+            if let message = Self.permissionMessage(window: health.source(.window), permissions: permissions) {
+                self = .attention(message)
             } else {
-                self = status.sources.contains(where: \.isOn) ? .live : .idle
+                self = health.sources.contains(where: \.isOn) ? .live : .idle
             }
+        } else {
+            self = .idle
         }
+    }
+
+    /// Persistent issues belong in the toolbar even when a permission is missing too.
+    public static func sourceMessage(_ status: Result<JournalStatus, FatfishError>?) -> String? {
+        switch status {
+        case nil, .failure(.busy): return nil
+        case .failure(let error): return error.sentence
+        case .success(let health):
+            if case .gap(_, let feeder) = health.continuity {
+                return feeder.map { "\($0.label) stopped" } ?? "Some capture may be missing"
+            }
+            return health.sources.first(where: { $0.state == .failed }).map { "\($0.feeder.label) stopped" }
+        }
+    }
+
+    public static func permissionMessage(window: SourceStatus, permissions: PermissionStatus) -> String? {
+        guard window.isOn else { return nil }
+        if !permissions.accessibility { return CaptureOutcome.permissionNeeded.sentence }
+        if window.imagesEnabled && !permissions.screenRecording {
+            return "Allow Screen Recording for window pictures"
+        }
+        return nil
     }
 }

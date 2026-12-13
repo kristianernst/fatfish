@@ -230,8 +230,8 @@ final class AppModel {
             UserDefaults.standard.set(voiceNotesEnabled, forKey: Self.voiceNotesEnabledKey)
         }
     }
-    /// Opt-in calm passive capture of active macOS windows (strictly default OFF; requires Windows source ON + Accessibility).
-    var autoCaptureEnabled = false {
+    /// Existing preferences survive upgrades until the person changes the capture switch.
+    private(set) var autoCaptureEnabled = false {
         didSet {
             guard !isSynthetic, autoCaptureEnabled != oldValue else { return }
             UserDefaults.standard.set(autoCaptureEnabled, forKey: Self.autoCaptureEnabledKey)
@@ -241,14 +241,14 @@ final class AppModel {
             reconcileAutoCaptureMonitor()
         }
     }
-    /// User-managed per-app names excluded from passive auto-capture (manual captures remain available).
+    /// Legacy exclusions still apply until the user explicitly chooses all apps.
     private(set) var autoCaptureExcludedApps: [String] = []
     /// Optional timed pause deadline for passive auto-capture (e.g. Pause 30m).
     private(set) var autoCapturePausedUntil: Date?
     /// Watched local Markdown / Obsidian folders (`schema_meta['feed_roots']`) and opt-in extra agent adapters.
     private(set) var watchedFolders: [String] = []
     private(set) var suggestedObsidianVaults: [ObsidianVaultSuggestion] = []
-    private(set) var enabledAdapters: Set<ExtraAgentAdapter> = []
+    private var enabledAdapters: Set<ExtraAgentAdapter>?
     private(set) var isUpdatingCollectionConfig = false
 
     /// Resizable timeline sidebar width (clamped to `Metric.minTimelineWidth...Metric.maxTimelineWidth`).
@@ -518,22 +518,14 @@ final class AppModel {
         !captureHotkeyRegistered || !onboardHotkeyRegistered
     }
 
-    /// Which Settings tab fixes the current toolbar attention banner.
-    var attentionSettingsTab: SettingsTab {
-        guard case .success(let health) = status else { return .sources }
-        let window = health.source(.window)
-        if window.isOn && (!permissions.accessibility || (window.imagesEnabled && !permissions.screenRecording)) {
-            return .permissions
-        }
-        return .sources
+    var permissionAttention: String? {
+        guard case .success(let health) = status else { return nil }
+        return FishState.permissionMessage(window: health.source(.window), permissions: permissions)
     }
 
-    /// True when the Settings Permissions tab deserves a quiet attention dot.
-    var needsPermissionAttention: Bool {
-        guard case .success(let health) = status else { return false }
-        let window = health.source(.window)
-        return window.isOn && (!permissions.accessibility || (window.imagesEnabled && !permissions.screenRecording))
-    }
+    var sourceAttention: String? { FishState.sourceMessage(status) }
+
+    var needsPermissionAttention: Bool { permissionAttention != nil }
 
     /// Synthetic-only QA helpers for rendering empty-timeline and update-available states.
     func setSyntheticEmptyTimeline() {
@@ -1579,12 +1571,47 @@ final class AppModel {
 
     // MARK: Settings
 
-    /// Consent is the person's: this runs only from their own toggle.
-    func setSource(_ feeder: Feeder, on: Bool) async {
-        await change { try await client.setSource(feeder, on ? .enable : .disable) }
-        if on, feeder.feedCommand != nil || feeder == .note, !isSynthetic {
-            await syncEnabledFeeders(feeders: [feeder], force: true)
+    var captureOn: Bool {
+        (try? status?.get())?.sources.contains(where: \.isOn) == true
+    }
+
+    var hasPartialCapture: Bool {
+        guard captureOn else { return false }
+        return !autoCaptureEnabled || !autoCaptureExcludedApps.isEmpty || !source(.window).imagesEnabled
+            || Feeder.allCases.contains { !source($0).isOn }
+            || (enabledAdapters.map { $0.count != ExtraAgentAdapter.allCases.count } ?? false)
+    }
+
+    /// The CLI commits all sources and adapters before this process can start monitoring.
+    @discardableResult
+    func setAllCapture(_ on: Bool) async -> Bool {
+        guard !isUpdatingCollectionConfig else { return false }
+        isUpdatingCollectionConfig = true
+        defer { isUpdatingCollectionConfig = false }
+        do {
+            try await client.setAllCapture(on)
+        } catch {
+            if activeMenu != nil {
+                dismissMenu()
+                showToast(error.sentence)
+            } else {
+                notice = error.sentence
+            }
+            await refreshStatus()
+            return false
         }
+        notice = nil
+        enabledAdapters = on ? Set(ExtraAgentAdapter.allCases) : []
+        if on && !autoCaptureExcludedApps.isEmpty {
+            autoCaptureExcludedApps = []
+            if !isSynthetic { UserDefaults.standard.removeObject(forKey: Self.autoCaptureExcludedAppsKey) }
+        }
+        autoCaptureEnabled = on
+        await refreshStatus()
+        if on && !isSynthetic {
+            Task { await syncEnabledFeeders(force: true) }
+        }
+        return true
     }
 
     /// Opt-in global git post-commit hook installation, invoked ONLY on explicit user click.
@@ -1654,10 +1681,6 @@ final class AppModel {
         notice = "Copied Claude Code MCP command: \(MCPSetupSnippet.claudeCodeCommand)"
     }
 
-    func setWindowImages(_ on: Bool) async {
-        await change { try await client.setWindowImages(on) }
-    }
-
     var isAutoCapturePaused: Bool {
         guard let until = autoCapturePausedUntil else { return false }
         return until > Date()
@@ -1693,38 +1716,6 @@ final class AppModel {
         if wasPaused && !silent {
             showToast("Auto-capture resumed")
         }
-    }
-
-    func isAppExcludedFromAutoCapture(_ appName: String) -> Bool {
-        AutoCaptureGateState.isUserExcluded(
-            bundleID: nil,
-            appName: appName,
-            excludedApps: Set(autoCaptureExcludedApps)
-        )
-    }
-
-    func toggleAutoCaptureExclusion(appName: String) {
-        let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if isAppExcludedFromAutoCapture(trimmed) {
-            autoCaptureExcludedApps.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
-            persistExcludedApps()
-            showToast("Allowed \(trimmed) in auto-capture")
-        } else {
-            autoCaptureExcludedApps = Self.normalizedExcludedApps(autoCaptureExcludedApps + [trimmed])
-            persistExcludedApps()
-            showToast("Excluded \(trimmed) from auto-capture")
-        }
-    }
-
-    func removeAutoCaptureExclusion(_ appName: String) {
-        autoCaptureExcludedApps.removeAll { $0.caseInsensitiveCompare(appName) == .orderedSame }
-        persistExcludedApps()
-    }
-
-    private func persistExcludedApps() {
-        guard !isSynthetic else { return }
-        UserDefaults.standard.set(autoCaptureExcludedApps, forKey: Self.autoCaptureExcludedAppsKey)
     }
 
     private static func normalizedExcludedApps(_ raw: [String]) -> [String] {
@@ -1772,9 +1763,7 @@ final class AppModel {
         isUpdatingCollectionConfig = true
         defer { isUpdatingCollectionConfig = false }
         do {
-            if !source(.note).isOn {
-                try await client.setSource(.note, .enable)
-            }
+            guard source(.note).isOn else { return }
             try await client.watchMarkdownFolder(path)
             notice = nil
             await refreshCollectionConfig()
@@ -1792,24 +1781,6 @@ final class AppModel {
             try await client.unwatchMarkdownFolder(path)
             notice = nil
             await refreshCollectionConfig()
-        } catch {
-            notice = error.sentence
-        }
-    }
-
-    func setAgentAdapter(_ adapter: ExtraAgentAdapter, on: Bool) async {
-        guard !isUpdatingCollectionConfig else { return }
-        isUpdatingCollectionConfig = true
-        defer { isUpdatingCollectionConfig = false }
-        do {
-            guard !on || source(.transcript).isOn else { return }
-            try await client.setAgentAdapter(adapter, enabled: on)
-            notice = nil
-            await refreshCollectionConfig()
-            await refresh()
-            if on && !isSynthetic {
-                await syncEnabledFeeders(feeders: [.transcript], force: true)
-            }
         } catch {
             notice = error.sentence
         }
@@ -2068,7 +2039,8 @@ final class AppModel {
         }
     }
 
-    func finishSetup() {
+    func finishSetup(capture: Bool) async {
+        guard await setAllCapture(capture) else { return }
         setupStep = nil
         setupError = nil
         notice = nil

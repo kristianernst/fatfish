@@ -38,14 +38,7 @@ impl SyncEnv {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = self.temp.command();
-        cmd.env_remove("XDG_CACHE_HOME")
-            .env_remove("HISTFILE")
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("CODEX_HOME")
-            .env_remove("CURSOR_CONFIG_DIR")
-            .env_remove("AIDER_INPUT_HISTORY_FILE");
-        cmd
+        self.temp.command()
     }
 
     fn run(&self, args: &[&str]) -> Run {

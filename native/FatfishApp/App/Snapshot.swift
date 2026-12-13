@@ -223,7 +223,9 @@ struct ToolbarStandIn: View {
             "gearshape",
         ]
         HStack(spacing: 8) {
-            if case .attention(let sentence) = model.fishState { AttentionLabel(sentence: sentence) }
+            ScopeBar(selection: .constant(model.scope))
+                .padding(.leading, 72)
+            if let sentence = model.sourceAttention { AttentionLabel(sentence: sentence) }
             Spacer()
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")

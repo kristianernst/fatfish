@@ -147,6 +147,7 @@ struct SettingsSheetView: View {
             SourcesGroup()
         case .shortcuts:
             GroupedCard(spacing: 4) { ShortcutsGroup() }
+            GroupedCard { NoteVoiceDictationRow() }
         case .permissions:
             PermissionsGroup()
         case .updates:
@@ -237,71 +238,90 @@ struct GroupedCard<Rows: View>: View {
     }
 }
 
-/// Every capture source row, grouped by workspace sources and coding agents with no divider lines.
-struct SourcesGroup: View {
-    private static let workspaceFeeders: [Feeder] = [.git, .note, .window, .shell]
-
+/// Setup edits a pending choice. Everywhere else the same switch commits immediately.
+struct CaptureSwitchRow: View {
     @Environment(AppModel.self) private var model
+    var pending: Binding<Bool>?
+    var compact = false
 
-    private var agentFeeders: [Feeder] {
-        Feeder.allCases.filter { !Self.workspaceFeeders.contains($0) }
+    private var choice: Binding<Bool> {
+        pending ?? Binding(
+            get: { model.captureOn },
+            set: { on in Task { await model.setAllCapture(on) } }
+        )
+    }
+
+    private var detail: String {
+        if pending == nil && model.hasPartialCapture {
+            return "Using your previous settings. Turn off to stop all capture."
+        }
+        let summary = "Active window text and screenshots, shell history, agent chats, Git and notes."
+        if !model.autoCaptureExcludedApps.isEmpty {
+            return summary + " Turning this on includes previously excluded apps."
+        }
+        return summary
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            GroupedCard(spacing: 2) {
-                ForEach(Self.workspaceFeeders, id: \.self) { feeder in
-                    if feeder == .git {
-                        VStack(alignment: .leading, spacing: 4) {
-                            SourceRow(source: model.source(feeder))
-                            GitBackfillRow(source: model.source(.git))
+        SettingRow(
+            name: "Capture", detail: detail, symbol: "square.stack.3d.up", compact: compact
+        ) {
+            Toggle("Capture", isOn: choice)
+                .toggleStyle(SwitchToggleStyle(accented: true))
+                .accessibilityHint(detail)
+                .disabled(model.isUpdatingCollectionConfig || (pending == nil && (try? model.status?.get()) == nil))
+        }
+    }
+}
+
+struct SourcesGroup: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            GroupedCard {
+                CaptureSwitchRow()
+                if model.hasPartialCapture {
+                    SettingRow(
+                        name: "Include all apps",
+                        detail: "Active window text and screenshots, shell history, agent chats, Git and notes."
+                            + (model.autoCaptureExcludedApps.isEmpty ? "" : " Replaces previous app exclusions."),
+                        symbol: "square.stack.3d.up.fill", compact: true
+                    ) {
+                        Button("Enable all") {
+                            Task { await model.setAllCapture(true) }
                         }
-                        .padding(.bottom, 4)
-                    } else if feeder == .note {
-                        VStack(alignment: .leading, spacing: 4) {
-                            SourceRow(source: model.source(feeder))
-                            NoteVoiceDictationRow()
-                            WatchedFoldersRow(source: model.source(.note))
-                        }
-                        .padding(.bottom, 4)
-                    } else if feeder == .window {
-                        VStack(alignment: .leading, spacing: 4) {
-                            SourceRow(source: model.source(feeder))
-                            WindowPicturesRow(source: model.source(.window))
-                            WindowAutoCaptureRow(source: model.source(.window))
-                        }
-                        .padding(.bottom, 4)
-                    } else {
-                        SourceRow(source: model.source(feeder))
+                        .buttonStyle(PillButtonStyle(compact: true))
+                        .disabled(model.isUpdatingCollectionConfig)
                     }
                 }
             }
-            if !agentFeeders.isEmpty {
-                SectionLabel(text: "Agents", inset: 14)
-                    .padding(.top, 10)
-                    .padding(.bottom, 5)
-                GroupedCard(spacing: 2) {
-                    ForEach(agentFeeders, id: \.self) { feeder in
-                        SourceRow(source: model.source(feeder))
-                    }
-                    DisclosureGroup("Additional agents") {
-                        if !model.source(.transcript).isOn {
-                            Text("These agents share the Claude Code source. Turning it on also collects Claude Code history.")
-                                .font(.quiet)
-                                .fixedSize(horizontal: false, vertical: true)
+
+            GroupedCard {
+                if model.source(.git).isOn && !model.isGlobalGitHookInstalled {
+                    SettingRow(
+                        name: "Record Git commits",
+                        detail: "Record new commits with a global post-commit hook.",
+                        symbol: "point.topleft.down.to.point.bottomright.curvepath", compact: true
+                    ) {
+                        Button(model.isInstallingGitHook ? "Installing…" : "Install hook") {
+                            Task { await model.installGitGlobalHook() }
                         }
-                        ForEach(ExtraAgentAdapter.allCases) { adapter in
-                            ExtraAgentAdapterRow(adapter: adapter)
-                        }
+                        .buttonStyle(PillButtonStyle(compact: true))
+                        .disabled(model.isInstallingGitHook)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
                 }
-                SectionLabel(text: "Agent access", inset: 14)
-                    .padding(.top, 10)
-                    .padding(.bottom, 5)
-                GroupedCard(spacing: 2) {
-                    MCPAgentSetupRow()
+                GitBackfillRow(source: model.source(.git))
+                WatchedFoldersRow(source: model.source(.note))
+            }
+            GroupedCard { MCPAgentSetupRow() }
+            if !model.captureHotkeyRegistered {
+                GroupedCard {
+                    SettingRow(
+                        name: "Capture shortcut",
+                        detail: "\(model.captureShortcut.displayLabel) is already used by another app.",
+                        symbol: "exclamationmark.triangle"
+                    ) { EmptyView() }
                 }
             }
             if !model.onboardHotkeyRegistered {
@@ -654,9 +674,6 @@ extension View {
 }
 
 
-/// How far a setting that belongs to the one above it is set in: aligned with the parent's label.
-let subIndent: CGFloat = Metric.settingIconWidth + 10
-
 /// A row of settings: a quiet leading icon (an SF Symbol or a first-class source/app glyph), its
 /// name, a smaller muted detail line only when helpful, and its control at the trailing edge,
 /// which never truncates.
@@ -670,7 +687,6 @@ struct SettingRow<Control: View>: View {
     var symbol: String? = nil
     var glyph: SupportedAppGlyph? = nil
     var help: String? = nil
-    var indent: CGFloat = 0
     var compact = false
     @ViewBuilder let control: () -> Control
 
@@ -704,7 +720,7 @@ struct SettingRow<Control: View>: View {
             Spacer(minLength: 12)
             HStack(spacing: 8) { control() }.fixedSize()
         }
-        .padding(.leading, 9 + indent)
+        .padding(.leading, 9)
         .padding(.trailing, 9)
         .padding(.vertical, compact ? 3 : (detail == nil ? 4 : 7))
         .frame(minHeight: compact ? 28 : (detail == nil ? Metric.settingRowHeight : 46))
@@ -712,54 +728,6 @@ struct SettingRow<Control: View>: View {
         .contentShape(.rect)
         .onHover { hovered = $0 }
         if let help { row.help(help) } else { row }
-    }
-}
-
-struct SourceRow: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    let source: SourceStatus
-
-    var body: some View {
-        let palette = AppPalette.of(scheme, contrast: contrast)
-        let hotkeyWarning = source.feeder == .window && !model.captureHotkeyRegistered
-            ? "Shortcut \(model.captureShortcut.displayLabel) is already used by another app."
-            : nil
-        let help = source.feeder == .window
-            ? "The text of the front window, when you press \(model.captureShortcut.displayLabel)"
-            : source.feeder.summary
-        let showGitHookPrompt = source.feeder == .git && source.isOn && !model.isGlobalGitHookInstalled
-        SettingRow(
-            name: source.feeder.label,
-            detail: hotkeyWarning,
-            glyph: SupportedApps.glyph(for: source.feeder),
-            help: help
-        ) {
-            if showGitHookPrompt {
-                Text("Hook off").font(.quiet).foregroundStyle(palette.ink3.color)
-                Button(model.isInstallingGitHook ? "Installing…" : "Install hook") {
-                    Task { await model.installGitGlobalHook() }
-                }
-                .buttonStyle(PillButtonStyle(compact: true))
-                .disabled(model.isInstallingGitHook)
-                .help("Install git's global post-commit hook so commits sync automatically")
-            } else {
-                Text(state).font(.quiet).foregroundStyle(palette.ink3.color).monospacedDigit()
-            }
-            Toggle(source.feeder.label, isOn: Binding(get: { source.isOn }, set: { on in Task { await model.setSource(source.feeder, on: on) } }))
-                .toggleStyle(SwitchToggleStyle())
-        }
-    }
-
-    /// When it last stored something, or why it is not storing now.
-    private var state: String {
-        switch source.state {
-        case .paused: "Paused"
-        case .failed: "Stopped"
-        case .off: ""
-        case .live, .idle, .enabled: source.lastActiveAt.map(model.clock.ago) ?? ""
-        }
     }
 }
 
@@ -776,7 +744,6 @@ struct GitBackfillRow: View {
                 : "Import the last 30 days of commits from a code folder.",
             symbol: "clock.arrow.circlepath",
             help: "Choose a folder of local git repositories to import the last 30 days of commits",
-            indent: subIndent,
             compact: true
         ) {
             Button(model.isScanningGitRepos ? "Scanning…" : "Scan folder…") {
@@ -844,98 +811,11 @@ struct NoteVoiceDictationRow: View {
             detail: "Turn speech into words on this Mac. Audio is never saved.",
             symbol: "mic",
             help: "Show a microphone button in New Note for on-device dictation",
-            indent: subIndent,
             compact: true
         ) {
             Toggle("Voice dictation in New Note", isOn: $model.voiceNotesEnabled)
                 .toggleStyle(SwitchToggleStyle())
         }
-    }
-}
-
-/// Pixels are their own consent, apart from a window's text.
-struct WindowPicturesRow: View {
-    @Environment(AppModel.self) private var model
-    let source: SourceStatus
-
-    var body: some View {
-        SettingRow(
-            name: "Pictures", symbol: "photo",
-            help: "Keep a picture beside a window's text", indent: subIndent, compact: true
-        ) {
-            Toggle("Window pictures", isOn: Binding(get: { source.imagesEnabled }, set: { on in Task { await model.setWindowImages(on) } }))
-                .toggleStyle(SwitchToggleStyle())
-        }
-        .disabled(!source.isOn)
-        .opacity(source.isOn ? 1 : 0.5)
-    }
-}
-
-/// Opt-in calm automatic capture when switching apps or pausing on a window.
-struct WindowAutoCaptureRow: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    let source: SourceStatus
-
-    var body: some View {
-        @Bindable var model = model
-        let palette = AppPalette.of(scheme, contrast: contrast)
-        let paused = source.isOn && model.autoCaptureEnabled && model.isAutoCapturePaused
-        let detail: String = {
-            if paused, let mins = model.autoCapturePauseRemainingMinutes {
-                return "Paused for \(mins) more minute\(mins == 1 ? "" : "s")."
-            }
-            return "Quietly capture on app switches and pauses; skips passwords and idle."
-        }()
-        VStack(alignment: .leading, spacing: 2) {
-            SettingRow(
-                name: "Auto-capture active windows",
-                detail: detail,
-                symbol: "sparkles.rectangle.stack",
-                help: "Automatically capture non-excluded active windows without showing a popup",
-                indent: subIndent,
-                compact: true
-            ) {
-                if source.isOn && model.autoCaptureEnabled {
-                    Button(paused ? "Resume" : "Pause 30m") {
-                        if paused {
-                            model.resumeAutoCapture()
-                        } else {
-                            model.pauseAutoCapture(minutes: 30)
-                        }
-                    }
-                    .buttonStyle(PillButtonStyle(compact: true))
-                    .help(paused ? "Resume passive window auto-capture" : "Pause passive window auto-capture for 30 minutes")
-                }
-                Toggle("Auto-capture active windows", isOn: $model.autoCaptureEnabled)
-                    .toggleStyle(SwitchToggleStyle())
-            }
-            ForEach(model.autoCaptureExcludedApps, id: \.self) { appName in
-                HStack(spacing: 8) {
-                    Text("Excluded: \(appName)")
-                        .font(.quiet)
-                        .foregroundStyle(palette.ink2.color)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    Button {
-                        model.removeAutoCaptureExclusion(appName)
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.metaIcon)
-                            .foregroundStyle(palette.ink3.color)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Allow \(appName) in auto-capture again")
-                    .accessibilityLabel("Allow \(appName) in auto-capture")
-                }
-                .padding(.leading, 9 + subIndent + Metric.settingIconWidth + 10)
-                .padding(.trailing, 12)
-                .padding(.vertical, 3)
-            }
-        }
-        .disabled(!source.isOn)
-        .opacity(source.isOn ? 1 : 0.5)
     }
 }
 
@@ -957,7 +837,6 @@ struct WatchedFoldersRow: View {
                     : "\(model.watchedFolders.count) local folder\(model.watchedFolders.count == 1 ? "" : "s") synced",
                 symbol: "folder",
                 help: "Choose local Markdown folders to keep synced into your notes",
-                indent: subIndent,
                 compact: true
             ) {
                 Button("Add folder…") {
@@ -986,7 +865,7 @@ struct WatchedFoldersRow: View {
                     .accessibilityLabel("Stop watching \(folder)")
                     .disabled(model.isUpdatingCollectionConfig)
                 }
-                .padding(.leading, 9 + subIndent + Metric.settingIconWidth + 10)
+                .padding(.leading, 9 + Metric.settingIconWidth + 10)
                 .padding(.trailing, 12)
                 .padding(.vertical, 3)
             }
@@ -1002,11 +881,11 @@ struct WatchedFoldersRow: View {
                     }
                     .buttonStyle(.plain)
                     .font(.quiet)
-                    .padding(.leading, 9 + subIndent + Metric.settingIconWidth + 10)
+                    .padding(.leading, 9 + Metric.settingIconWidth + 10)
                     if found?.isEmpty == true {
                         Text("No matching folders found. Use Add folder to choose one.")
                             .font(.quiet)
-                            .padding(.leading, 9 + subIndent + Metric.settingIconWidth + 10)
+                            .padding(.leading, 9 + Metric.settingIconWidth + 10)
                     }
                 }
                 let additional = ObsidianVaultDiscovery.unwatchedSuggestions(
@@ -1027,7 +906,7 @@ struct WatchedFoldersRow: View {
                         .disabled(model.isUpdatingCollectionConfig)
                         .help("Start syncing \(vault.name) into Notes")
                     }
-                    .padding(.leading, 9 + subIndent + Metric.settingIconWidth + 10)
+                    .padding(.leading, 9 + Metric.settingIconWidth + 10)
                     .padding(.trailing, 12)
                     .padding(.vertical, 3)
                 }
@@ -1035,35 +914,6 @@ struct WatchedFoldersRow: View {
         }
         .disabled(!source.isOn)
         .opacity(source.isOn ? 1 : 0.5)
-    }
-}
-
-/// Opt-in extra coding-agent adapters routed through local sync.
-struct ExtraAgentAdapterRow: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    let adapter: ExtraAgentAdapter
-
-    var body: some View {
-        let palette = AppPalette.of(scheme, contrast: contrast)
-        let isOn = model.enabledAdapters.contains(adapter)
-        SettingRow(
-            name: adapter.label,
-            glyph: adapter.glyph,
-            help: adapter.summary
-        ) {
-            if isOn {
-                Text(model.source(.transcript).isOn ? "On" : "Inactive")
-                    .font(.quiet).foregroundStyle(palette.ink3.color)
-            }
-            Toggle(adapter.label, isOn: Binding(
-                get: { isOn },
-                set: { on in Task { await model.setAgentAdapter(adapter, on: on) } }
-            ))
-            .toggleStyle(SwitchToggleStyle())
-            .disabled(model.isUpdatingCollectionConfig || (!isOn && !model.source(.transcript).isOn))
-        }
     }
 }
 

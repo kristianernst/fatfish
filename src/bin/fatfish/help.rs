@@ -620,6 +620,13 @@ const SOURCE: &str = "\
 Usage: fatfish source enable|disable|pause|resume
        git|notes|window|shell|transcripts|codex|cursor
        [--images]
+       fatfish source enable all [--images]
+       fatfish source disable all
+
+All sets every source and every supported agent
+adapter together. It does not install Git hooks,
+choose folders or grant macOS permissions.
+Disabling all also revokes picture capture.
 
 Turn one source on, off, or pause it. enable and
 disable set consent. pause holds a source that is
@@ -634,8 +641,9 @@ A source never configured is left out of status.
 Ingest from it is refused until you enable it.
 
 Options
-  --images  With enable|disable window, opt in or out
-            of window pixel capture (default off)
+  --images  Enable pictures with enable all or enable
+            window. Use disable window --images to
+            revoke pictures only.
   --json    Print JSON on a terminal too
 
 Example

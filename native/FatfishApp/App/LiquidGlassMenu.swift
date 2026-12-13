@@ -243,6 +243,8 @@ private struct GlassMenuPanel<Content: View>: View {
         }
         .padding(Metric.menuPadding)
         .frame(width: width, alignment: .leading)
+        // Keep secondary text legible when light glass samples a dark window behind it.
+        .background(scheme == .light ? AppPalette.of(scheme).elevated.color.opacity(0.86) : .clear, in: shape)
         .glassSurface(in: shape, interactive: true, style: style)
         .shadow(
             color: .black.opacity(scheme == .dark ? (isSubmenu ? 0.50 : 0.40) : (isSubmenu ? 0.16 : 0.12)),
@@ -545,8 +547,7 @@ private struct MomentContextMenu: View {
             let h = CGFloat(SearchScope.allCases.count) * 31 + 16
             return CGSize(width: 196, height: h)
         case .captureSources:
-            let h = CGFloat(Feeder.allCases.count) * 32 + 48
-            return CGSize(width: 248, height: h)
+            return CGSize(width: Metric.sourcesDropdownWidth, height: 118)
         case .copy:
             let rows = (leadPictureItem != nil ? 2 : 0) + 3
             let h = CGFloat(rows) * 31 + 18
@@ -657,7 +658,7 @@ private struct MomentContextMenu: View {
             }
 
             LiquidGlassMenuRow(
-                title: "Capture source",
+                title: "Capture",
                 icon: .symbol("tray.full"),
                 hasSubmenu: true,
                 isSelected: openSubmenu == .captureSources,
@@ -718,7 +719,7 @@ private struct MomentContextMenu: View {
             LiquidGlassMenuRow(
                 title: "Explain this moment",
                 icon: .symbol("text.bubble"),
-                shortcut: model.onboardShortcut.displayLabel,
+                shortcut: model.onboardShortcut == .bothOptions ? "⌥ + ⌥" : model.onboardShortcut.displayLabel,
                 onHoverChange: { if $0 { scheduleSubmenu(nil) } }
             ) {
                 model.dismissMenu()
@@ -763,11 +764,8 @@ private struct MomentContextMenu: View {
                 }
             }
         case .captureSources:
-            GlassMenuPanel(width: 248, style: .submenu) {
-                ForEach(Feeder.allCases, id: \.self) { feeder in
-                    let status = model.source(feeder)
-                    SourceQuickToggleRow(source: status)
-                }
+            GlassMenuPanel(width: Metric.sourcesDropdownWidth, style: .submenu) {
+                CaptureSwitchRow(compact: true)
             }
         case .copy:
             GlassMenuPanel(width: 224, style: .submenu) {
@@ -871,19 +869,12 @@ private struct CaptureContextMenu: View {
         model.resolvableAppURL(for: item)
     }
 
-    private var canToggleAutoCaptureExclusion: Bool {
-        item.kind == .appshot
-            && model.autoCaptureEnabled
-            && !item.app.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
     private var groups: [[CaptureMenuAction]] {
         CaptureMenuPlan.groups(
             for: surface,
             hasLiveImage: hasLiveImage,
             hasVisibleScreenText: hasVisibleScreenText,
-            canOpenApp: appURL != nil,
-            canToggleAutoCaptureExclusion: canToggleAutoCaptureExclusion
+            canOpenApp: appURL != nil
         )
     }
 
@@ -1126,17 +1117,6 @@ private struct CaptureContextMenu: View {
                 }
             }
 
-        case .toggleAutoCaptureExclusion:
-            let excluded = model.isAppExcludedFromAutoCapture(item.app.name)
-            LiquidGlassMenuRow(
-                title: excluded ? "Allow \(item.app.name) in auto-capture" : "Exclude \(item.app.name) from auto-capture",
-                icon: .symbol(excluded ? "eye" : "eye.slash"),
-                onHoverChange: { if $0 { scheduleSubmenu(nil) } }
-            ) {
-                model.dismissMenu()
-                model.toggleAutoCaptureExclusion(appName: item.app.name)
-            }
-
         case .forgetCapture:
             LiquidGlassMenuRow(
                 title: "Forget capture…",
@@ -1307,24 +1287,19 @@ private struct AppFilterSubmenuPanel: View {
 struct SourcesToolbarTrigger: View {
     @Environment(AppModel.self) private var model
 
-    private var liveCount: Int {
-        Feeder.allCases.filter { model.source($0).isOn }.count
-    }
-
     private var isOpen: Bool {
         model.activeMenu?.target == .sourcesDropdown
     }
 
     private var badge: ToolbarIconButton.BadgeTone? {
         if model.needsPermissionAttention { return .attention }
-        if liveCount > 0 { return .live }
+        if model.captureOn { return .live }
         return nil
     }
 
     private var tooltip: String {
         if model.needsPermissionAttention { return "Sources · permission needed" }
-        if liveCount > 0 { return "Sources · \(liveCount) live" }
-        return "Capture sources"
+        return model.captureOn ? "Capture is on" : "Capture is off"
     }
 
     var body: some View {
@@ -1344,86 +1319,40 @@ struct SourcesToolbarTrigger: View {
 }
 
 struct SourcesDropdownPanel: View {
-    private static let workspaceFeeders: [Feeder] = [.git, .note, .window, .shell]
-
     @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    @State private var filterText = ""
-    @FocusState private var searchFocused: Bool
-
-    private var agentFeeders: [Feeder] {
-        Feeder.allCases.filter { !Self.workspaceFeeders.contains($0) }
-    }
-
-    private func matches(_ feeder: Feeder) -> Bool {
-        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return true }
-        return feeder.label.lowercased().contains(q) || feeder.summary.lowercased().contains(q)
-    }
 
     var body: some View {
-        let palette = AppPalette.of(scheme, contrast: contrast)
-        let workspace = Self.workspaceFeeders.filter(matches)
-        let agents = agentFeeders.filter(matches)
-
         GlassMenuPanel(width: Metric.sourcesDropdownWidth, style: .menu) {
-            MenuSearchHeader(placeholder: "Filter sources…", text: $filterText, focused: $searchFocused)
-
-            if workspace.isEmpty && agents.isEmpty {
-                Text("No matching sources")
-                    .font(.quiet)
-                    .foregroundStyle(palette.ink3.color)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-            } else {
-                if !workspace.isEmpty {
-                    SectionLabel(text: "Workspace", inset: 8)
-                        .padding(.top, 2)
-                        .padding(.bottom, 2)
-                    ForEach(workspace, id: \.self) { feeder in
-                        SourceQuickToggleRow(source: model.source(feeder))
-                        if feeder == .window {
-                            AutoCaptureQuickToggleRow(windowSource: model.source(.window))
-                            if model.source(.window).isOn && model.autoCaptureEnabled {
-                                AutoCapturePauseQuickRow()
-                            }
-                        }
-                    }
-                }
-                if !agents.isEmpty {
-                    if !workspace.isEmpty { MenuGroupGap() }
-                    SectionLabel(text: "Coding agents", inset: 8)
-                        .padding(.top, workspace.isEmpty ? 2 : 0)
-                        .padding(.bottom, 2)
-                    ForEach(agents, id: \.self) { feeder in
-                        SourceQuickToggleRow(source: model.source(feeder))
-                    }
-                }
+            CaptureSwitchRow(compact: true)
+            if model.source(.window).isOn && model.autoCaptureEnabled {
+                AutoCapturePauseQuickRow()
             }
-
             MenuGroupGap()
 
             LiquidGlassMenuRow(
                 title: "Capture front window",
                 icon: .symbol("viewfinder"),
-                shortcut: model.captureShortcut.displayLabel
+                shortcut: model.captureShortcut == .bothOptions ? "⌥ + ⌥" : model.captureShortcut.displayLabel
             ) {
                 model.dismissMenu()
                 Task { await model.capture() }
             }
+            .help(model.captureShortcut.displayLabel)
+            .accessibilityHint(model.captureShortcut.accessibilityLabel)
 
             LiquidGlassMenuRow(
                 title: "Explain a task…",
                 icon: .symbol("text.bubble"),
-                shortcut: model.onboardShortcut.displayLabel
+                shortcut: model.onboardShortcut == .bothOptions ? "⌥ + ⌥" : model.onboardShortcut.displayLabel
             ) {
                 model.dismissMenu()
                 Task { await model.explainTask() }
             }
+            .help(model.onboardShortcut.displayLabel)
+            .accessibilityHint(model.onboardShortcut.accessibilityLabel)
 
             LiquidGlassMenuRow(
-                title: "Source settings…",
+                title: "Capture settings…",
                 icon: .symbol("slider.horizontal.3"),
                 shortcut: "⌘,"
             ) {
@@ -1431,113 +1360,6 @@ struct SourcesDropdownPanel: View {
                 model.openSettings(.sources)
             }
         }
-    }
-}
-
-private struct SourceQuickToggleRow: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    let source: SourceStatus
-    @State private var hovered = false
-
-    private var statusColor: RGB? {
-        let palette = AppPalette.of(scheme, contrast: contrast)
-        switch source.state {
-        case .live, .idle, .enabled: return palette.live
-        case .paused, .failed: return palette.attention
-        case .off: return nil
-        }
-    }
-
-    private var statusText: String {
-        switch source.state {
-        case .paused: "Paused"
-        case .failed: "Stopped"
-        case .off: "Off"
-        case .live, .idle, .enabled: source.lastActiveAt.map(model.clock.ago) ?? "On"
-        }
-    }
-
-    var body: some View {
-        let palette = AppPalette.of(scheme, contrast: contrast)
-        HStack(spacing: 9) {
-            AppGlyphView(glyph: SupportedApps.glyph(for: source.feeder), side: Metric.icon)
-                .foregroundStyle(hovered ? palette.ink.color : palette.icon.color)
-                .accessibilityHidden(true)
-            Text(source.feeder.label)
-                .font(.menuItemStrong)
-                .foregroundStyle(palette.ink.color)
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            HStack(spacing: 5) {
-                if let statusColor {
-                    StatusDot(color: statusColor)
-                }
-                Text(statusText)
-                    .font(.quiet)
-                    .foregroundStyle(palette.ink3.color)
-                    .monospacedDigit()
-                    .lineLimit(1)
-            }
-            Toggle(source.feeder.label, isOn: Binding(
-                get: { source.isOn },
-                set: { on in Task { await model.setSource(source.feeder, on: on) } }
-            ))
-            .toggleStyle(SwitchToggleStyle())
-        }
-        .padding(.horizontal, 8)
-        .frame(height: Metric.menuRowHeight + 2)
-        .background(hovered ? palette.hoverFill : .clear, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
-        .contentShape(.rect)
-        .onHover { hovered = $0 }
-    }
-}
-
-private struct AutoCaptureQuickToggleRow: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    let windowSource: SourceStatus
-    @State private var hovered = false
-
-    var body: some View {
-        @Bindable var model = model
-        let palette = AppPalette.of(scheme, contrast: contrast)
-        let active = windowSource.isOn && model.autoCaptureEnabled
-        let paused = active && model.isAutoCapturePaused
-        HStack(spacing: 9) {
-            Image(systemName: "sparkles.rectangle.stack")
-                .font(.metaIcon)
-                .foregroundStyle(active ? palette.ink.color : palette.ink3.color)
-                .frame(width: Metric.icon, height: Metric.icon)
-                .accessibilityHidden(true)
-            Text("Auto-capture")
-                .font(.menuItem)
-                .foregroundStyle(palette.ink2.color)
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            HStack(spacing: 5) {
-                if active {
-                    StatusDot(color: paused ? palette.attention : palette.live)
-                }
-                Text(paused ? "Paused" : active ? "On" : "Off")
-                    .font(.quiet)
-                    .foregroundStyle(palette.ink3.color)
-                    .lineLimit(1)
-            }
-            Toggle("Auto-capture active windows", isOn: $model.autoCaptureEnabled)
-                .toggleStyle(SwitchToggleStyle())
-        }
-        .padding(.leading, 22)
-        .padding(.trailing, 8)
-        .frame(height: Metric.menuRowHeight)
-        .background(hovered ? palette.hoverFill : .clear, in: .rect(cornerRadius: Metric.rowRadius, style: .continuous))
-        .contentShape(.rect)
-        .onHover { hovered = $0 }
-        .disabled(!windowSource.isOn)
-        .opacity(windowSource.isOn ? 1 : 0.45)
-        .help("Quietly capture active windows on app switch or pause")
     }
 }
 
@@ -1552,9 +1374,9 @@ private struct AutoCapturePauseQuickRow: View {
         let paused = model.isAutoCapturePaused
         let label: String = {
             if paused, let mins = model.autoCapturePauseRemainingMinutes {
-                return "Resume auto-capture (\(mins)m left)"
+                return "Resume window capture (\(mins)m left)"
             }
-            return paused ? "Resume auto-capture" : "Pause auto-capture (30m)"
+            return paused ? "Resume window capture" : "Pause windows for 30 min"
         }()
         Button {
             if paused {

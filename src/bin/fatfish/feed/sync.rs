@@ -955,13 +955,17 @@ impl StatCache {
     }
 }
 
+pub(crate) fn known_adapters() -> Vec<&'static str> {
+    KNOWN_ADAPTERS
+        .iter()
+        .copied()
+        .chain(agents::ADAPTERS.iter().map(|a| a.id))
+        .collect()
+}
+
 impl Cli {
     pub(crate) fn feed_sync(&self, wait: Duration) -> Result<u8, Fail> {
-        let known: Vec<_> = KNOWN_ADAPTERS
-            .iter()
-            .copied()
-            .chain(agents::ADAPTERS.iter().map(|a| a.id))
-            .collect();
+        let known = known_adapters();
         let list_adapters = self.args.has("--list-adapters");
         let enable = self.args.all("--enable-adapter");
         let disable = self.args.all("--disable-adapter");
