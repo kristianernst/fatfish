@@ -148,6 +148,13 @@ public actor FatfishClient {
         _ = try await run(["source", action.rawValue, feeder.cliName], as: Done.self)
     }
 
+    /// One user action, one writer transaction. The app explicitly includes window pictures.
+    public func setAllCapture(_ on: Bool) async throws(FatfishError) {
+        let arguments = on ? ["source", "enable", "all", "--images"] : ["source", "disable", "all"]
+        let reply = try await run(arguments, as: Done.self)
+        guard reply.ok else { throw .unreadable }
+    }
+
     /// Windows only: keep a window's pixels beside its text, or stop.
     public func setWindowImages(_ on: Bool) async throws(FatfishError) {
         _ = try await run(["source", on ? "enable" : "disable", Feeder.window.cliName, "--images"], as: Done.self)

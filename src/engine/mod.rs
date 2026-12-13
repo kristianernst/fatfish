@@ -881,6 +881,46 @@ impl Engine {
         })
     }
 
+    /// Apply a single explicit choice to all feeders and the current adapter registry.
+    /// No discovery, hook installation or file imports happen during this transaction.
+    pub fn set_all_sources(
+        &mut self,
+        enable: bool,
+        images: bool,
+        adapters: &[&str],
+    ) -> Result<Set, Error> {
+        let mut book = self.book()?;
+        let ask = if enable { Ask::Enable } else { Ask::Disable };
+        let mut changed = false;
+        for feeder in Feeder::ALL {
+            changed |= book.apply(feeder, ask).map_err(|_| source_off(feeder))?.1;
+        }
+        // As with a single source, disabling Window revokes pictures, and enabling
+        // text alone never grants picture access.
+        if enable && images {
+            changed |= book.apply_window_images(true).1;
+        }
+        let names = if enable { adapters } else { &[] };
+        let names = normalize_meta_list(names.iter().copied())?;
+        changed |= self.agent_adapters()? != names;
+        if changed {
+            let encoded = serde_json::to_string(&names).map_err(|_| Error::of("internal"))?;
+            self.journal.store_schema_meta_bumping_epoch(&[
+                ("source_consent", &book.encode()),
+                (AGENT_ADAPTERS_KEY, &encoded),
+            ])?;
+        }
+        Ok(Set {
+            state: if enable {
+                Consent::Enabled
+            } else {
+                Consent::Off
+            },
+            changed,
+            capture_enabled: book.capture_enabled(),
+        })
+    }
+
     /// Sets separate pixel consent for `window --images`.
     /// Enabling turns on both `window` and `window_images`; disabling revokes pixels
     /// ONLY while keeping text-only window capture enabled.
@@ -1225,22 +1265,14 @@ impl Engine {
     }
 
     fn store_string_list_meta(&mut self, key: &str, items: &[String]) -> Result<bool, Error> {
-        let mut normalized: Vec<String> = Vec::with_capacity(items.len());
-        for item in items {
-            if item.is_empty() || item.chars().any(char::is_control) {
-                return Err(Error::of("usage"));
-            }
-            normalized.push(item.clone());
-        }
-        normalized.sort();
-        normalized.dedup();
+        let normalized = normalize_meta_list(items.iter().map(String::as_str))?;
         let current = read_string_list_meta(&self.journal, key)?;
         if current == normalized {
             return Ok(false);
         }
         let encoded = serde_json::to_string(&normalized).map_err(|_| Error::of("internal"))?;
         self.journal
-            .store_schema_meta_bumping_epoch(key, &encoded)?;
+            .store_schema_meta_bumping_epoch(&[(key, &encoded)])?;
         Ok(true)
     }
 
@@ -2255,6 +2287,19 @@ enum ResolveId {
     Write(SubmissionId),
     Dup(Status),
     Tombstoned,
+}
+
+fn normalize_meta_list<'a>(items: impl Iterator<Item = &'a str>) -> Result<Vec<String>, Error> {
+    let mut normalized = Vec::with_capacity(items.size_hint().0);
+    for item in items {
+        if item.is_empty() || item.chars().any(char::is_control) {
+            return Err(Error::of("usage"));
+        }
+        normalized.push(item.to_owned());
+    }
+    normalized.sort();
+    normalized.dedup();
+    Ok(normalized)
 }
 
 fn read_string_list_meta(journal: &Journal, key: &str) -> Result<Vec<String>, Error> {

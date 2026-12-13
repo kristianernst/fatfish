@@ -483,8 +483,16 @@ impl Cli {
                 exit
             }
             "source" => {
-                let (ask, feeder) = source_args(&self.args.words)?;
-                if self.args.has("--images") {
+                let (ask, target) = source_args(&self.args.words)?;
+                let images = self.args.has("--images");
+                if matches!(target, SourceTarget::All) && images && ask != Ask::Enable {
+                    return Err(Fail::Usage(
+                        "Use source disable all without --images".into(),
+                    ));
+                }
+                if let SourceTarget::One(feeder) = target
+                    && images
+                {
                     if feeder != Feeder::Window || !matches!(ask, Ask::Enable | Ask::Disable) {
                         return Err(Fail::Usage(
                             "--images is only for source enable|disable window".into(),
@@ -495,7 +503,7 @@ impl Cli {
                         ask == Ask::Enable,
                     )
                 } else {
-                    self.apply_source(&mut Engine::open(paths, clock, wait)?, feeder, ask)
+                    self.apply_source(&mut Engine::open(paths, clock, wait)?, target, ask)
                 }
             }
             "capture" => {
@@ -905,9 +913,23 @@ impl Cli {
         Ok(0)
     }
 
-    fn apply_source(&self, engine: &mut Engine, feeder: Feeder, ask: Ask) -> Result<u8, Fail> {
-        let set = engine.set_source(feeder, ask)?;
-        let name = feeder.cli_name();
+    fn apply_source(
+        &self,
+        engine: &mut Engine,
+        target: SourceTarget,
+        ask: Ask,
+    ) -> Result<u8, Fail> {
+        let (name, set) = match target {
+            SourceTarget::One(feeder) => (feeder.cli_name(), engine.set_source(feeder, ask)?),
+            SourceTarget::All => (
+                "all",
+                engine.set_all_sources(
+                    ask == Ask::Enable,
+                    self.args.has("--images"),
+                    &feed::sync::known_adapters(),
+                )?,
+            ),
+        };
         let state = consent_name(set.state);
         if self.json {
             emit(Ordered(&[
@@ -1209,7 +1231,13 @@ fn terminal_stdin(command: &str, reads: &str) -> Result<(), Fail> {
     }
 }
 
-fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
+#[derive(Clone, Copy)]
+enum SourceTarget {
+    One(Feeder),
+    All,
+}
+
+fn source_args(words: &[String]) -> Result<(Ask, SourceTarget), Fail> {
     let usage = "Usage: fatfish source enable|disable|pause|resume git|notes|window|shell|transcripts|codex|cursor";
     let [action, source] = words else {
         return Err(Fail::Usage(usage.into()));
@@ -1225,6 +1253,14 @@ fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
             )));
         }
     };
+    if source == "all" {
+        return match ask {
+            Ask::Enable | Ask::Disable => Ok((ask, SourceTarget::All)),
+            _ => Err(Fail::Usage(
+                "Usage: fatfish source enable|disable all".into(),
+            )),
+        };
+    }
     let Some(feeder) = Feeder::ALL
         .into_iter()
         .find(|feeder| feeder.cli_name() == source)
@@ -1233,7 +1269,7 @@ fn source_args(words: &[String]) -> Result<(Ask, Feeder), Fail> {
             "Unknown source: {source}. Use git, notes, window, shell, transcripts, codex or cursor"
         )));
     };
-    Ok((ask, feeder))
+    Ok((ask, SourceTarget::One(feeder)))
 }
 
 fn context(

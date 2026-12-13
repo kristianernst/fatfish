@@ -1006,7 +1006,6 @@ public enum CaptureMenuAction: Equatable, Hashable, Sendable {
     case copyLink
     case filterByApp
     case openApp
-    case toggleAutoCaptureExclusion
     case forgetCapture
 }
 
@@ -1016,8 +1015,7 @@ public enum CaptureMenuPlan {
         for surface: CaptureMenuSurface,
         hasLiveImage: Bool,
         hasVisibleScreenText: Bool,
-        canOpenApp: Bool,
-        canToggleAutoCaptureExclusion: Bool = false
+        canOpenApp: Bool
     ) -> [[CaptureMenuAction]] {
         var primary: [CaptureMenuAction] = []
         switch surface {
@@ -1074,9 +1072,6 @@ public enum CaptureMenuPlan {
         secondary.append(.filterByApp)
         if canOpenApp {
             secondary.append(.openApp)
-        }
-        if canToggleAutoCaptureExclusion {
-            secondary.append(.toggleAutoCaptureExclusion)
         }
 
         return [primary, secondary, [.forgetCapture]].filter { !$0.isEmpty }

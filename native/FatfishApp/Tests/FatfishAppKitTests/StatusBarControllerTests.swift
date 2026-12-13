@@ -16,6 +16,8 @@ import Testing
             statusItem: nil,
             open: {},
             openSettings: { settingsClicks += 1 },
+            setCapture: { _ in },
+            setWindowsPaused: { _ in },
             capture: {},
             onboard: {},
             checkForUpdates: { updateClicks += 1 },
@@ -23,7 +25,7 @@ import Testing
 
         let settingsIndex = controller.menu.index(of: controller.settingsItem)
         #expect(settingsIndex >= 0)
-        #expect(controller.settingsItem.title == "Settings…")
+        #expect(controller.settingsItem.title == "Capture settings…")
         controller.menu.performActionForItem(at: settingsIndex)
         #expect(settingsClicks == 1)
 
@@ -64,6 +66,60 @@ import Testing
         #expect(controller.onboardItem.title == "Explain a task… (Left ⌥ + Right ⌥)")
         #expect(controller.onboardItem.keyEquivalent.isEmpty)
         #expect(controller.onboardItem.keyEquivalentModifierMask.isEmpty)
+    }
+
+    @Test func fishAndDockShareCaptureActionsAndRespectChangesWhileOpen() throws {
+        _ = NSApplication.shared
+        var switches: [Bool] = []
+        var pauses: [Bool] = []
+        var actions: [String] = []
+        let controller = StatusBarController(
+            fish: NSImage(), statusItem: nil, open: {},
+            openSettings: { actions.append("settings") },
+            setCapture: { switches.append($0) },
+            setWindowsPaused: { pauses.append($0) },
+            capture: { actions.append("window") },
+            onboard: { actions.append("onboard") })
+        let menu = controller.menu
+        menu.update()
+        #expect(!controller.captureToggleItem.isEnabled)
+        #expect(controller.pauseItem.isHidden)
+        let off = CaptureMenuState(isOn: false, canChange: true, canPause: false)
+        controller.captureState = off
+        #expect(controller.captureToggleItem.state == .off)
+        #expect(controller.captureToggleItem.subtitle?.contains("screenshots") == true)
+        menu.performActionForItem(at: menu.index(of: controller.captureToggleItem))
+        #expect(switches == [true])
+
+        controller.captureState = CaptureMenuState(isOn: true, canChange: true, canPause: true)
+        controller.state = .attention("Allow Screen Recording for window pictures")
+        #expect(controller.captureToggleItem.state == .on)
+        #expect(!controller.pauseItem.isHidden)
+        #expect(controller.pauseItem.title == "Pause windows for 30 min")
+        let dock = controller.makeDockMenu()
+        #expect(dock.items.map(\.title) == [
+            "Capture", "Pause windows for 30 min", controller.captureItem.title,
+            "Explain a task…", "Capture settings…",
+        ])
+        #expect(controller.captureItem.menu === menu)
+        for index in 0..<dock.items.count {
+            dock.performActionForItem(at: index)
+        }
+        #expect(switches == [true, false])
+        #expect(pauses == [true])
+        #expect(actions == ["window", "onboard", "settings"])
+
+        controller.captureState = CaptureMenuState(
+            isOn: true, canChange: true, canPause: true, pausedUntil: Date.now.addingTimeInterval(1795))
+        #expect(controller.pauseItem.title == "Resume window capture (30m left)")
+        menu.performActionForItem(at: menu.index(of: controller.pauseItem))
+        #expect(pauses == [true, false])
+        controller.captureState = off
+        dock.performActionForItem(at: 0)
+        dock.performActionForItem(at: 1)
+        #expect(switches == [true, false])
+        #expect(pauses == [true, false])
+        #expect(controller.makeDockMenu().items.count == 4)
     }
 
     @Test func dismissModalSheetsReturnsZeroWhenNoSheetsAttached() {

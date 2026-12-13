@@ -243,17 +243,29 @@ struct AutoCapturePolicyTests {
         ])
     }
 
-    @Test func captureMenuPlanIncludesAutoCaptureExclusionOnlyWhenEnabled() {
-        let off = CaptureMenuPlan.groups(
-            for: .card, hasLiveImage: true, hasVisibleScreenText: true, canOpenApp: true,
-            canToggleAutoCaptureExclusion: false
-        )
-        #expect(!off.flatMap { $0 }.contains(.toggleAutoCaptureExclusion))
+    @Test func captureSwitchIncludesAllSourcesAndStopsThemTogether() async throws {
+        let client = FatfishClient(backend: SyntheticBackend())
+        let before = try await client.status()
+        #expect(before.source(.shell).state == .paused)
+        #expect(!before.source(.cursor).isOn)
+        try await client.setAllCapture(true)
+        let active = try await client.status()
+        #expect(Feeder.allCases.allSatisfy { active.source($0).isOn })
+        #expect(active.source(.window).imagesEnabled)
+        #expect(try await client.enabledAgentAdapters() == Set(ExtraAgentAdapter.allCases))
+        try await client.setAllCapture(false)
+        let stopped = try await client.status()
+        #expect(!stopped.captureEnabled)
+        #expect(Feeder.allCases.allSatisfy { stopped.source($0).state == .off })
+        #expect(!stopped.source(.window).imagesEnabled)
+        #expect(try await client.enabledAgentAdapters().isEmpty)
+        #expect(stopped.globalGitHookInstalled == before.globalGitHookInstalled)
+    }
 
-        let on = CaptureMenuPlan.groups(
-            for: .card, hasLiveImage: true, hasVisibleScreenText: true, canOpenApp: true,
-            canToggleAutoCaptureExclusion: true
+    @Test func appMenuOnlyFiltersTheTimelineAndOpensTheApp() {
+        let groups = CaptureMenuPlan.groups(
+            for: .card, hasLiveImage: true, hasVisibleScreenText: true, canOpenApp: true
         )
-        #expect(on.flatMap { $0 }.contains(.toggleAutoCaptureExclusion))
+        #expect(groups[1] == [.copySubmenu, .copyLink, .filterByApp, .openApp])
     }
 }

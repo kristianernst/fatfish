@@ -169,11 +169,13 @@ struct PillButtonStyle: ButtonStyle {
     }
 }
 
-/// A switch drawn here, so it reads the same in a plate as in the window. Monochrome: on is the
-/// control colour with its own knob, off is a grey track with a white knob. Both clear 3:1.
+/// Draw the same switch in the window and in offscreen QA. The primary capture
+/// switch uses the system selection colours, secondary preferences stay neutral.
 struct SwitchToggleStyle: ToggleStyle {
+    var accented = false
+
     func makeBody(configuration: Configuration) -> some View {
-        SwitchToggleBody(configuration: configuration)
+        SwitchToggleBody(configuration: configuration, accented: accented)
     }
 
     private struct SwitchToggleBody: View {
@@ -183,18 +185,21 @@ struct SwitchToggleStyle: ToggleStyle {
         @Environment(\.isSnapshot) private var isSnapshot
         @FocusState private var focused: Bool
         let configuration: Configuration
+        let accented: Bool
 
         var body: some View {
             let palette = AppPalette.of(scheme, contrast: contrast)
+            let track = accented ? Color(nsColor: .selectedContentBackgroundColor) : palette.control.color
+            let knob = accented ? Color(nsColor: .alternateSelectedControlTextColor) : palette.onControl.color
             Button {
                 configuration.isOn.toggle()
             } label: {
                 Capsule()
-                    .fill(configuration.isOn ? palette.control.color : palette.trackOff.color)
+                    .fill(configuration.isOn ? track : palette.trackOff.color)
                     .frame(width: 30, height: 18)
                     .overlay {
                         Circle()
-                            .fill(configuration.isOn ? palette.onControl.color : Color.white)
+                            .fill(configuration.isOn ? knob : Color.white)
                             .frame(width: 14, height: 14)
                             .shadow(color: .black.opacity(0.18), radius: 1, y: 0.5)
                             .offset(x: configuration.isOn ? 6 : -6)

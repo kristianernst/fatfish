@@ -6,14 +6,14 @@ import SwiftUI
 /// First-time setup inside the fatfish window:
 /// 1. Create the encrypted journal (on explicit user click — never silently at launch).
 /// 2. Grant optional macOS permissions by dragging the `fatfish.app` icon straight into System Settings.
-/// 3. Choose which sources to enable (every switch starts off).
+/// 3. Review the all-app choice. No data is read until the final button is pressed.
 ///
 /// One column floating on the window's ground: no card, no edge.
 struct FirstRunSetupView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.isSnapshot) private var isSnapshot
+    @State private var capture = true
     @AccessibilityFocusState private var titleFocused: Bool
 
     var body: some View {
@@ -119,17 +119,15 @@ struct FirstRunSetupView: View {
     }
 
     private var sourcesStep: some View {
-        let content = SourcesGroup()
-        return Group {
-            if isSnapshot {
-                content
-                    .frame(maxHeight: .infinity, alignment: .top)
-                    .clipped()
-            } else {
-                ScrollView { content }
-                    .frame(minHeight: 120, maxHeight: .infinity)
-                    .scrollIndicators(.automatic)
-            }
+        VStack(alignment: .leading, spacing: 12) {
+            GroupedCard { CaptureSwitchRow(pending: $capture) }
+            Text(capture
+                ? "Your work stays on this Mac. Fatfish uses the permissions you grant and skips recognized private windows and password fields."
+                : "You can turn capture on later in Settings.")
+                .font(.control)
+                .foregroundStyle(AppPalette.of(scheme, contrast: contrast).ink2.color)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12)
         }
     }
 
@@ -153,18 +151,21 @@ struct FirstRunSetupView: View {
                 IconButton(title: "Back", symbol: "chevron.left", shortcut: "Esc") { model.setupStep = .permissions }
                     .keyboardShortcut(.cancelAction)
                 Spacer(minLength: 0)
-                Button("Start") { model.finishSetup() }
-                    .buttonStyle(PillButtonStyle(kind: .primary))
-                    .keyboardShortcut(.defaultAction)
+                Button(capture ? "Start capturing" : "Finish with capture off") {
+                    Task { await model.finishSetup(capture: capture) }
+                }
+                .buttonStyle(PillButtonStyle(kind: .primary))
+                .keyboardShortcut(.defaultAction)
             }
         }
+        .disabled(model.isUpdatingCollectionConfig)
     }
 
     private func title(for step: SetupStep) -> String {
         switch step {
         case .journal: "Welcome to fatfish"
         case .permissions: "Permissions"
-        case .sources: "Sources"
+        case .sources: "Capture your work"
         }
     }
 
@@ -172,7 +173,7 @@ struct FirstRunSetupView: View {
         switch step {
         case .journal: "An encrypted journal, only on this Mac."
         case .permissions: "Optional. Change anytime in Settings."
-        case .sources: "Turn on what fatfish may keep."
+        case .sources: "One switch for all supported apps."
         }
     }
 }

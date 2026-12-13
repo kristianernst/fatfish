@@ -89,6 +89,7 @@ struct TimelineWindowView: View {
                 OnboardView().transition(.opacity)
             } else {
                 TimelineContent(searchActive: searchFocused)
+                    .overlay(alignment: .bottom) { PermissionToastHost() }
                     .searchable(text: $model.query, placement: .toolbar, prompt: "Search")
                     .searchFocused($searchFocused)
                     .transition(.opacity)
@@ -99,12 +100,16 @@ struct TimelineWindowView: View {
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
-        // A healthy fish says nothing here either; first-run setup already explains itself in full.
-        if !model.showsFirstRunSetup, case .attention(let sentence) = model.fishState {
+        @Bindable var model = model
+        if !model.showsFirstRunSetup && !(model.isShowingOnboard && model.onboard.isOpen) {
             ToolbarItem(placement: .navigation) {
-                AttentionLabel(sentence: sentence) {
-                    model.openSettings(model.attentionSettingsTab)
-                }
+                ScopeBar(selection: $model.scope)
+            }
+            .sharedBackgroundVisibility(.hidden)
+        }
+        if !model.showsFirstRunSetup, let sentence = model.sourceAttention {
+            ToolbarItem(placement: .navigation) {
+                AttentionLabel(sentence: sentence) { model.openSettings(.sources) }
             }
         }
         ToolbarSpacer(.flexible)
@@ -218,7 +223,7 @@ struct TimelineContent: View {
                 GeometryReader { proxy in
                     let sidebarWidth = Metric.clampedTimelineWidth(model.sidebarWidth, windowWidth: proxy.size.width)
                     HStack(spacing: 0) {
-                        TimelineColumn(searchActive: searchActive) {
+                        TimelineColumn {
                             pane = .timeline
                             hasKeyboard = true
                         }
@@ -399,12 +404,11 @@ private struct TimelineColumn: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isSnapshot) private var isSnapshot
-    let searchActive: Bool
     let takeKeyboard: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
-            if searchActive || model.isFiltered { ScopeBar() }
+            if !model.selectedAppFilters.isEmpty { AppFilterChip() }
             if let error = model.timelineError, !model.sections.isEmpty {
                 TimelineErrorBanner(error: error)
             }
@@ -677,71 +681,174 @@ private struct SidebarResizeHandle: View {
     }
 }
 
-/// Where a search looks. Shown only while the search field has the cursor, or a filter is on. A
-/// strip of subtle glass; the chosen scope is a selection-grey segment in full ink.
+private extension SearchScope {
+    var expandedWidth: CGFloat {
+        switch self {
+        case .all: 52
+        case .notes, .code: 68
+        case .appshots, .pictures: 84
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .all: "square.grid.2x2"
+        case .appshots: "macwindow"
+        case .notes: "note.text"
+        case .code: "chevron.left.forwardslash.chevron.right"
+        case .pictures: "photo"
+        }
+    }
+}
+
+/// Keep the toolbar footprint constant as the selected segment opens.
 struct ScopeBar: View {
-    @Environment(AppModel.self) private var model
+    @Binding var selection: SearchScope
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let palette = AppPalette.of(scheme, contrast: contrast)
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 0) {
-                GlassEffectContainer {
-                    HStack(spacing: 1) {
-                        ForEach(SearchScope.allCases) { scope in
-                            let chosen = scope == model.scope
-                            Button(scope.label) { model.scope = scope }
-                                .buttonStyle(.plain)
+        let collapsedWidth = (184 - selection.expandedWidth) / CGFloat(SearchScope.allCases.count - 1)
+        HStack(spacing: 0) {
+            ForEach(SearchScope.allCases) { scope in
+                let selected = selection == scope
+                Button {
+                    selection = scope
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: scope.symbol)
+                            .font(.compactControl)
+                            .frame(width: 16)
+                        if selected {
+                            Text(scope.label)
                                 .font(.compactControl)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .foregroundStyle(chosen ? palette.ink.color : palette.ink2.color)
-                                .padding(.horizontal, 8)
-                                .frame(height: Metric.compactControlHeight - 4)
-                                .background(chosen ? palette.selection.color : .clear, in: .capsule)
-                                .contentShape(.capsule)
-                                .accessibilityAddTraits(chosen ? .isSelected : [])
+                                .fixedSize()
+                                .transition(.opacity)
                         }
                     }
-                    .padding(2)
-                    .frame(height: Metric.compactControlHeight)
-                    .glassSurface(in: .capsule, style: .subtle)
+                    .foregroundStyle(selected ? Color(nsColor: .alternateSelectedControlTextColor) : palette.ink2.color)
+                    .frame(width: selected ? scope.expandedWidth : collapsedWidth, height: 26)
+                    .clipped()
+                    .background(selected ? Color(nsColor: .selectedContentBackgroundColor) : .clear, in: .capsule)
+                    .contentShape(.rect)
                 }
-                Spacer(minLength: 0)
-            }
-            if !model.selectedAppFilters.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "square.grid.2x2")
-                        .font(.metaIcon)
-                        .foregroundStyle(palette.ink3.color)
-                        .accessibilityHidden(true)
-                    Text(model.activeAppFilterSummary)
-                        .font(.quiet)
-                        .foregroundStyle(palette.ink2.color)
-                        .lineLimit(1)
-                    Button {
-                        model.clearAppFilters()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.badge)
-                            .foregroundStyle(palette.ink3.color)
-                            .frame(width: 16, height: 16)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Clear app filter")
-                    .accessibilityLabel("Clear app filter")
-                }
-                .padding(.horizontal, 8)
-                .frame(height: 22)
-                .background(palette.quietFill, in: .capsule)
+                .buttonStyle(.plain)
+                .help(scope.label)
+                .accessibilityLabel(scope.label)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
+        .padding(2)
+        .fixedSize()
+        .glassSurface(style: .subtle)
+        .animation(reduceMotion ? nil : Motion.settle, value: selection)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Filter timeline")
+    }
+}
+
+private struct AppFilterChip: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        HStack(spacing: 6) {
+            Image(systemName: "square.grid.2x2")
+                .font(.metaIcon)
+                .foregroundStyle(palette.ink3.color)
+                .accessibilityHidden(true)
+            Text(model.activeAppFilterSummary)
+                .font(.quiet)
+                .foregroundStyle(palette.ink2.color)
+                .lineLimit(1)
+            Button {
+                model.clearAppFilters()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.badge)
+                    .foregroundStyle(palette.ink3.color)
+                    .frame(width: 16, height: 16)
+            }
+            .buttonStyle(.plain)
+            .help("Clear app filter")
+            .accessibilityLabel("Clear app filter")
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 22)
+        .background(palette.quietFill, in: .capsule)
         .padding(.horizontal, Metric.gutter)
         .padding(.top, 8)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Search in")
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// A missing grant is announced once per change, not on every permission poll.
+private struct PermissionToastHost: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @State private var dismissed: String?
+
+    var body: some View {
+        let message = model.permissionAttention
+        ZStack {
+            if let message, dismissed != message, model.toast == nil, model.sheet == nil {
+                PermissionToast(message: message) {
+                    dismissed = message
+                }
+                .padding(.bottom, 18)
+                .task {
+                    AccessibilityNotification.Announcement(message).post()
+                    guard !voiceOver else { return }
+                    try? await Task.sleep(for: .seconds(8))
+                    if !Task.isCancelled { dismissed = message }
+                }
+                .id(message)
+                .transition(.opacity)
+            }
+        }
+        .onChange(of: message) { dismissed = nil }
+        .animation(Motion.reduced, value: dismissed)
+        .animation(Motion.reduced, value: message)
+    }
+}
+
+struct PermissionToast: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let message: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        let palette = AppPalette.of(scheme, contrast: contrast)
+        HStack(spacing: 10) {
+            StatusDot(color: palette.attention)
+            Text(message).foregroundStyle(palette.ink.color)
+            Button("Settings") {
+                dismiss()
+                model.openSettings(.permissions)
+            }
+            .buttonStyle(PillButtonStyle(compact: true))
+            .accessibilityLabel("Open permission settings")
+            Button(action: dismiss) {
+                Image(systemName: "xmark")
+                    .foregroundStyle(palette.ink2.color)
+                    .frame(width: 24, height: 24)
+                    .contentShape(.circle)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss")
+        }
+        .font(.compactControl)
+        .padding(.leading, 14)
+        .padding(.trailing, 6)
+        .padding(.vertical, 6)
+        .glassSurface(style: .menu)
+        .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
     }
 }
 
@@ -799,7 +906,7 @@ private struct EmptyTimeline: View {
                     .buttonStyle(PillButtonStyle(kind: .primary))
                     .padding(.top, 6)
             } else {
-                Button("Choose sources") { model.openSettings(.sources) }
+                Button("Capture settings") { model.openSettings(.sources) }
                     .buttonStyle(PillButtonStyle(kind: .primary))
                     .padding(.top, 6)
             }
@@ -853,7 +960,7 @@ private struct EmptyTimeline: View {
         case .success where model.isFiltered: nil
         case .success(let health) where health.sources.contains(where: \.isOn):
             "Press \(model.captureShortcut.displayLabel) to capture a window."
-        default: "Every source is off until you turn it on."
+        default: "Turn on capture to start collecting your work."
         }
     }
 }

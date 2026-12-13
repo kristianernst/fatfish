@@ -52,7 +52,14 @@ impl TempHome {
             .env("HOME", &self.0)
             .env_remove("FATFISH_HOME")
             .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_DATA_HOME");
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            // Collector-specific overrides can point outside HOME.
+            .env_remove("HISTFILE")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("CURSOR_CONFIG_DIR")
+            .env_remove("AIDER_INPUT_HISTORY_FILE");
         command
     }
 }

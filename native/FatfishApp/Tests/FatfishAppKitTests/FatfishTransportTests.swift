@@ -612,6 +612,39 @@ private func makeTinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
 /// a build of this checkout: its `init` writes a key file under the test's own folder, nothing else.
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["FATFISH_TEST_BIN"] != nil))
 struct RealFatfishTests {
+    @Test func captureSwitchUpdatesWarmSyncAndPreservesSavedWork() async throws {
+        let binary = try #require(ProcessInfo.processInfo.environment["FATFISH_TEST_BIN"])
+        // Isolate both the journal and the collectors. --home alone only moves the journal.
+        let fake = try FakeFatfish("""
+            root="$(dirname "$0")"
+            exec /usr/bin/env -i HOME="$root" PATH=/usr/bin:/bin '\(binary)' "$@" --home "$root/journal"
+            """)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        defer { transport.shutdown() }
+        let client = FatfishClient(backend: transport)
+        _ = try await client.initialize()
+        let history = fake.folder.appending(path: ".zsh_history")
+        try Data("cargo build --package sample\n".utf8).write(to: history)
+        #expect(try await client.syncRPC(feeders: [.shell]).scannedFiles == 0)
+
+        try await client.setAllCapture(true)
+        let active = try await client.status()
+        #expect(Feeder.allCases.allSatisfy { active.source($0).isOn })
+        #expect(active.source(.window).imagesEnabled)
+        #expect(try await client.enabledAgentAdapters() == Set(ExtraAgentAdapter.allCases))
+        #expect(await client.syncEnabledFeeders(using: active) == 1)
+
+        try await client.setAllCapture(false)
+        #expect(try await !client.status().captureEnabled)
+        #expect(try await client.enabledAgentAdapters().isEmpty)
+        try Data("cargo test --package sample\n".utf8).write(to: history)
+        // Even a sync request issued using stale UI state must stop at the backend.
+        #expect(try await client.syncRPC(feeders: [.shell]).scannedFiles == 0)
+        #expect(try await client.search("cargo build").count == 1)
+        #expect(try await client.search("cargo test").isEmpty)
+    }
+
     @Test func aJournalOfItsOwn() async throws {
         let binary = try #require(ProcessInfo.processInfo.environment["FATFISH_TEST_BIN"])
         let home = FileManager.default.temporaryDirectory.appending(path: "fatfish-home-\(UUID().uuidString)")

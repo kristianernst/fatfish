@@ -139,7 +139,23 @@ impl Adapter {
             } else {
                 ".config"
             };
-            for editor in ["Code", "Code - Insiders", "VSCodium", "Cursor", "Windsurf"] {
+            // Only existing, compatible extension records. No broad editor-library scan.
+            for editor in [
+                "Code",
+                "Code - Insiders",
+                "Code - OSS",
+                "VSCodium",
+                "VSCodium - Insiders",
+                "Cursor",
+                "Windsurf",
+                "Windsurf - Next",
+                "Kiro",
+                "Positron",
+                "Antigravity",
+                "Trae",
+                "Trae CN",
+                "Void",
+            ] {
                 visit(
                     &root,
                     &format!("{base}/{editor}/User/{}", self.pattern),

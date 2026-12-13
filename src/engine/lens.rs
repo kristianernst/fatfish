@@ -698,6 +698,15 @@ const APP_NAME_HINTS: [(Kind, &[&str]); 9] = [
             "konsole",
             "tilix",
             "terminator",
+            "cmux",
+            "wave terminal",
+            "contour",
+            "cool retro term",
+            "black box",
+            "gnome terminal",
+            "securecrt",
+            "royal tsx",
+            "electerm",
         ],
     ),
     (
@@ -735,6 +744,37 @@ const APP_NAME_HINTS: [(Kind, &[&str]); 9] = [
             "android studio",
             "positron",
             "rstudio",
+            "code - insiders",
+            "visual studio code - insiders",
+            "zed preview",
+            "windsurf - next",
+            "void",
+            "trae cn",
+            "intellij idea community edition",
+            "pycharm ce",
+            "aqua",
+            "dataspell",
+            "appcode",
+            "visual studio",
+            "eclipse",
+            "apache netbeans",
+            "qt creator",
+            "arduino ide",
+            "processing",
+            "jupyterlab",
+            "spyder",
+            "sublime text 4",
+            "textmate",
+            "atom",
+            "pulsar",
+            "kate",
+            "geany",
+            "gedit",
+            "mousepad",
+            "brackets",
+            "texshop",
+            "texstudio",
+            "texmaker",
         ],
     ),
     (
@@ -772,6 +812,53 @@ const APP_NAME_HINTS: [(Kind, &[&str]); 9] = [
             "macwhisper",
             "scrivener",
             "day one",
+            "goodnotes",
+            "notability",
+            "agenda",
+            "upnote",
+            "simplenote",
+            "joplin",
+            "evernote",
+            "notebooks",
+            "fsnotes",
+            "nvultra",
+            "notable",
+            "trilium notes",
+            "zettlr",
+            "marktext",
+            "macdown",
+            "marked 2",
+            "devonthink",
+            "the archive",
+            "soulver",
+            "highland 2",
+            "final draft",
+            "fade in",
+            "ia presenter",
+            "microsoft onenote",
+            "libreoffice writer",
+            "onlyoffice desktop editors",
+            "wps office",
+            "adobe acrobat",
+            "adobe acrobat reader",
+            "foxit pdf reader",
+            "pdfpen",
+            "pdfgear",
+            "pdf viewer",
+            "papers",
+            "mendeley reference manager",
+            "readwise reader",
+            "calibre",
+            "books",
+            "kindle",
+            "apple books",
+            "readkit",
+            "reeder",
+            "netnewswire",
+            "craft docs",
+            "noteplan",
+            "bibdesk",
+            "marginnote 4",
         ],
     ),
     (
@@ -823,6 +910,68 @@ const APP_NAME_HINTS: [(Kind, &[&str]); 9] = [
             "clickup",
             "airtable",
             "coda",
+            "things3",
+            "things 3",
+            "ticktick",
+            "omnifocus 4",
+            "omniplan",
+            "busycal",
+            "busycontacts",
+            "morgen",
+            "sunsama",
+            "akiflow",
+            "microsoft to do",
+            "monday.com",
+            "basecamp",
+            "height",
+            "jira",
+            "confluence",
+            "slite",
+            "any.do",
+            "clockify",
+            "toggl track",
+            "timing",
+            "harvest",
+            "timery",
+            "xmind",
+            "mindnode",
+            "mindnode next",
+            "mindmanager",
+            "libreoffice calc",
+            "libreoffice impress",
+            "google calendar",
+            "google docs",
+            "google sheets",
+            "google slides",
+            "navicat premium",
+            "dbvisualizer",
+            "dbeaver community",
+            "pgadmin 4",
+            "sequel pro",
+            "postico 2",
+            "mysql workbench",
+            "sqlpro studio",
+            "azure data studio",
+            "graphql playground",
+            "altair graphql client",
+            "rapidapi",
+            "paw",
+            "proxie",
+            "http toolkit",
+            "charles proxy",
+            "kaleidoscope",
+            "beyond compare",
+            "smartgit",
+            "gitup",
+            "gitfox",
+            "gitfinder",
+            "gitx",
+            "instruments",
+            "dash",
+            "devutils",
+            "devtoys",
+            "descript",
+            "eagle",
         ],
     ),
     (
@@ -851,6 +1000,43 @@ const APP_NAME_HINTS: [(Kind, &[&str]); 9] = [
             "rocket.chat",
             "tuple",
             "loom",
+            "zoom workplace",
+            "zoom meetings",
+            "microsoft teams (work or school)",
+            "webex meetings",
+            "cisco webex",
+            "google chat",
+            "google meet",
+            "skype",
+            "viber",
+            "line",
+            "kakaotalk",
+            "messenger",
+            "facebook messenger",
+            "telegram desktop",
+            "whatsapp beta",
+            "discord canary",
+            "discord ptb",
+            "slack beta",
+            "revolt",
+            "wire",
+            "workplace chat",
+            "ringcentral",
+            "twist",
+            "zulip desktop",
+            "around",
+            "whereby",
+            "mmhmm",
+            "gather",
+            "dingtalk",
+            "wecom",
+            "textual",
+            "irccloud",
+            "hexchat",
+            "quassel irc",
+            "adium",
+            "franz",
+            "rambox",
         ],
     ),
     (
@@ -877,6 +1063,39 @@ const APP_NAME_HINTS: [(Kind, &[&str]); 9] = [
             "cherry studio",
             "chatbox",
             "sidekicks",
+            "chatgpt atlas",
+            "claude desktop",
+            "claude code",
+            "claude cowork",
+            "chatgpt desktop",
+            "openai codex",
+            "codex app",
+            "t3 code dev",
+            "perplexity desktop",
+            "chatwise",
+            "cherry studio beta",
+            "chatbox ai",
+            "mindmac",
+            "macgpt",
+            "gpt4all",
+            "open webui",
+            "openclaw",
+            "qwen",
+            "grok",
+            "deepseek",
+            "le chat",
+            "microsoft copilot",
+            "github copilot",
+            "google gemini",
+            "copilot",
+            "vibe kanban",
+            "claude for mac",
+            "crush",
+            "factory",
+            "droid",
+            "amp",
+            "opencode desktop",
+            "raycast ai",
         ],
     ),
     (
@@ -900,6 +1119,25 @@ const APP_NAME_HINTS: [(Kind, &[&str]); 9] = [
             "thunderbird",
             "betterbird",
             "mailspring",
+            "gmail",
+            "em client",
+            "postbox",
+            "mailbird",
+            "new outlook",
+            "outlook for mac",
+            "missive",
+            "front",
+            "twobird",
+            "mailplane",
+            "mailplane 4",
+            "unibox",
+            "polymail",
+            "spike",
+            "edison mail",
+            "kiwi for gmail",
+            "geary",
+            "evolution",
+            "kmail",
         ],
     ),
     (
@@ -916,6 +1154,16 @@ const APP_NAME_HINTS: [(Kind, &[&str]); 9] = [
             "files",
             "nautilus",
             "dolphin",
+            "qspace pro",
+            "commander one pro",
+            "double commander",
+            "mucommander",
+            "nimble commander",
+            "fe file explorer",
+            "thunar",
+            "nemo",
+            "caja",
+            "pcmanfm",
         ],
     ),
     (
@@ -950,6 +1198,54 @@ const APP_NAME_HINTS: [(Kind, &[&str]); 9] = [
             "inkscape",
             "gimp",
             "krita",
+            "figma beta",
+            "figjam",
+            "penpot",
+            "lunacy",
+            "principle",
+            "origami studio",
+            "protopie",
+            "protopie studio",
+            "axure rp",
+            "adobe xd",
+            "adobe express",
+            "adobe animate",
+            "adobe fresco",
+            "affinity",
+            "affinity designer 2",
+            "affinity photo 2",
+            "affinity publisher 2",
+            "acorn",
+            "linearity curve",
+            "linearity move",
+            "vectornator",
+            "graphic",
+            "pixelmator",
+            "photomator",
+            "capture one",
+            "adobe lightroom classic",
+            "adobe photoshop beta",
+            "clip studio paint",
+            "freeform",
+            "excalidraw",
+            "mural",
+            "omnigraffle",
+            "omnigraffle 7",
+            "draw.io",
+            "diagrams.net",
+            "sketchup",
+            "autodesk fusion",
+            "fusion 360",
+            "autocad",
+            "rhino 8",
+            "freecad",
+            "shapr3d",
+            "cinema 4d",
+            "maya",
+            "houdini",
+            "unity",
+            "unreal editor",
+            "motion",
         ],
     ),
 ];
@@ -1232,7 +1528,7 @@ fn text(capture: &CaptureRef<'_>) -> Result<String, Reject> {
                 .into_iter()
                 .find(|h| !h.is_empty())
                 .unwrap_or("");
-            fit(&[head], &turns(&body, head), tail)
+            fit(&[head], &turns(&body, &[head]), tail)
         }
         Kind::Mail => {
             let body = render(nodes, 0, false);
@@ -1305,9 +1601,9 @@ fn terminal(title: &str, parts: &[&str]) -> String {
 
 /// A conversation's lines, turns in order with a blank line before each speaker's label (a
 /// heading like "You said:"); a speaker is only named where the window names one.
-fn turns(body: &str, head: &str) -> String {
+fn turns(body: &str, head: &[&str]) -> String {
     let mut out = String::new();
-    for line in clean(body, &[head]).lines() {
+    for line in clean(body, head).lines() {
         if line.starts_with("## ") && line.ends_with(':') && !out.is_empty() {
             out.push('\n');
         }
@@ -1331,6 +1627,137 @@ fn main_landmark(nodes: &[Node], web_area: usize) -> Option<usize> {
     (mass(nodes, best).saturating_mul(5) >= total.saturating_mul(3)).then_some(best)
 }
 
+/// Web apps use the same content rules as desktop apps while preserving the page URL.
+/// Only the current web area's address participates, never links inside the document.
+#[derive(Clone, Copy)]
+enum WebApp {
+    Assistant,
+    Conversation,
+    Workspace,
+}
+
+fn web_app(url: &str) -> Option<WebApp> {
+    let authority = match url.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => rest,
+        None => url,
+        _ => return None,
+    };
+    let host = authority
+        .split(['/', '?', '#'])
+        .next()?
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return None;
+    }
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    match host {
+        "chatgpt.com"
+        | "chat.openai.com"
+        | "claude.ai"
+        | "gemini.google.com"
+        | "aistudio.google.com"
+        | "copilot.microsoft.com"
+        | "perplexity.ai"
+        | "chat.mistral.ai"
+        | "grok.com"
+        | "chat.deepseek.com"
+        | "chat.qwen.ai"
+        | "poe.com"
+        | "notebooklm.google.com"
+        | "v0.dev"
+        | "v0.app"
+        | "bolt.new"
+        | "lovable.dev" => Some(WebApp::Assistant),
+        "app.slack.com"
+        | "discord.com"
+        | "teams.microsoft.com"
+        | "teams.live.com"
+        | "chat.google.com"
+        | "meet.google.com"
+        | "web.whatsapp.com"
+        | "web.telegram.org"
+        | "messenger.com"
+        | "messages.google.com"
+        | "app.element.io"
+        | "app.zoom.us"
+        | "app.gather.town"
+        | "webex.com" => Some(WebApp::Conversation),
+        "mail.google.com"
+        | "outlook.live.com"
+        | "outlook.office.com"
+        | "outlook.office365.com"
+        | "mail.proton.me"
+        | "app.fastmail.com"
+        | "app.superhuman.com"
+        | "app.shortwave.com"
+        | "calendar.google.com"
+        | "docs.google.com"
+        | "drive.google.com"
+        | "keep.google.com"
+        | "onedrive.live.com"
+        | "office.com"
+        | "figma.com"
+        | "miro.com"
+        | "canva.com"
+        | "framer.com"
+        | "excalidraw.com"
+        | "app.diagrams.net"
+        | "whimsical.com"
+        | "notion.so"
+        | "notion.com"
+        | "linear.app"
+        | "app.asana.com"
+        | "trello.com"
+        | "app.clickup.com"
+        | "airtable.com"
+        | "coda.io"
+        | "app.todoist.com"
+        | "app.mural.co"
+        | "github.com"
+        | "gitlab.com"
+        | "bitbucket.org"
+        | "dev.azure.com"
+        | "codesandbox.io"
+        | "stackblitz.com"
+        | "replit.com"
+        | "vscode.dev"
+        | "github.dev"
+        | "colab.research.google.com"
+        | "vercel.com"
+        | "app.netlify.com"
+        | "dash.cloudflare.com"
+        | "supabase.com"
+        | "console.neon.tech"
+        | "sentry.io"
+        | "dashboard.stripe.com"
+        | "app.posthog.com"
+        | "app.hubspot.com"
+        | "app.intercom.com"
+        | "app.postman.co"
+        | "web.postman.co"
+        | "app.grammarly.com"
+        | "overleaf.com"
+        | "app.readwise.io"
+        | "read.readwise.io"
+        | "app.getbasecamp.com"
+        | "3.basecamp.com" => Some(WebApp::Workspace),
+        _ if host.ends_with(".atlassian.net")
+            || host.ends_with(".monday.com")
+            || host.ends_with(".my.salesforce.com")
+            || host.ends_with(".lightning.force.com")
+            || host.ends_with(".notion.site")
+            || host.ends_with(".sharepoint.com") =>
+        {
+            Some(WebApp::Workspace)
+        }
+        _ => None,
+    }
+}
+
 /// A browser's page, or any other app's window read like one.
 fn page(capture: &CaptureRef<'_>) -> Result<String, Reject> {
     let nodes = capture.nodes;
@@ -1352,7 +1779,13 @@ fn page(capture: &CaptureRef<'_>) -> Result<String, Reject> {
         None => (untitled(&window.title, capture.app), "", 0),
     };
     let head = [title, url];
-    fit(&head, &clean(&render(nodes, root, true), &head), start)
+    let app = web_app(url);
+    let body = render(nodes, root, app.is_none());
+    match app {
+        Some(WebApp::Assistant) => fit(&head, &turns(&body, &head), tail),
+        Some(WebApp::Conversation) => fit(&head, &clean(&body, &head), tail),
+        Some(WebApp::Workspace) | None => fit(&head, &clean(&body, &head), start),
+    }
 }
 
 /// An editor's open file as a fenced code block under "<file> — <project>": the title's part
@@ -1366,7 +1799,11 @@ fn editor(nodes: &[Node], mut parts: Vec<&str>) -> Result<String, Reject> {
     let head = parts.join(" — ");
     let code = largest(nodes, "AXTextArea").filter(|&i| !nodes[i].value.trim().is_empty());
     if let Some(pane) = focused_pane(nodes, code) {
-        return fit(&[&head], &turns(&render(nodes, pane, false), &head), tail);
+        return fit(
+            &[&head],
+            &turns(&render(nodes, pane, false), &[&head]),
+            tail,
+        );
     }
     let Some(code) = code.map(|i| nodes[i].value.trim_end().trim_start_matches('\n')) else {
         // GPU/Java editors (JetBrains, Zed, Neovide) and welcome/diff tabs may expose text

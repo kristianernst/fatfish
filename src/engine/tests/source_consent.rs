@@ -267,3 +267,64 @@ fn disabled_or_paused_source_does_not_keep_global_continuity_in_gap() {
     ));
     assert!(engine.open_gap().unwrap().is_some());
 }
+
+#[test]
+fn all_sources_publishes_one_choice_and_revokes_adapters_and_pixels_together() {
+    let home = Home::new();
+    let mut engine = home.created();
+    engine.set_source(Feeder::Note, Ask::Enable).unwrap();
+    engine.set_source(Feeder::Note, Ask::Pause).unwrap();
+    engine.set_feed_roots(&["/fixture".into()]).unwrap();
+    let start = engine.sync_token().unwrap().feed_epoch;
+    let adapters = &["pi", "amp", "pi"];
+    assert!(engine.set_all_sources(true, true, &["bad\nname"]).is_err());
+    assert_eq!(states(&engine), [(Feeder::Note, "paused")]);
+    assert!(
+        engine
+            .set_all_sources(true, false, adapters)
+            .unwrap()
+            .changed
+    );
+    assert!(!engine.window_images_enabled().unwrap());
+    assert_eq!(engine.sync_token().unwrap().feed_epoch, start + 1);
+    assert!(
+        engine
+            .set_all_sources(true, true, adapters)
+            .unwrap()
+            .changed
+    );
+    assert!(
+        !engine
+            .set_all_sources(true, true, adapters)
+            .unwrap()
+            .changed
+    );
+    drop(engine);
+    let mut engine = home.open().unwrap();
+    assert_eq!(engine.sync_token().unwrap().feed_epoch, start + 2);
+    for f in Feeder::ALL {
+        assert_eq!(engine.source_hold(f).unwrap(), None);
+    }
+    assert!(engine.window_images_enabled().unwrap());
+    assert_eq!(engine.agent_adapters().unwrap(), ["amp", "pi"]);
+    assert!(
+        !engine
+            .set_all_sources(false, false, adapters)
+            .unwrap()
+            .capture_enabled
+    );
+    assert!(
+        !engine
+            .set_all_sources(false, false, adapters)
+            .unwrap()
+            .changed
+    );
+    assert_eq!(engine.sync_token().unwrap().feed_epoch, start + 3);
+    assert!(engine.agent_adapters().unwrap().is_empty());
+    assert_eq!(engine.feed_roots().unwrap(), ["/fixture"]);
+    for f in Feeder::ALL {
+        assert_eq!(engine.source_hold(f).unwrap(), Some(Hold::Off));
+    }
+    engine.set_source(Feeder::Window, Ask::Enable).unwrap();
+    assert!(!engine.window_images_enabled().unwrap());
+}

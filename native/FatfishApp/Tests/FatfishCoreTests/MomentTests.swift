@@ -234,6 +234,17 @@ private func item(_ id: String, _ time: String, _ kind: ItemKind = .appshot, _ a
         #expect(FishState(status: status([SourceStatus(feeder: .window, state: .paused)]), permissions: nothing) == .idle)
     }
 
+    @Test func permissionPromptsStaySeparateFromPersistentSourceWarnings() {
+        let window = SourceStatus(feeder: .window, state: .enabled, imagesEnabled: true)
+        let missing = PermissionStatus(accessibility: false, screenRecording: false)
+        #expect(FishState.sourceMessage(status([window])) == nil)
+        #expect(FishState.permissionMessage(window: window, permissions: missing) == CaptureOutcome.permissionNeeded.sentence)
+        #expect(FishState.permissionMessage(window: window, permissions: granted) == nil)
+        let gap = status([window], .gap(since: nil, feeder: .git))
+        #expect(FishState.sourceMessage(gap) == "Git stopped")
+        #expect(FishState(status: gap, permissions: missing) == .attention("Git stopped"))
+    }
+
     @Test func aBrokenSetupIsSaidInWordsAndABusyJournalPasses() {
         #expect(FishState(status: .failure(.notInstalled), permissions: granted) == .attention("fatfish isn't installed yet"))
         #expect(FishState(status: .failure(.notInitialized), permissions: granted) == .attention("fatfish isn't set up on this Mac yet"))

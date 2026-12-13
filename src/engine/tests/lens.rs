@@ -1284,3 +1284,152 @@ fn expanded_apps_prefixes_fallbacks_and_three_pane_splits() {
             .contains("Event ingestion pipeline -> encrypted SQLite journal")
     );
 }
+
+#[test]
+fn desktop_names_are_unambiguous_and_new_profiles_read_content() {
+    let mut seen = std::collections::HashSet::new();
+    for &(kind, names) in &APP_NAME_HINTS {
+        for &name in names {
+            assert!(seen.insert(name), "ambiguous name: {name}");
+            let detected = classify_kind("", &name.to_uppercase());
+            assert_eq!(
+                std::mem::discriminant(&detected),
+                std::mem::discriminant(&kind),
+                "{name}"
+            );
+        }
+    }
+    for app in [
+        "Joplin",
+        "Goodnotes",
+        "Morgen",
+        "DingTalk",
+        "Grok",
+        "Missive",
+        "JupyterLab",
+        "Penpot",
+    ] {
+        let w = tree(
+            app,
+            "test.unlisted",
+            r#"
+            {"depth":0,"role":"AXWindow","title":"Sprint planning"},
+             {"depth":1,"role":"AXGroup","subrole":"AXLandmarkNavigation"},
+              {"depth":2,"role":"AXStaticText","value":"Other projects"},
+             {"depth":1,"role":"AXStaticText","value":"Prepare the December launch"}
+            "#,
+        );
+        assert!(
+            w.text.contains("Prepare the December launch"),
+            "{app}: {}",
+            w.text
+        );
+        assert!(!w.text.contains("Other projects"), "{app}: {}", w.text);
+    }
+    let code = tree(
+        "Code - Insiders",
+        "",
+        r#"
+        {"depth":0,"role":"AXWindow","title":"lib.rs - client"},
+         {"depth":1,"role":"AXTextArea","value":"fn refresh() {}"}
+    "#,
+    );
+    assert!(code.text.contains("\x60\x60\x60rust\nfn refresh() {}"));
+}
+
+#[test]
+fn browser_apps_keep_the_active_url_and_omit_other_conversations_and_navigation() {
+    for url in [
+        "https://app.slack.com/client/T/C",
+        "https://docs.google.com/document/d/fixture",
+        "https://example.atlassian.net/browse/ISSUE-14",
+        "https://mail.google.com/mail/u/0/",
+        "https://www.figma.com/design/fixture",
+        "https://GITHUB.COM/team/project",
+        "https://claude.ai/chat/example",
+    ] {
+        let w = window(
+            "Safari",
+            "com.apple.Safari",
+            vec![
+                node(0, "AXWindow", json!({"title":"Browser"})),
+                node(1, "AXWebArea", json!({"title":"Planning","url":url})),
+                node(2, "AXGroup", json!({"subrole":"AXLandmarkNavigation"})),
+                node(
+                    3,
+                    "AXStaticText",
+                    json!({"value":"Sidebar with other client names and unrelated projects"}),
+                ),
+                node(2, "AXGroup", json!({"subrole":"AXLandmarkMain"})),
+                node(3, "AXStaticText", json!({"value":"Release on Friday"})),
+            ],
+        );
+        assert_eq!(w.text, format!("Planning\n{url}\nRelease on Friday"));
+    }
+    for url in [
+        "https://app.slack.com.example.test",
+        "https://example.test/?q=https://github.com",
+        "https://github.com@example.test",
+        "https://notatlassian.net/",
+        "file:///tmp/claude.ai",
+        "https://user@example.atlassian.net/",
+    ] {
+        assert!(web_app(url).is_none(), "{url}");
+    }
+}
+
+#[test]
+fn browser_chats_keep_latest_turns_and_still_reject_secrets_in_skipped_panels() {
+    for host in [
+        "chatgpt.com",
+        "app.slack.com",
+        "web.whatsapp.com",
+        "gemini.google.com",
+    ] {
+        let mut nodes = vec![
+            node(0, "AXWindow", json!({"title":"Design review"})),
+            node(
+                1,
+                "AXTextField",
+                json!({"description":"Address and search bar", "value":format!("{host}/chat/fixture")}),
+            ),
+            node(1, "AXWebArea", json!({})),
+            node(2, "AXStaticText", json!({"value":"First message"})),
+        ];
+        nodes.extend((0..1800).map(|i| {
+            node(
+                2,
+                "AXStaticText",
+                json!({"value":format!("Older response number {i}")}),
+            )
+        }));
+        nodes.push(node(2, "AXHeading", json!({"title":"You said:"})));
+        nodes.push(node(
+            2,
+            "AXStaticText",
+            json!({"value":"Ship the new version"}),
+        ));
+        let w = window("Safari", "com.apple.Safari", nodes);
+        assert!(
+            w.text
+                .starts_with(&format!("Design review\n{host}/chat/fixture\n"))
+        );
+        assert!(!w.text.contains("First message"));
+        assert!(w.text.ends_with("Ship the new version"));
+        assert!(w.text.len() <= MAX_TEXT);
+        if host == "chatgpt.com" {
+            assert!(w.text.contains("\n\n## You said:\n"));
+        }
+    }
+    let private = json!({"v":1, "app":"Safari", "bundle":"com.apple.Safari", "nodes":[
+        {"depth":0,"role":"AXWindow","title":"Design"},
+        {"depth":1,"role":"AXWebArea","url":"https://app.slack.com/client"},
+        {"depth":2,"role":"AXGroup","subrole":"AXLandmarkNavigation"},
+        {"depth":3,"role":"AXStaticText","value":"sk-proj-AbCdEfGhIjKlMnOpQrStUvWx_yz0123456789"},
+        {"depth":2,"role":"AXStaticText","value":"Visible conversation"}
+    ]});
+    assert_eq!(
+        Window::parse(private.to_string().as_bytes()).err(),
+        Some(Reject::from("secret_detected"))
+    );
+}

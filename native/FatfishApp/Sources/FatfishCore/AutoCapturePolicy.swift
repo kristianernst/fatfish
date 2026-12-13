@@ -1,5 +1,43 @@
 import Foundation
 
+/// Shared by the toolbar, menu bar and Dock. Window pause never suspends other sources.
+public struct CaptureMenuState: Equatable, Sendable {
+    public let isOn: Bool
+    public let canChange: Bool
+    public let canPause: Bool
+    public let pausedUntil: Date?
+    public let isPartial: Bool
+    public let hasExclusions: Bool
+
+    public init(
+        isOn: Bool, canChange: Bool, canPause: Bool, pausedUntil: Date? = nil,
+        isPartial: Bool = false, hasExclusions: Bool = false
+    ) {
+        self.isOn = isOn
+        self.canChange = canChange
+        self.canPause = isOn && canPause
+        self.pausedUntil = pausedUntil
+        self.isPartial = isPartial
+        self.hasExclusions = hasExclusions
+    }
+
+    public var detail: String {
+        if isPartial { return "Using your previous settings. Turn off to stop all capture." }
+        return Self.summary(includingExclusions: hasExclusions)
+    }
+
+    public static func summary(includingExclusions: Bool) -> String {
+        let summary = "Active window text and screenshots, shell history, agent chats, Git and notes."
+        return includingExclusions ? summary + " Turning this on includes previously excluded apps." : summary
+    }
+
+    public func pauseTitle(at now: Date = .now) -> String {
+        guard let pausedUntil, pausedUntil > now else { return "Pause windows for 30 min" }
+        let minutes = Int(ceil(pausedUntil.timeIntervalSince(now) / 60))
+        return "Resume window capture (\(minutes)m left)"
+    }
+}
+
 /// Opt-in extra coding-agent transcript adapters supported by `fatfish feed-sync`.
 /// Every adapter is off by default until explicitly enabled by the user.
 public enum ExtraAgentAdapter: String, CaseIterable, Identifiable, Hashable, Sendable {

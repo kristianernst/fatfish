@@ -8,7 +8,7 @@
 ![Zero Network](https://img.shields.io/badge/network-zero--network-2e7d32)
 ![Encryption](https://img.shields.io/badge/storage-SQLCipher%204.19-333)
 
-fatfish captures the work you explicitly choose to record on your machine, seals it in an encrypted local SQLCipher journal, and serves token-budgeted context back to your agents through a fast CLI and native macOS app. Nothing leaves your machine. Everything starts off until you enable a source.
+fatfish captures the work you explicitly choose to record on your machine, seals it in an encrypted local SQLCipher journal, and serves token-budgeted context back to your agents through a fast CLI and native macOS app. Nothing leaves your machine. On Mac, review the capture switch in setup and choose **Start capturing** when you're ready.
 
 ![fatfish on macOS](docs/images/fatfish-app.png)
 
@@ -29,11 +29,15 @@ This verifies the release SHA-256 and installs `fatfish` to `~/.local/bin`, plus
 ### 2. Set up your encrypted journal
 
 - **macOS (`fatfish.app`):** Open `~/Applications/fatfish.app` for the 3-step Liquid Glass setup:
-  1. Click **Set up fatfish** to create your encrypted journal and `0600` key (never auto-created at launch).
+  1. Click **Create journal** to create your encrypted journal and `0600` key (never auto-created at launch).
   2. Grant permissions as needed — drag the **Drag app** chip straight into System Settings for Accessibility / Screen Recording, or click **Allow** for on-device Microphone in `/onboard`.
-  3. Toggle only the sources you want on (all start off). Enabled file-backed sources (`Shell`, `Claude Code`, `Codex`, `Cursor`, plus any watched Markdown folders under `Notes`) sync automatically in the background over the warm `fatfish rpc` channel while `fatfish.app` is open (on launch, every 2 minutes, on wake, and on `⌘R`), and `Git` offers a 1-click **Install global Git hook** control.
+  3. **Capture** is selected by default. Choose **Start capturing** to enable active window text and screenshots, shell history, supported agent conversations, Git and notes. Switch it off before finishing to keep collection off. You can change this later in the toolbar or **Settings → Sources**.
 
-  Right-click the Dock icon → **Options → Keep in Dock** to pin it. Closing the window keeps the menu bar fish icon, background feeder sync, and global shortcuts running. Customize **Capture front window** (default: press **Left ⌥ + Right ⌥** simultaneously) and **Explain a task** (default: `⌃⌥⌘O`) anytime in **Settings → Shortcuts**.
+  The app checks macOS permissions before reading windows or taking screenshots. Installing a Git hook, choosing folders and using the microphone are separate actions. File sources sync while the app is open, on launch, every two minutes, on wake and on `⌘R`.
+
+  Upgrading keeps existing settings. If only some sources are enabled, **Enable all** applies the new choice. Turning capture on for all apps replaces old app exclusions. Built-in exclusions for sensitive apps and private browsing still apply. Turning it off stops sync and window capture without deleting existing entries.
+
+  Click the fish in the menu bar or right-click its Dock icon to switch capture on or off, pause or resume automatic window capture, capture the front window, explain a task or open Capture settings. A 30-minute window pause leaves file sync running. Use **Options → Keep in Dock** to pin the app. Closing the window keeps the menu bar fish icon, background feeder sync, and global shortcuts running. Customize **Capture front window** (default: press **Left ⌥ + Right ⌥** simultaneously) and **Explain a task** (default: `⌃⌥⌘O`) anytime in **Settings → Shortcuts**.
 
 - **Linux / CLI:**
   ```sh
@@ -63,7 +67,9 @@ See [plugins/fatfish/skills/fatfish/SKILL.md](plugins/fatfish/skills/fatfish/SKI
 
 ## Sources
 
-Every source is **default-deny** (`off` until enabled with `fatfish source enable <source>`). Pause keeps consent without recording (`fatfish source pause <source>`); disable revokes it.
+A new CLI journal has capture off. Use `fatfish source enable all` for all text sources and supported agent readers. Add `--images` to include window pictures. `fatfish source disable all` stops all sources and revokes image and adapter consent in one transaction. These commands do not start a window monitor. You can still manage sources separately from the CLI.
+
+For window capture, Fatfish reads the active window’s accessibility tree. For example, it keeps the newest turns in Slack and ChatGPT, the active document in Joplin and the open file in Code Insiders. In supported web apps, it keeps the title and URL while skipping navigation. Other apps use the text they expose. This does not read browser history or import private app databases.
 
 | Source | Enable | Capture / feed | What is stored |
 |---|---|---|---|
@@ -73,22 +79,22 @@ Every source is **default-deny** (`off` until enabled with `fatfish source enabl
 | **Claude Code** | `fatfish source enable transcripts` | `fatfish feed-transcripts` / `fatfish feed-sync` *(auto-synced in `fatfish.app`)* | User prompts typed in `~/.claude/projects` (replies, tool output, and subagents excluded; optional opt-in Aider `.aider.input.history` adapter via `feed-sync --enable-adapter aider`) |
 | **Codex CLI** | `fatfish source enable codex` | `fatfish feed-codex` / `fatfish feed-sync` *(auto-synced in `fatfish.app`)* | User prompts typed in `~/.codex/sessions` `.jsonl` rollouts (developer/tool/subagent turns excluded) |
 | **Cursor CLI** | `fatfish source enable cursor` | `fatfish feed-cursor` / `fatfish feed-sync` *(auto-synced in `fatfish.app`)* | User prompts inside `<user_query>` in `~/.cursor/projects` transcripts (`subagents/` excluded) |
-| **Window** | `fatfish source enable window` *(add `--images` / **Pictures** for redacted Appshots)* | **macOS:** **Left ⌥ + Right ⌥** *(customizable in Settings → Shortcuts)* or menu bar · **Linux:** `fatfish capture-window` (`--grab` on X11) | Front-window title, URL, and up to 30 KB of text with per-app rules, password suppression, on-device Vision OCR (pixels dropped fail-closed if OCR fails or sees a secret), and optional `ScreenCaptureKit` redacted snapshots (512 MiB ring cap) |
+| **Window** | `fatfish source enable window` *(add `--images` for redacted Appshots)* | **macOS:** **Left ⌥ + Right ⌥** *(customizable in Settings → Shortcuts)* or menu bar · **Linux:** `fatfish capture-window` (`--grab` on X11) | Front-window title, URL, and up to 30 KB of text with per-app rules, password suppression, on-device Vision OCR (pixels dropped fail-closed if OCR fails or sees a secret), and optional `ScreenCaptureKit` redacted snapshots (512 MiB ring cap) |
 
 ### Optional file imports
 
-**Settings → Sources → Additional agents** uses the Claude Code transcript source. Turning that source on also collects Claude Code history. Each extra adapter starts off. Pausing transcripts stops all of them. Use `fatfish feed-sync --list-adapters --json` to see available and enabled IDs, and `--enable-adapter <id>` or `--disable-adapter <id>` to change one.
+The Mac capture switch includes all current agent readers. Extra readers share the Claude Code transcript source. Pausing transcripts from the CLI stops them together. Use `fatfish feed-sync --list-adapters --json` to see available and enabled IDs, and `--enable-adapter <id>` or `--disable-adapter <id>` to change one.
 
 | Adapter IDs | Local files read |
 |---|---|
-| `cline`, `roo`, `kilo` | Each extension’s own task `ui_messages.json` in VS Code, Insiders, VSCodium, Cursor and Windsurf |
+| `cline`, `roo`, `kilo` | Each extension’s own task `ui_messages.json` where present in VS Code, Code OSS, VSCodium, Cursor, Windsurf, Kiro, Positron, Antigravity, Trae, Void and compatible preview builds |
 | `copilot` | Workspace `chatSessions/*.json` in those editors. This includes other participants in VS Code Chat. JSONL edit logs are unsupported. |
 | `amp`, `continue` | Amp `threads/T-*.json` and Continue `sessions/*.json` |
 | `pi`, `droid`, `goose` | Pi and Factory session JSONL files and legacy Goose JSONL logs. SQLite sessions are unsupported. |
 
 These adapters keep user text and plain-text replies. JSON documents are limited to 8 MiB, JSONL records to 8 MiB each. For undated JSON turns, sync uses the session creation time or file modification time.
 
-For PowerShell (`*_history.txt`), Nushell (`history.txt`), tcsh (`.history`) and ash (`.ash_history`), pass the file to `fatfish feed-shell <file>`. These paths are not added to automatic discovery. In Notes, **Find Markdown folders in Documents** checks for folders named Bear, Craft, iA Writer, Logseq, Notion and Zettlr. Only **Watch** starts syncing Markdown files. Native app databases are never imported by this action.
+For PowerShell (`*_history.txt`), Nushell (`history.txt`), tcsh (`.history`) and ash (`.ash_history`), pass the file to `fatfish feed-shell <file>`. These paths are not added to automatic discovery. In **Settings → Sources**, **Find Markdown folders in Documents** checks for folders named Bear, Craft, iA Writer, Logseq, Notion and Zettlr. Only **Watch** starts syncing Markdown files. Native app databases are never imported by this action.
 
 ## Privacy & security
 

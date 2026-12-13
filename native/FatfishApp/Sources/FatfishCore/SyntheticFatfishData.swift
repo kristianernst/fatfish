@@ -449,8 +449,24 @@ public actor SyntheticBackend: FatfishBackend {
     }
 
     private func source(_ options: Options) -> Result<[String: Any], Refusal> {
-        guard options.words.count == 2, let action = SourceAction(rawValue: options.words[0]),
-            let feeder = Feeder.allCases.first(where: { $0.cliName == options.words[1] })
+        guard options.words.count == 2, let action = SourceAction(rawValue: options.words[0])
+        else { return .failure(Refusal(code: "usage")) }
+        if options.words[1] == "all" {
+            let on = action == .enable
+            guard on || (action == .disable && !options.has("--images")) else {
+                return .failure(Refusal(code: "usage"))
+            }
+            sources = Feeder.allCases.map { feeder in
+                let old = sources.first { $0.feeder == feeder }
+                return SourceStatus(
+                    feeder: feeder, state: on ? .enabled : .off, lastActiveAt: old?.lastActiveAt,
+                    imagesEnabled: on && feeder == .window && (options.has("--images") || old?.imagesEnabled == true)
+                )
+            }
+            enabledAdapters = on ? Set(ExtraAgentAdapter.allCases.map(\.rawValue)) : []
+            return .success(["v": 1, "ok": true, "source": "all", "capture_enabled": on])
+        }
+        guard let feeder = Feeder.allCases.first(where: { $0.cliName == options.words[1] })
         else { return .failure(Refusal(code: "usage")) }
         let old = sources.first { $0.feeder == feeder } ?? SourceStatus(feeder: feeder, state: .off)
         var state = old.state

@@ -4763,3 +4763,79 @@ fn extra_agent_files_require_individual_consent_and_only_ingest_visible_turns() 
         );
     }
 }
+
+#[test]
+fn all_sources_control_covers_every_adapter_and_stops_sync() {
+    use serde_json::json;
+    let home = Home::new("one-switch");
+    assert_eq!(home.run(&["init"], "", false).code, 0);
+    let run = |args: &[&str]| {
+        let reply = home.raw(args, "", false);
+        assert_eq!(reply.code, 0, "{args:?} {reply:?}");
+        reply.json()[0].clone()
+    };
+    let list = || run(&["feed-sync", "--list-adapters", "--json"]);
+    let status = || run(&["status", "--json"]);
+    for args in [
+        &["source", "pause", "all"][..],
+        &["source", "resume", "all"],
+        &["source", "disable", "all", "--images"],
+    ] {
+        assert_eq!(home.raw(args, "", false).code, 64);
+    }
+    assert_eq!(status()["capture_enabled"], false);
+    assert_eq!(list()["adapters"], json!([]));
+    let base = if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        ".config"
+    };
+    let stamp = time::OffsetDateTime::now_utc().unix_timestamp() - 10;
+    let write = |editor: &str| {
+        let dir = home
+            .0
+            .join(base)
+            .join(editor)
+            .join("User/workspaceStorage/fixture/chatSessions");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("test.json"), json!({"requests":[{"timestamp":stamp*1000,"message":{"text":format!("inspect fixture {editor}")}}]}).to_string()).unwrap();
+    };
+    write("Kiro");
+    write("Positron");
+    let sync = || run(&["feed-sync", "--json", "--budget-ms", "5000"]);
+    assert_eq!(sync()["scanned_files"], 0);
+    assert_eq!(
+        run(&["source", "enable", "all", "--images", "--json"])["capture_enabled"],
+        true
+    );
+    let enabled = status();
+    let sources = enabled["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 7);
+    assert!(
+        sources
+            .iter()
+            .any(|s| s["id"] == "window" && s["images_enabled"] == true)
+    );
+    let adapters = list();
+    let mut expected = adapters["available"].as_array().unwrap().clone();
+    expected.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    assert_eq!(adapters["adapters"], json!(expected));
+    assert_eq!(sync()["stored"], 2);
+    assert_eq!(sync()["stored"], 0);
+    assert_eq!(
+        run(&["source", "disable", "all", "--json"])["capture_enabled"],
+        false
+    );
+    assert!(
+        status()["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["state"] == "off")
+    );
+    assert_eq!(list()["adapters"], json!([]));
+    write("Antigravity");
+    assert_eq!(sync()["scanned_files"], 0);
+    run(&["source", "enable", "all", "--json"]);
+    assert_eq!(sync()["stored"], 1);
+}

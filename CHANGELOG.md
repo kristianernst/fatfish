@@ -2,6 +2,14 @@
 
 High-level notes for shipped releases.
 
+## v0.3.4 (2026-12-13)
+
+- Click the menu bar fish or right-click the Dock icon to switch capture on or off, pause windows for 30 minutes, capture a window, explain a task or open capture settings.
+- New Mac setups preselect all supported sources. **Start capturing** enables window text and screenshots where permitted, shell history, agent chats, Git and notes. Updates preserve your existing settings. Choosing **Enable all** replaces previous app exclusions. Built-in privacy protections still apply.
+- The active timeline filter expands in the title bar with the macOS selection color. Permission reminders appear as dismissible notifications with a shortcut to Settings.
+- More desktop and web apps keep the current document or latest conversation in focus. Compatible editor chat imports now include additional locations such as Kiro, Positron and Antigravity.
+- The CLI supports `fatfish source enable all` and `fatfish source disable all`. Add `--images` when enabling to include screenshots.
+
 ## v0.3.3 (2026-12-13)
 
 - Window capture recognizes more editors, browsers, design tools, terminals and workspaces. It handles split panes and slow-loading accessibility trees, and the Mac timeline can use icons from installed apps.

@@ -671,7 +671,7 @@ impl Journal {
     }
 
     pub(crate) fn store_source_consent(&mut self, json: &str) -> Result<(), String> {
-        self.store_schema_meta_bumping_epoch("source_consent", json)
+        self.store_schema_meta_bumping_epoch(&[("source_consent", json)])
     }
 
     /// Reads an optional encrypted metadata string from `schema_meta`.
@@ -686,18 +686,19 @@ impl Journal {
         }
     }
 
-    /// Atomically writes `schema_meta[key] = value` and bumps `feed_epoch` inside one transaction.
+    /// Publish related settings together. Readers must never see a partially applied choice.
     pub(crate) fn store_schema_meta_bumping_epoch(
         &mut self,
-        key: &str,
-        value: &str,
+        entries: &[(&str, &str)],
     ) -> Result<(), String> {
         transaction(&self.db, || {
-            self.db.execute(
-                "INSERT INTO schema_meta(key, value) VALUES(?1, ?2) \
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                &[Param::Text(key), Param::Text(value)],
-            )?;
+            for &(key, value) in entries {
+                self.db.execute(
+                    "INSERT INTO schema_meta(key, value) VALUES(?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    &[Param::Text(key), Param::Text(value)],
+                )?;
+            }
             evict::bump_feed_epoch(&self.db)?;
             Ok(())
         })
