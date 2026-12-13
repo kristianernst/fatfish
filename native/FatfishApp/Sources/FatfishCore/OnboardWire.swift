@@ -274,6 +274,15 @@ public struct OnboardPoll: Decodable, Hashable, Sendable {
     public let terminalSession: String?
     public let cursor: Int64
     public let turns: [Turn]
+
+    /// Only the pipe owner can drain a requested stop. Other views wait for publication.
+    public func shouldEndCapture(hasRecorder: Bool) -> Bool {
+        switch status {
+        case "stopping": hasRecorder
+        case "stopped", "ready_for_confirm": true
+        default: false
+        }
+    }
 }
 
 /// `onboard say`.

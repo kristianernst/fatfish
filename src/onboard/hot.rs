@@ -617,6 +617,33 @@ impl HotStore {
         Ok(!self.db.query("SELECT 1 FROM meta WHERE singleton=1 AND status IN ('active', 'paused') AND stopped_at_ms IS NULL", &[])?.is_empty())
     }
 
+    /// Serialize recording and finalization without holding a SQLite transaction
+    /// over stdin. The OS releases the directory lock even if the pipe is killed.
+    pub fn try_capture_lock(&self) -> Result<Option<fs::File>, String> {
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&self.session_dir)
+            .map_err(|_| "capture_lock_failed")?;
+        match dir.try_lock() {
+            Ok(()) => Ok(Some(dir)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(_)) => Err("capture_lock_failed".into()),
+        }
+    }
+
+    /// Close admission immediately. Only the recorder knows which buffered
+    /// items survive late privacy signals, so leave publication to that owner.
+    pub fn request_capture_stop(&self) -> Result<String, String> {
+        self.with_write_txn(|| {
+            self.db.execute(
+                "UPDATE meta SET status='stopping' WHERE singleton=1 AND status IN ('active','paused')",
+                &[],
+            )?;
+            Ok(self.meta()?.status)
+        })
+    }
+
     pub fn update_status(&self, status: &str) -> Result<(), String> {
         self.db.execute(
             "UPDATE meta SET status=?1 WHERE singleton=1",

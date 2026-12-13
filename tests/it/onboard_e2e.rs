@@ -1,6 +1,9 @@
 //! Full end-to-end synthetic `/onboard` and `session` CLI rehearsal.
 
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::process::{Child, ChildStdout, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::common::{TempHome, run_command, run_interactive_pty};
 use fatfish::onboard::{base64_encode, encode_stripped_png};
@@ -757,6 +760,21 @@ None.
     assert_eq!(code, 0, "{err}");
     let fin: Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(fin["hold_24h"], true);
+    // A delayed second stop must not erase the proposal waiting for the person.
+    let stop = home.run(&["onboard", "stop", "--slug", "hold-test", "--json"], "");
+    assert_eq!(last_json_line(&stop.1)["status"], "ready_for_confirm");
+    let poll = home.run(
+        &[
+            "onboard",
+            "poll",
+            "--slug",
+            "hold-test",
+            "--turns-only",
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(last_json_line(&poll.1)["proposal"], brief_md.trim());
 
     let (code, out) = home.run_in_tty(
         &["onboard", "confirm", "--slug", "hold-test", "--json"],
@@ -1157,4 +1175,140 @@ fn desktop_walkthrough_attaches_without_recording_and_reviews_retained_interacti
     let other_poll = last_json_line(&other_poll.1);
     assert_eq!(other_poll["status"], "waiting_for_person");
     assert!(other_poll["turns"].as_array().unwrap().is_empty());
+}
+
+fn checkout_command(home: &CliHome, id: &str, cmd: &str) -> Value {
+    let args = [
+        "onboard",
+        cmd,
+        "--slug",
+        "checkout",
+        "--session-id",
+        id,
+        "--json",
+    ];
+    last_json_line(&home.run(&args, "").1)
+}
+
+/// A real child in an isolated CLI home. Approve only the synthetic Design app
+/// via the existing PTY fixture so this never invokes the system prompt.
+fn open_desktop_pipe(home: &CliHome) -> (String, Child, BufReader<ChildStdout>) {
+    assert_eq!(home.run(&["init", "--json"], "").0, 0);
+    let (_, out, _) = home.run(&["onboard", "start", "--slug", "checkout", "--json"], "");
+    let start = last_json_line(&out);
+    let id = start["session_uuid"].as_str().unwrap();
+    let (code, out) = home.run_in_tty(
+        &[
+            "session",
+            "start",
+            "--duration",
+            "10m",
+            "--allow-apps",
+            "Design",
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{out}");
+
+    let mut child = home
+        .0
+        .command()
+        .arg("--home")
+        .arg(home.home_dir())
+        .args([
+            "onboard",
+            "record",
+            "--desktop",
+            "--slug",
+            "checkout",
+            "--session-id",
+            id,
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The Mac waits for the grant before it sends its first byte of media.
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut ack = String::new();
+        output.read_line(&mut ack).unwrap();
+        let _ = tx.send((ack, output));
+    });
+    let (ack, output) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(last_json_line(&ack)["session_uuid"], id);
+    (id.to_owned(), child, output)
+}
+
+#[test]
+fn desktop_review_waits_for_privacy_buffer_after_external_stop() {
+    let home = CliHome::new("desktop-drain");
+    let (id, mut child, mut output) = open_desktop_pipe(&home);
+    let run = |cmd| checkout_command(&home, &id, cmd);
+    let mut input = child.stdin.take().unwrap();
+    for msg in [
+        json!({"type":"frame","ts_ms":1000,"app":"Design","png_b64":synthetic_png_b64(1),"force_keep":true,"ocr_text":"Payment options"}),
+        json!({"type":"event","ts_ms":1100,"kind":"click","app":"Design"}),
+        json!({"type":"frame","ts_ms":1200,"app":"Design","png_b64":synthetic_png_b64(2),"force_keep":true,"ocr_text":"Card selected"}),
+        json!({"type":"frame","ts_ms":1800,"app":"Design","png_b64":synthetic_png_b64(3),"force_keep":true,"ocr_text":"Remove this frame"}),
+        json!({"type":"pause"}),
+    ] {
+        writeln!(input, "{msg}").unwrap();
+    }
+    // The paused state proves the messages reached the holdback.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while run("poll")["status"] != "paused" {
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(run("record")["code"], "not_waiting");
+    for _ in 0..2 {
+        assert_eq!(run("stop")["status"], "stopping");
+    }
+    assert_eq!(run("poll")["status"], "stopping");
+    assert_eq!(run("review")["code"], "review_unavailable");
+    assert_eq!(run("finish")["code"], "not_stopped");
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":format!("fatfish://onboard/checkout/{id}")}});
+    let mcp = home.run(&["mcp"], &format!("{req}\n"));
+    assert!(last_json_line(&mcp.1).get("error").is_some(), "{mcp:?}");
+
+    // Late privacy signals still win. A queued resume and late click must lose.
+    for msg in [
+        json!({"type":"taint","ts_ms":1800,"window_ms":100,"reason":"secure_field"}),
+        json!({"type":"resume"}),
+        json!({"type":"event","ts_ms":2000,"kind":"click","app":"Design","window_title":"Too late"}),
+        json!({"type":"stop"}),
+    ] {
+        writeln!(input, "{msg}").unwrap();
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let result = last_json_line(&line);
+    assert_eq!(result["stats"]["paused_drops"], 2);
+    assert_eq!(result["stats"]["taint_events"], 1);
+    let review = run("review");
+    assert_eq!(review["ok"], true);
+    assert_eq!(review["steps"][0]["visible"], "Card selected");
+    assert_eq!(review["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(review["frame_refs"], json!([[1000, 1], [1200, 2]]));
+    assert_eq!(run("poll")["status"], "stopped");
+    assert_eq!(run("record")["code"], "not_waiting");
+}
+
+#[test]
+fn desktop_stop_recovers_after_a_recorder_crash() {
+    let home = CliHome::new("desktop-crash");
+    let (id, mut child, _output) = open_desktop_pipe(&home);
+    let run = |cmd| checkout_command(&home, &id, cmd);
+    assert_eq!(run("stop")["status"], "stopping");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(run("finish")["code"], "not_stopped");
+    assert_eq!(run("stop")["status"], "stopped");
+    assert_eq!(run("review")["ok"], true);
+    assert_eq!(run("record")["code"], "not_waiting");
 }

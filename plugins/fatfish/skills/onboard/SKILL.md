@@ -10,7 +10,7 @@ description: Run a guided `/onboard` task briefing using fatfish's local encrypt
 ## Consent and privacy rules (non-negotiable)
 
 - **Never start or resume capture yourself.** `fatfish onboard start` only creates a `waiting_for_person` session and initial guess; the person starts capture explicitly.
-- **You may stop capture** (`fatfish onboard stop --slug <slug>`) once the walkthrough ends or the person asks to wrap up.
+- **You may stop capture** (`fatfish onboard stop --slug <slug> --session-id <uuid> --json`) once the walkthrough ends or the person asks to wrap up.
 - **Never unilaterally confirm or discard.** `fatfish onboard confirm` and `fatfish onboard discard` require confirmation by the person in an interactive terminal. The Mac app can prepare the command. Present the draft brief and ask the person to confirm.
 - **Never read or modify `agents.key`, `hot.db`, or `journal.db` directly.** Always go through the `fatfish` CLI.
 - **Zero network.** All capture, storage, and session commands stay strictly on this machine.
@@ -33,7 +33,7 @@ Mention the likely task briefly. Invite the person to choose **Share** or **Choo
 
 ## Mode 1: Walkthrough-first (default)
 
-1. Let the person demonstrate without interruption. Wait for them to press **Stop and review** or run `fatfish onboard stop --slug <slug> --session-id <uuid> --json` if asked to stop. If stopped externally, allow the Mac recorder to finish draining before preparing the final brief.
+1. Let the person demonstrate without interruption. Wait for them to press **Stop and review** or run `fatfish onboard stop --slug <slug> --session-id <uuid> --json` if asked to stop. A response of `stopping` means the recorder is still applying privacy checks. Use `fatfish onboard poll --slug <slug> --session-id <uuid> --turns-only --json` and wait for `stopped` before reviewing. If the recorder exited unexpectedly, repeat the same stop command to recover the saved steps.
 2. Start with `fatfish onboard review "<app_link>" --json` or read the stopped link with MCP `get_item(link=...)`. The review samples up to three clicks per scene, quotes nearby narration, and identifies visible text changes with before and after frame references. Read the human turns as well. If a click lacks a matching screen or narration, leave that part unknown. A screen change near a click alone cannot establish cause or intent.
    ```sh
    fatfish onboard scenes --slug <slug> --session-id <uuid> --json
@@ -91,7 +91,7 @@ Use when the person explicitly asks for an interactive back-and-forth (`--mode i
    ```sh
    fatfish onboard say --slug <slug> --session-id <uuid> --role agent "Should we pause automatic window capture while a screen share is active?"
    ```
-3. Once the person confirms you have the full picture, run `stop`, inspect any cited frames, write the draft Task Brief v1 with `brief`, preview with `finish`, and ask the person to confirm.
+3. Once the person confirms you have the full picture, run `stop` and wait for `stopped` as above. Inspect any cited frames, write the draft Task Brief v1 with `brief`, preview with `finish`, and ask the person to confirm.
 
 ## Recalling a committed brief later
 

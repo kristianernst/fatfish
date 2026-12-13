@@ -989,7 +989,7 @@ extension OnboardModel {
                 return
             }
             let terminalStopped = priorSession != nil && priorSession == terminalSession && priorSession != poll.terminalSession
-            if poll.status == "stopped" || poll.status == "ready_for_confirm" || terminalStopped, flow.capture != .stopped, !isBusy {
+            if poll.shouldEndCapture(hasRecorder: recorder != nil) || terminalStopped, flow.capture != .stopped, !isBusy {
                 // Finishing cancels the polling task. Drain the pipe in a separate task.
                 Task { [weak self] in
                     guard let self, self.isActive(generation) else { return }

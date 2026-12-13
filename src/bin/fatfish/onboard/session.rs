@@ -352,9 +352,7 @@ pub(super) fn record(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, 
             }
             DEFAULT_SESSION_DURATION_SECS
         };
-        let terminal_session = recorder
-            .begin_desktop(remaining)
-            .map_err(|e| CmdFail::rejected("not_waiting", e))?;
+        let terminal_session = recorder.begin_desktop(remaining).map_err(CmdFail::store)?;
         if let Err(e) = emit_json(
             &json!({"v":1,"ok":true,"session_uuid":store.session_uuid(),"remaining_secs":remaining,"terminal_session":terminal_session}),
         ) {
@@ -373,7 +371,7 @@ pub(super) fn record(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, 
                     "No active bounded capture session. Start one in a human TTY with `fatfish session start`.",
                 )
             } else {
-                CmdFail::blocked("internal", e)
+                CmdFail::store(e)
             }
         })?;
     if args.json {

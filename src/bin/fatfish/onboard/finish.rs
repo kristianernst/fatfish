@@ -11,7 +11,7 @@ use fatfish::engine::{Engine, Paths};
 use fatfish::onboard::compact::{
     CommitOptions, MAX_BRIEF_BYTES, commit_to_journal, plan_compaction, validate_task_brief_v1,
 };
-use fatfish::onboard::hot::{HOLD_24H_MS, shred_hot_session};
+use fatfish::onboard::hot::{HOLD_24H_MS, HotMeta, HotStore, shred_hot_session};
 use fatfish::onboard::now_wall_ms;
 use fatfish::onboard::segment::segment_and_align;
 use serde_json::json;
@@ -25,11 +25,39 @@ use super::{
 pub(super) fn stop(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
     let store = super::open_store(args, root, key, slug, false)?;
-    let now = now_wall_ms();
-    store
-        .set_stopped(now)
-        .map_err(|e| CmdFail::blocked("internal", e))?;
-    let seg = segment_and_align(&store).map_err(|e| CmdFail::blocked("internal", e))?;
+    let guard = store.try_capture_lock().map_err(CmdFail::store)?;
+    let status = if guard.is_some() {
+        store.meta().map_err(CmdFail::store)?.status
+    } else {
+        store.request_capture_stop().map_err(CmdFail::store)?
+    };
+    if guard.is_none() || matches!(status.as_str(), "ready_for_confirm" | "committed") {
+        let message = match status.as_str() {
+            "stopping" => {
+                "Finishing the recording. Check `onboard poll` for the stopped state before reviewing."
+            }
+            "stopped" | "ready_for_confirm" | "committed" => "Capture has already stopped.",
+            _ => {
+                return Err(CmdFail::blocked(
+                    "busy",
+                    "Walkthrough is busy. Try stop again.",
+                ));
+            }
+        };
+        if args.json {
+            emit_json(&json!({"v":1, "ok":true, "slug":slug, "status":status}))?;
+        } else {
+            say(message)?;
+        }
+        return Ok(0);
+    }
+
+    // No live pipe owns this draft. This also recovers a recorder that exited
+    // without draining, using only the evidence already written to the store.
+    let seg = segment_and_align(&store).map_err(CmdFail::store)?;
+    if status != "stopped" {
+        store.set_stopped(now_wall_ms()).map_err(CmdFail::store)?;
+    }
     if args.json {
         emit_json(&json!({
             "v": 1,
@@ -47,6 +75,28 @@ pub(super) fn stop(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, Cm
         ))?;
     }
     Ok(0)
+}
+
+/// Keep a recorder from claiming a text-only draft during preview or commit.
+fn idle_draft(store: &HotStore) -> Result<(std::fs::File, HotMeta), CmdFail> {
+    let pending = || {
+        CmdFail::rejected(
+            "not_stopped",
+            "Stop the walkthrough and wait for it to finish.",
+        )
+    };
+    let guard = store
+        .try_capture_lock()
+        .map_err(CmdFail::store)?
+        .ok_or_else(pending)?;
+    let meta = store.meta().map_err(CmdFail::store)?;
+    if !matches!(
+        meta.status.as_str(),
+        "waiting_for_person" | "stopped" | "ready_for_confirm"
+    ) {
+        return Err(pending());
+    }
+    Ok((guard, meta))
 }
 
 pub(super) fn brief(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
@@ -102,8 +152,8 @@ pub(super) fn omit(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, Cm
         return Err(CmdFail::usage("Missing --session-id"));
     }
     let store = super::open_store(args, root, key, slug, false)?;
-    let internal = |e| CmdFail::blocked("internal", e);
-    if store.meta().map_err(internal)?.status != "stopped" {
+    let (_guard, meta) = idle_draft(&store)?;
+    if meta.status != "stopped" {
         return Err(CmdFail::rejected(
             "not_stopped",
             "Remove frames before finalizing the walkthrough",
@@ -111,12 +161,12 @@ pub(super) fn omit(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, Cm
     }
     let frame = store
         .frame_by_seq(seq)
-        .map_err(internal)?
+        .map_err(CmdFail::store)?
         .ok_or_else(|| CmdFail::rejected("not_found", "Frame not found"))?;
     store
         .taint_range(frame.ts_ms, frame.ts_ms)
-        .map_err(internal)?;
-    segment_and_align(&store).map_err(internal)?;
+        .map_err(CmdFail::store)?;
+    segment_and_align(&store).map_err(CmdFail::store)?;
     emit_json(&json!({"v":1, "ok":true,"slug":slug, "removed_frame":seq}))?;
     Ok(0)
 }
@@ -163,7 +213,7 @@ pub(super) fn finish(
     let target_frames = parse_keep_frames(args)?;
     let hold_24h = parse_hold_24h(args)?;
     let store = super::open_store(args, root, key, slug, false)?;
-    let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
+    let (_guard, meta) = idle_draft(&store)?;
     let parsed = validate_task_brief_v1(&meta.draft_brief_md)
         .map_err(|e| CmdFail::rejected("invalid_brief", e))?;
     let plan = plan_compaction(&store, target_frames, true)
@@ -210,7 +260,7 @@ pub(super) fn confirm(
     let hold_24h = parse_hold_24h(args)?;
     require_human_confirm("commit", slug)?;
     let store = super::open_store(args, root, key, slug, false)?;
-    let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
+    let (_guard, meta) = idle_draft(&store)?;
     let effective_hold = hold_24h || meta.hold_until_ms.is_some();
     let mut engine = Engine::open(paths, clock, wait).map_err(CmdFail::from_engine)?;
     let receipt = commit_to_journal(

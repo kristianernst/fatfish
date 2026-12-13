@@ -210,7 +210,7 @@ fn is_busy_error(err: &str) -> bool {
 
 pub struct PipeRecorder<'a> {
     store: &'a HotStore,
-    desktop: bool,
+    capture_lock: Option<std::fs::File>,
     terminal_session: Option<String>,
     session_root: Option<PathBuf>,
     session_cache: Option<(Option<SystemTime>, Option<BoundedSessionState>)>,
@@ -235,7 +235,7 @@ impl<'a> PipeRecorder<'a> {
     pub fn new(store: &'a HotStore, holdback_ms: i64) -> Self {
         Self {
             store,
-            desktop: false,
+            capture_lock: None,
             terminal_session: None,
             session_root: None,
             session_cache: None,
@@ -331,16 +331,25 @@ impl<'a> PipeRecorder<'a> {
             return Err("session_not_active".into());
         }
         self.terminal_session = self.load_active_session()?.map(|s| s.session_id);
-        self.store.write_batch(|| {
-            if self.store.meta()?.status != "waiting_for_person" {
-                return Err("not_waiting".into());
-            }
-            self.store.update_status("active")
-        })?;
-        self.desktop = true;
+        self.claim_capture()?;
         self.session_mono_cap
             .get_or_insert((Instant::now(), Duration::from_secs(remaining_secs)));
         Ok(self.terminal_session.clone())
+    }
+
+    fn claim_capture(&mut self) -> Result<(), String> {
+        let store = self.store;
+        self.capture_lock = Some(self.retry_busy(|| {
+            store.write_batch(|| {
+                if store.meta()?.status != "waiting_for_person" {
+                    return Err("not_waiting".into());
+                }
+                let guard = store.try_capture_lock()?.ok_or("capture_busy")?;
+                store.update_status("active")?;
+                Ok(guard)
+            })
+        })?);
+        Ok(())
     }
 
     fn refresh_session_state(&mut self) -> Result<Option<&BoundedSessionState>, String> {
@@ -421,9 +430,9 @@ impl<'a> PipeRecorder<'a> {
     }
 
     pub fn run_stream<R: BufRead>(&mut self, mut reader: R) -> Result<RecordStats, String> {
-        if self.session_root.is_some() && !self.desktop {
-            let _ = self.load_active_session()?;
-            let _ = self.retry_busy(|| self.store.update_status("active"));
+        if self.session_root.is_some() && self.capture_lock.is_none() {
+            self.terminal_session = self.load_active_session()?.map(|s| s.session_id);
+            self.claim_capture()?;
         }
         let mut line = Zeroizing::new(Vec::new());
         let mut fatal_err: Option<String> = None;
@@ -459,39 +468,22 @@ impl<'a> PipeRecorder<'a> {
         line.zeroize();
         self.clear_rolling_utterance();
 
-        if let Some(err) = fatal_err {
-            // Never exit with committable data in hand: best-effort drain & set session status.
+        if fatal_err.is_none() && !self.stats.stopped {
+            fatal_err = self.drain_recording(None).err();
+        }
+        if fatal_err.is_some() {
+            // Save what we can, but do not publish an incomplete review as stopped.
             let remaining = self.holdback.drain_all();
             let _ = self.commit_items(remaining, true);
-            if !self.stats.stopped {
-                let stop_ts = self.last_ts_ms.max(now_wall_ms());
-                if self.retry_busy(|| self.store.set_stopped(stop_ts)).is_err() {
-                    let _ = self.retry_busy(|| self.store.update_status("error"));
-                }
-            }
-            self.stats.keystroke_rejects += self.holdback.keystroke_rejects;
-            self.stats.secret_drops += self.holdback.secret_drops;
-            return Err(err);
+            let _ = self.retry_busy(|| self.store.update_status("error"));
         }
-
-        if !self.stats.stopped {
-            let remaining = self.holdback.drain_all();
-            if let Err(err) = self.commit_items(remaining, true) {
-                let stop_ts = self.last_ts_ms.max(now_wall_ms());
-                if self.retry_busy(|| self.store.set_stopped(stop_ts)).is_err() {
-                    let _ = self.retry_busy(|| self.store.update_status("error"));
-                }
-                self.stats.keystroke_rejects += self.holdback.keystroke_rejects;
-                self.stats.secret_drops += self.holdback.secret_drops;
-                return Err(err);
-            }
-            let stop_ts = self.last_ts_ms.max(now_wall_ms());
-            let _ = self.retry_busy(|| self.store.set_stopped(stop_ts));
-            let _ = segment::segment_and_align(self.store);
-        }
+        self.capture_lock = None;
         self.stats.keystroke_rejects += self.holdback.keystroke_rejects;
         self.stats.secret_drops += self.holdback.secret_drops;
-        Ok(self.stats.clone())
+        match fatal_err {
+            Some(err) => Err(err),
+            None => Ok(self.stats.clone()),
+        }
     }
 
     fn process_line(&mut self, raw: &[u8]) -> Result<bool, String> {
@@ -501,11 +493,11 @@ impl<'a> PipeRecorder<'a> {
         };
         // A stopped walkthrough cannot be restarted by a queued resume. Still accept
         // taints and stop so a late privacy signal can purge the holdback.
-        if self.desktop
+        if self.capture_lock.is_some()
             && !matches!(msg, WireMessage::Taint(_) | WireMessage::Stop { .. })
             && (self.monotonic_cap_expired()
                 || self.load_active_session().is_err()
-                || !self.store.capture_live()?)
+                || !self.retry_busy(|| self.store.capture_live())?)
         {
             self.stats.paused_drops += 1;
             return Ok(false);
@@ -513,7 +505,11 @@ impl<'a> PipeRecorder<'a> {
         match msg {
             WireMessage::Pause {} => self.handle_pause()?,
             WireMessage::Resume {} => self.handle_resume()?,
-            WireMessage::Stop { ts_ms } => return self.handle_stop(ts_ms),
+            WireMessage::Stop { ts_ms } => {
+                self.drain_recording(ts_ms)?;
+                self.stats.stopped = true;
+                return Ok(true);
+            }
             WireMessage::Taint(taint) => self.handle_taint(taint)?,
             WireMessage::Pin { ts_ms, frame_seq } => self.handle_pin(ts_ms, frame_seq)?,
             WireMessage::Frame(frame) => self.handle_frame(*frame)?,
@@ -535,10 +531,10 @@ impl<'a> PipeRecorder<'a> {
 
     fn set_capture_status(&mut self, status: &str) -> Result<(), String> {
         let store = self.store;
-        let desktop = self.desktop;
+        let claimed = self.capture_lock.is_some();
         self.retry_busy(|| {
             store.write_batch(|| {
-                if desktop && !store.capture_live()? {
+                if claimed && !store.capture_live()? {
                     return Ok(());
                 }
                 store.update_status(status)
@@ -546,14 +542,12 @@ impl<'a> PipeRecorder<'a> {
         })
     }
 
-    fn handle_stop(&mut self, ts_ms: Option<i64>) -> Result<bool, String> {
+    fn drain_recording(&mut self, ts_ms: Option<i64>) -> Result<(), String> {
         let remaining = self.holdback.drain_all();
         self.commit_items(remaining, true)?;
         let stop_ts = ts_ms.unwrap_or_else(|| self.last_ts_ms.max(now_wall_ms()));
-        self.retry_busy(|| self.store.set_stopped(stop_ts))?;
-        let _ = segment::segment_and_align(self.store);
-        self.stats.stopped = true;
-        Ok(true)
+        self.retry_busy(|| segment::segment_and_align(self.store))?;
+        self.retry_busy(|| self.store.set_stopped(stop_ts))
     }
 
     fn handle_taint(&mut self, taint: TaintMsg) -> Result<(), String> {

@@ -46,6 +46,25 @@ pub(super) struct CmdFail {
 }
 
 impl CmdFail {
+    fn store(error: String) -> Self {
+        // The Mac treats not_found as a draft that was discarded in a terminal.
+        // A busy or unreadable database must never dismiss the person's draft.
+        match error.as_str() {
+            "sqlite_query_5" | "sqlite_query_6" | "capture_busy" => {
+                Self::blocked("busy", "Walkthrough is busy. Try again.")
+            }
+            "private_dir_missing"
+            | "private_file_missing"
+            | "session_not_found"
+            | "invalid_session_uuid" => Self::rejected("not_found", error),
+            "not_waiting" => Self::rejected(
+                "not_waiting",
+                "This walkthrough has already started or ended",
+            ),
+            _ => Self::blocked("internal", error),
+        }
+    }
+
     pub(super) fn usage(msg: impl Into<String>) -> Self {
         Self {
             exit: 64,
@@ -236,6 +255,7 @@ fn emit_fail(fail: CmdFail, json_out: bool) -> u8 {
             "v": 1,
             "ok": false,
             "code": fail.code,
+            "retryable": fail.code == "busy",
             "error": fail.message,
         });
         let _ = writeln!(io::stdout().lock(), "{line}");
@@ -376,9 +396,8 @@ fn open_store(
 ) -> Result<fatfish::onboard::hot::HotStore, CmdFail> {
     use fatfish::onboard::hot::HotStore;
     if let Some(id) = args.one("--session-id") {
-        let store = HotStore::open(root, key, id, readonly)
-            .map_err(|e| CmdFail::rejected("not_found", e))?;
-        let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
+        let store = HotStore::open(root, key, id, readonly).map_err(CmdFail::store)?;
+        let meta = store.meta().map_err(CmdFail::store)?;
         if meta.slug != slug || meta.session_uuid != id || meta.expired_at(now_wall_ms()) {
             return Err(CmdFail::rejected(
                 "not_found",
@@ -387,8 +406,7 @@ fn open_store(
         }
         Ok(store)
     } else {
-        HotStore::find_by_slug(root, key, slug, readonly)
-            .map_err(|e| CmdFail::rejected("not_found", e))
+        HotStore::find_by_slug(root, key, slug, readonly).map_err(CmdFail::store)
     }
 }
 

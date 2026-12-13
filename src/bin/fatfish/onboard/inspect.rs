@@ -113,15 +113,13 @@ pub(super) fn poll(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, Cm
         None => 0,
     };
     let store = super::open_store(args, root, key, slug, true)?;
-    let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
+    let meta = store.meta().map_err(CmdFail::store)?;
     if args.has("--turns-only") {
         let terminal_session = fatfish::onboard::session::status_session(root, None)
             .ok()
             .filter(|s| s.active && !s.paused)
             .and_then(|s| s.session_id);
-        let turns = store
-            .turns(after_seq)
-            .map_err(|e| CmdFail::blocked("internal", e))?;
+        let turns = store.turns(after_seq).map_err(CmdFail::store)?;
         let cursor = turns.last().map_or(after_seq, |turn| turn.seq);
         emit_json(
             &json!({"v":1, "ok":true, "session_uuid":meta.session_uuid, "slug":slug,
