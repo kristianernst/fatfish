@@ -115,6 +115,53 @@ pub fn contains_secret_anywhere(texts: &[&str]) -> bool {
     texts.iter().any(|text| looks_secret(text))
 }
 
+/// Interview text and screen text can wrap in the middle of a credential. Scan
+/// from every word boundary: joining the *whole* string can glue a preceding
+/// label onto the prefix and hide it from the boundary-aware secret detector.
+pub fn contains_sensitive_text(text: &str) -> bool {
+    if text.contains('\0') || looks_secret(text) {
+        return true;
+    }
+    if !text.contains(char::is_whitespace) {
+        return false;
+    }
+    if text.contains('\n') {
+        let mut start = 0;
+        loop {
+            let end = text.floor_char_boundary(
+                (start + crate::appshot::ocr::MAX_OCR_WIRE_TEXT_BYTES).min(text.len()),
+            );
+            if crate::appshot::ocr::scan_text_for_secrets(&text[start..end]).is_err() {
+                return true;
+            }
+            if end == text.len() {
+                break;
+            }
+            start = text.floor_char_boundary(end - 1024);
+        }
+    }
+    contains_split_token(text, 6)
+}
+
+fn contains_split_token(text: &str, max_words: usize) -> bool {
+    let mut words = text.split_whitespace();
+    let mut joined = Zeroizing::new(String::new());
+    while let Some(first) = words.next() {
+        joined.clear();
+        joined.push_str(first);
+        if first.eq_ignore_ascii_case("bearer") || first.eq_ignore_ascii_case("basic") {
+            joined.push(' ');
+        }
+        for piece in words.clone().take(max_words.saturating_sub(1)) {
+            joined.push_str(piece);
+            if looks_secret(&joined) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn now_wall_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

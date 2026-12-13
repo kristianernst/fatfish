@@ -47,8 +47,7 @@ pub(super) struct CmdFail {
 
 impl CmdFail {
     fn store(error: String) -> Self {
-        // The Mac treats not_found as a draft that was discarded in a terminal.
-        // A busy or unreadable database must never dismiss the person's draft.
+        // A busy or unreadable database is distinct from a draft that no longer exists.
         match error.as_str() {
             "sqlite_query_5" | "sqlite_query_6" | "capture_busy" => {
                 Self::blocked("busy", "Walkthrough is busy. Try again.")
@@ -116,6 +115,10 @@ const VALUE_FLAGS: &[&str] = &[
     "--wait",
     "--slug",
     "--session-id",
+    "--expect-sha256",
+    "--answer-id",
+    "--reply-to",
+    "--section",
     "--mode",
     "--hold",
     "--repo",
@@ -196,6 +199,8 @@ impl SubArgs {
                             | "--with-images"
                             | "--desktop"
                             | "--turns-only"
+                            | "--if-waiting"
+                            | "--remove"
                     ) {
                         out.options.push((flag.to_owned(), None));
                     } else {
@@ -206,6 +211,12 @@ impl SubArgs {
                 word if out.subcommand.is_none() => out.subcommand = Some(word.to_owned()),
                 word => out.positionals.push(word.to_owned()),
             }
+        }
+        if out.has("--remove") && out.subcommand.as_deref() != Some("answer") {
+            return Err(CmdFail::usage("--remove requires onboard answer"));
+        }
+        if out.has("--if-waiting") && out.subcommand.as_deref() != Some("stop") {
+            return Err(CmdFail::usage("--if-waiting requires onboard stop"));
         }
         if out.subcommand.as_deref() == Some("review") && !out.positionals.is_empty() {
             if out.positionals.len() != 1 || out.has("--slug") || out.has("--session-id") {
@@ -322,26 +333,44 @@ pub(super) fn require_human_tty(action: &str) -> Result<(), CmdFail> {
     }
 }
 
-pub(super) fn require_human_confirm(action: &str, slug: &str) -> Result<(), CmdFail> {
+pub(super) fn require_human_confirm(
+    action: &str,
+    slug: &str,
+    preview: &str,
+) -> Result<(), CmdFail> {
     require_human_tty("Confirmation")?;
     let mut prompt_line = Zeroizing::new(String::new());
+    let prompt = |out: &mut dyn Write| {
+        write!(
+            out,
+            "{preview}Confirm {action} for onboard:{slug}? [yes/no]: "
+        )
+        .and_then(|_| out.flush())
+        .map_err(|_| {
+            CmdFail::rejected(
+                "confirmation_aborted",
+                "Could not display the confirmation.",
+            )
+        })
+    };
     let read_res = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
     {
         Ok(mut tty) => {
-            let _ = write!(tty, "Confirm {action} for onboard:{slug}? [yes/no]: ");
-            let _ = tty.flush();
+            prompt(&mut tty)?;
             BufReader::new(tty).read_line(&mut prompt_line)
         }
-        Err(_) => {
-            let _ = write!(
-                io::stderr().lock(),
-                "Confirm {action} for onboard:{slug}? [yes/no]: "
-            );
-            let _ = io::stderr().lock().flush();
+        Err(_) if io::stderr().is_terminal() => {
+            prompt(&mut io::stderr().lock())?;
             BufReader::new(io::stdin().lock()).read_line(&mut prompt_line)
+        }
+        Err(_) => {
+            return Err(CmdFail::rejected(
+                "tty_required",
+                "Confirmation needs a visible terminal.",
+            ));
         }
     };
     if read_res.is_err() {
@@ -423,9 +452,12 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
     }
 
     let key = read_agents_key(paths)?;
-    // Bound UI polling checks the one requested draft in open_store. Avoid opening
-    // and decrypting every other draft on every interview tick.
-    if sub != "poll" || !args.has("--turns-only") || args.one("--session-id").is_none() {
+    // Bound UI reads check expiry in open_store. Do not open and decrypt every
+    // other draft for each interview tick, answer or frame comparison.
+    if args.one("--session-id").is_none()
+        || !(matches!(sub, "preview" | "answer" | "review")
+            || sub == "poll" && args.has("--turns-only"))
+    {
         let _ = sweep_expired_sessions(&root, &key, now_wall_ms());
     }
 
@@ -433,8 +465,10 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
         "start" => session::start(args, paths, &root, &key, clock, wait),
         "attach" => session::attach(args, &root, &key),
         "review" => inspect::review(args, &root, &key),
+        "preview" => inspect::preview(args, &root, &key),
+        "answer" => inspect::answer(args, &root, &key),
         "record" => session::record(args, &root, &key),
-        "poll" => inspect::poll(args, &root, &key),
+        "poll" => inspect::poll(args, &root, &key, paths, clock, wait),
         "say" => inspect::say_turn(args, &root, &key),
         "stop" => finish::stop(args, &root, &key),
         "scenes" => inspect::scenes(args, &root, &key),

@@ -4,8 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::contains_secret_anywhere;
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParsedBrief {
     pub raw_markdown: String,
@@ -26,7 +24,7 @@ pub fn validate_task_brief_v1(markdown: &str) -> Result<ParsedBrief, String> {
     if trimmed.len() > MAX_BRIEF_BYTES {
         return Err("brief_too_large".into());
     }
-    if contains_secret_anywhere(&[trimmed]) {
+    if super::contains_sensitive_text(trimmed) {
         return Err("secret_detected".into());
     }
 
@@ -95,7 +93,7 @@ fn parse_section_heading(line: &str) -> Option<String> {
     let normalized = stripped.trim_end_matches(':').trim().to_ascii_lowercase();
     match normalized.as_str() {
         "goal" | "why" | "decisions" | "constraints" | "do not touch" | "open questions"
-        | "anchors" => Some(normalized),
+        | "walkthrough notes" | "anchors" => Some(normalized),
         s if s.starts_with("constraints") || s.starts_with("do not touch") => {
             Some("constraints".to_owned())
         }

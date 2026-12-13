@@ -9,9 +9,11 @@ use std::time::Duration;
 use fatfish::clock::MonotonicClock;
 use fatfish::engine::{Paths, Reader, Reads};
 use fatfish::onboard::compact::{MAX_BRIEF_BYTES, extract_ocr_text, show_committed_session};
-use fatfish::onboard::hot::{HotFrameRow, VIEW_TTL_SECS, export_view_png, sweep_stale_views};
+use fatfish::onboard::contains_secret_anywhere;
+use fatfish::onboard::hot::{
+    Answer, HotFrameRow, HotWordRow, Question, VIEW_TTL_SECS, export_view_png, sweep_stale_views,
+};
 use fatfish::onboard::segment::{group_utterances, segment_and_align};
-use fatfish::onboard::{contains_secret_anywhere, now_wall_ms};
 use serde::Serialize;
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -104,7 +106,14 @@ pub(super) fn show(
     Ok(0)
 }
 
-pub(super) fn poll(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
+pub(super) fn poll(
+    args: &SubArgs,
+    root: &Path,
+    key: &[u8; 32],
+    paths: &Paths,
+    clock: Rc<MonotonicClock>,
+    wait: Duration,
+) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
     let after_seq: i64 = match args.one("--after-seq") {
         Some(v) => v
@@ -112,25 +121,43 @@ pub(super) fn poll(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, Cm
             .map_err(|_| CmdFail::usage("--after-seq must be an integer"))?,
         None => 0,
     };
-    let store = super::open_store(args, root, key, slug, true)?;
-    let meta = store.meta().map_err(CmdFail::store)?;
+    let store = match super::open_store(args, root, key, slug, true) {
+        Ok(store) => store,
+        Err(error) if error.code == "not_found" && args.has("--turns-only") => {
+            if let Some(id) = args.one("--session-id")
+                && fatfish::onboard::validate_session_uuid(id).is_ok()
+                && let Ok(reader) = Reader::open(paths, clock, wait)
+                && fatfish::onboard::compact::was_committed(reader.journal(), slug, id)
+                    .unwrap_or(false)
+            {
+                emit_json(&json!({"v":1, "ok":true, "session_uuid":id, "slug":slug,
+                    "status":"committed","cursor":after_seq,"turns":[]}))?;
+                return Ok(0);
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     if args.has("--turns-only") {
         let terminal_session = fatfish::onboard::session::status_session(root, None)
             .ok()
             .filter(|s| s.active && !s.paused)
             .and_then(|s| s.session_id);
-        let turns = store.turns(after_seq).map_err(CmdFail::store)?;
-        let cursor = turns.last().map_or(after_seq, |turn| turn.seq);
+        let (meta, turns, cursor) = store.poll_turns(after_seq).map_err(CmdFail::store)?;
         emit_json(
             &json!({"v":1, "ok":true, "session_uuid":meta.session_uuid, "slug":slug,
             "status":meta.status,"cursor":cursor,"turns":turns,"terminal_session":terminal_session,
-            "proposal": (meta.status == "ready_for_confirm").then_some(meta.draft_brief_md)}),
+            "proposal": (meta.status == "ready_for_confirm" && !fatfish::onboard::contains_sensitive_text(&meta.draft_brief_md)).then_some(meta.draft_brief_md)}),
         )?;
         return Ok(0);
     }
-    let (frames, events, words, turns, latest_seq) = store
-        .poll_since(after_seq)
+    let (meta, (mut frames, mut events, words, turns, latest_seq)) = store
+        .poll_with_meta(after_seq)
         .map_err(|e| CmdFail::blocked("internal", e))?;
+    // The cursor covers every raw row, including guesses superseded in this batch.
+    frames.retain(HotFrameRow::shareable);
+    events.retain(|e| e.shareable());
+    let words = HotWordRow::for_review(&words);
     if args.json {
         emit_json(&json!({
             "v": 1,
@@ -159,32 +186,42 @@ pub(super) fn poll(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, Cm
     Ok(0)
 }
 
+/// Prefer stdin so interview text does not enter process arguments or shell history.
+fn message_input(args: &SubArgs) -> Result<Zeroizing<String>, CmdFail> {
+    let mut buf = Zeroizing::new(String::new());
+    if args.has("--stdin") {
+        if args.has("--text") || !args.positionals.is_empty() {
+            return Err(CmdFail::usage("Use --stdin alone for message text"));
+        }
+        io::stdin()
+            .take((MAX_BRIEF_BYTES + 1) as u64)
+            .read_to_string(&mut buf)
+            .map_err(|_| CmdFail::usage("Unreadable message"))?;
+    } else {
+        *buf = args
+            .one("--text")
+            .map(str::to_owned)
+            .unwrap_or_else(|| args.positionals.join(" "));
+    }
+    if buf.len() > MAX_BRIEF_BYTES {
+        return Err(CmdFail::rejected(
+            "too_large",
+            "Message exceeds maximum size",
+        ));
+    }
+    if buf.contains('\0') {
+        return Err(CmdFail::usage("Message contains a null character"));
+    }
+    Ok(buf)
+}
+
 pub(super) fn say_turn(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
     let role = args.one("--role").unwrap_or("agent");
     if !matches!(role, "agent" | "human") {
         return Err(CmdFail::usage("--role must be agent or human"));
     }
-    let text_buf = if args.has("--stdin") {
-        let mut buf = Zeroizing::new(String::new());
-        io::stdin()
-            .take((MAX_BRIEF_BYTES + 1) as u64)
-            .read_to_string(&mut buf)
-            .map_err(|_| CmdFail::blocked("internal", "failed to read turn from stdin"))?;
-        if buf.len() > MAX_BRIEF_BYTES {
-            return Err(CmdFail::rejected(
-                "too_large",
-                "Message exceeds maximum size",
-            ));
-        }
-        buf
-    } else {
-        Zeroizing::new(
-            args.one("--text")
-                .map(str::to_owned)
-                .unwrap_or_else(|| args.positionals.join(" ")),
-        )
-    };
+    let text_buf = message_input(args)?;
     let text = text_buf.trim();
     if text.is_empty() {
         return Err(CmdFail::usage(
@@ -198,9 +235,22 @@ pub(super) fn say_turn(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8
         ));
     }
     let store = super::open_store(args, root, key, slug, false)?;
-    let seq = store
-        .insert_turn(now_wall_ms(), role, text)
-        .map_err(|e| CmdFail::blocked("internal", e))?;
+    let seq = if args.has("--section") || args.has("--frame") {
+        if role != "agent" || !args.has("--session-id") || !args.has("--section") {
+            return Err(CmdFail::usage(
+                "Ask about a step with --role agent --session-id UUID --section SECTION [--frame SEQ]",
+            ));
+        }
+        let question = Question {
+            section: args.one("--section").unwrap_or_default().into(),
+            frame_seq: positive_number(args, "--frame")?,
+        };
+        store
+            .ask_question(&question, text)
+            .map_err(interview_error)?
+    } else {
+        store.say(role, text).map_err(interview_error)?
+    };
     if args.json {
         emit_json(&json!({ "v": 1, "ok": true, "seq": seq, "role": role }))?;
     } else {
@@ -220,6 +270,7 @@ pub(super) fn scenes(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, 
             .map_err(|e| CmdFail::blocked("internal", e))?
             .scenes;
     }
+    scenes.retain(|s| s.shareable());
     if args.json {
         emit_json(&json!({ "v": 1, "ok": true, "slug": slug, "scenes": scenes }))?;
     } else if scenes.is_empty() {
@@ -254,19 +305,19 @@ pub(super) fn scene(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
     let scene = store
         .scene_by_id(n)
         .map_err(|e| CmdFail::blocked("internal", e))?
+        .filter(|s| s.shareable())
         .ok_or_else(|| CmdFail::rejected("not_found", format!("Scene {n} not found")))?;
-    let frames = store
+    let mut frames = store
         .frames(Some(n), 0)
         .map_err(|e| CmdFail::blocked("internal", e))?;
+    frames.retain(HotFrameRow::shareable);
     let events: Vec<_> = store
         .events(0)
         .map_err(|e| CmdFail::blocked("internal", e))?
         .into_iter()
-        .filter(|e| e.ts_ms >= scene.start_ms && e.ts_ms <= scene.end_ms)
+        .filter(|e| e.ts_ms >= scene.start_ms && e.ts_ms <= scene.end_ms && e.shareable())
         .collect();
-    let words: Vec<_> = store
-        .transcript_words(0)
-        .map_err(|e| CmdFail::blocked("internal", e))?
+    let words: Vec<_> = HotWordRow::for_review(&store.transcript_words(0).map_err(CmdFail::store)?)
         .into_iter()
         .filter(|w| w.start_ms >= scene.start_ms && w.start_ms <= scene.end_ms)
         .collect();
@@ -320,9 +371,10 @@ pub(super) fn frames(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, 
     let slug = require_slug(args)?;
     let scene_id = optional_scene(args)?;
     let store = super::open_store(args, root, key, slug, true)?;
-    let frames = store
+    let mut frames = store
         .frames(scene_id, 0)
         .map_err(|e| CmdFail::blocked("internal", e))?;
+    frames.retain(HotFrameRow::shareable);
     if args.json {
         let frames_json: Vec<FrameInspectView<'_>> =
             frames.iter().map(FrameInspectView::from_row).collect();
@@ -361,9 +413,17 @@ pub(super) fn frame(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
     let crop = args.has("--crop");
     let export = args.has("--export");
     let store = super::open_store(args, root, key, slug, false)?;
+    // Export writes a plaintext file. Serialize it with omission and teardown
+    // to prevent an old read recreating an already removed picture.
+    let _guard = if export {
+        Some(super::finish::idle_draft(&store)?.0)
+    } else {
+        None
+    };
     let frame = store
         .frame_by_seq(seq)
         .map_err(|e| CmdFail::blocked("internal", e))?
+        .filter(HotFrameRow::shareable)
         .ok_or_else(|| CmdFail::rejected("not_found", format!("Frame {seq} not found")))?;
     // Reading/exporting a frame marks it agent-cited for 100% compaction survival.
     store
@@ -420,9 +480,7 @@ pub(super) fn transcript(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<
     let slug = require_slug(args)?;
     let scene_id = optional_scene(args)?;
     let store = super::open_store(args, root, key, slug, true)?;
-    let mut words = store
-        .transcript_words(0)
-        .map_err(|e| CmdFail::blocked("internal", e))?;
+    let mut words = HotWordRow::for_review(&store.transcript_words(0).map_err(CmdFail::store)?);
     if let Some(sid) = scene_id {
         let scene = store
             .scene_by_id(sid)
@@ -471,10 +529,7 @@ pub(super) fn note(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, Cm
         .ok_or_else(|| {
             CmdFail::usage("Usage: fatfish onboard note --slug <slug> --scene <N> \"<text>\"")
         })?;
-    let text = args
-        .one("--text")
-        .map(str::to_owned)
-        .unwrap_or_else(|| args.positionals.join(" "));
+    let text = message_input(args)?;
     let text = text.trim();
     if text.is_empty() {
         return Err(CmdFail::usage("Note text cannot be empty"));
@@ -487,8 +542,8 @@ pub(super) fn note(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, Cm
     }
     let store = super::open_store(args, root, key, slug, false)?;
     let id = store
-        .insert_note(scene_id, now_wall_ms(), text)
-        .map_err(|e| CmdFail::blocked("internal", e))?;
+        .save_scene_note(scene_id, text)
+        .map_err(interview_error)?;
     if args.json {
         emit_json(&json!({ "v": 1, "ok": true, "id": id, "scene_id": scene_id }))?;
     } else {
@@ -524,10 +579,147 @@ pub(super) fn review(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, 
     if args.json {
         emit_json(
             &json!({"v":1, "ok":true, "session_uuid":store.session_uuid(), "slug":slug,
+            "status":review.status, "pinned_frames":review.pinned_frames, "summary":review.summary(),
+            "proposal":review.proposal,
             "steps":review.steps, "turns":review.turns, "frame_refs":review.frames}),
         )?;
     } else {
         say(&review.markdown())?;
+    }
+    Ok(0)
+}
+
+/// Bounded, read-only transport to the local Mac app. The separate `frame`
+/// command cites a frame and can export it. A preview must do neither.
+pub(super) fn preview(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
+    let slug = require_slug(args)?;
+    if !args.json
+        || args.one("--session-id").is_none()
+        || args.has("--export")
+        || args.has("--crop")
+    {
+        return Err(CmdFail::usage(
+            "Use preview with --session-id, --frame and --json",
+        ));
+    }
+    let seq = args
+        .one("--frame")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|s| *s > 0)
+        .ok_or_else(|| CmdFail::usage("Missing --frame"))?;
+    let store = super::open_store(args, root, key, slug, true)?;
+    let (frame, png) = store.preview_frame(seq).map_err(|e| match e.as_str() {
+        "review_unavailable" => CmdFail::rejected(
+            "review_unavailable",
+            "Stop the walkthrough to preview frames.",
+        ),
+        "frame_unavailable" => CmdFail::rejected("not_found", "Frame unavailable."),
+        _ => CmdFail::store(e),
+    })?;
+    if png.len() > fatfish::onboard::MAX_PNG_BYTES {
+        return Err(CmdFail::rejected(
+            "too_large",
+            "Image exceeds the preview limit.",
+        ));
+    }
+    #[derive(Serialize)]
+    struct Preview<'a> {
+        v: u8,
+        ok: bool,
+        session_uuid: &'a str,
+        seq: i64,
+        ts_ms: i64,
+        png: &'a str,
+    }
+    // Serialize directly to the pipe without a second base64 image in a Value.
+    let encoded = Zeroizing::new(fatfish::onboard::base64_encode(&png));
+    let out = Preview {
+        v: 1,
+        ok: true,
+        session_uuid: store.session_uuid(),
+        seq,
+        ts_ms: frame.ts_ms,
+        png: &encoded,
+    };
+    let mut pipe = io::stdout().lock();
+    use std::io::Write;
+    serde_json::to_writer(&mut pipe, &out)
+        .map_err(|_| CmdFail::blocked("internal", "Preview write failed"))?;
+    writeln!(pipe).map_err(|_| CmdFail::blocked("internal", "Preview write failed"))?;
+    Ok(0)
+}
+
+fn positive_number(args: &SubArgs, name: &str) -> Result<Option<i64>, CmdFail> {
+    args.one(name)
+        .map(|s| {
+            s.parse::<i64>()
+                .ok()
+                .filter(|v| *v > 0)
+                .ok_or_else(|| CmdFail::usage(format!("{name} needs a positive integer")))
+        })
+        .transpose()
+}
+
+fn interview_error(error: String) -> CmdFail {
+    match error.as_str() {
+        "secret_detected" => CmdFail::rejected("secret_detected", "Message looks like a secret."),
+        "invalid_answer_id" | "invalid_section" | "invalid_answer" => {
+            CmdFail::usage("Invalid interview message or section.")
+        }
+        "frame_unavailable" => {
+            CmdFail::rejected("frame_unavailable", "That frame is no longer available.")
+        }
+        "question_unavailable" => CmdFail::rejected(
+            "question_unavailable",
+            "That question is no longer available.",
+        ),
+        "draft_closed" => CmdFail::rejected("draft_closed", "This walkthrough has ended."),
+        _ => CmdFail::store(error),
+    }
+}
+
+pub(super) fn answer(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
+    let slug = require_slug(args)?;
+    let usage = || {
+        CmdFail::usage(
+            "Use answer --slug S --session-id UUID --answer-id UUID (--section SECTION --stdin [--frame SEQ] [--reply-to SEQ] | --remove)",
+        )
+    };
+    if args.one("--session-id").is_none()
+        || !args.positionals.is_empty()
+        || args.has("--text")
+        || args.has("--stdin") == args.has("--remove")
+    {
+        return Err(usage());
+    }
+    let answer = Answer {
+        id: args.one("--answer-id").ok_or_else(usage)?.into(),
+        section: args.one("--section").unwrap_or_default().into(),
+        frame_seq: positive_number(args, "--frame")?,
+        reply_to: positive_number(args, "--reply-to")?,
+    };
+    let input = if args.has("--remove") {
+        if args.has("--section") || answer.frame_seq.is_some() || answer.reply_to.is_some() {
+            return Err(usage());
+        }
+        None
+    } else {
+        Some(message_input(args)?)
+    };
+    let store = super::open_store(args, root, key, slug, false)?;
+    let seq = store
+        .save_answer(&answer, input.as_ref().map(|text| text.as_str()))
+        .map_err(interview_error)?;
+    if args.json {
+        emit_json(
+            &json!({"v":1,"ok":true,"session_uuid":store.session_uuid(),"answer_id":answer.id,"seq":seq}),
+        )?;
+    } else {
+        say(if seq.is_some() {
+            "Answer saved."
+        } else {
+            "Answer removed."
+        })?;
     }
     Ok(0)
 }

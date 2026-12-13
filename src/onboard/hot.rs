@@ -27,6 +27,9 @@ use crate::engine::Paths;
 use crate::storage::host::fill_random;
 use crate::storage::{Cell, Connection, Param, VerifiedCipher};
 
+mod answers;
+pub use answers::{Answer, Question};
+
 const FRAME_COLS: &str = "seq,ts_ms,trigger,app,bundle,window_title,url,cursor_x,cursor_y,\
     dirty_rect_json,width,height,png_len,has_crop,ax_diff,tainted,user_pinned,agent_cited,\
     deictic_score,scene_id";
@@ -129,6 +132,7 @@ const HOT_SCHEMA: &[&str] = &[
         role TEXT NOT NULL,
         text TEXT NOT NULL
     ) STRICT",
+    answers::CONTEXT_SCHEMA,
     "CREATE INDEX hot_frames_by_ts ON hot_frames(ts_ms)",
     "CREATE INDEX hot_frames_by_scene ON hot_frames(scene_id, seq)",
     "CREATE INDEX hot_frames_by_poll ON hot_frames(poll_seq)",
@@ -309,6 +313,10 @@ pub struct HotTurnRow {
     pub ts_ms: i64,
     pub role: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Answer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<Question>,
 }
 
 pub type PollDelta = (
@@ -532,6 +540,9 @@ impl HotStore {
             migrate_v1_to_v2(&db)?;
             v1_schema = false;
         }
+        if !readonly && !answers::has_context(&db)? {
+            db.execute(answers::CONTEXT_SCHEMA, &[])?;
+        }
         drop(dek);
 
         Ok(Self {
@@ -688,7 +699,9 @@ impl HotStore {
 
     pub fn set_draft_brief(&self, brief_md: &str) -> Result<(), String> {
         self.db.execute(
-            "UPDATE meta SET draft_brief_md=?1 WHERE singleton=1",
+            "UPDATE meta SET draft_brief_md=?1, status=CASE
+             WHEN status='ready_for_confirm' AND draft_brief_md<>?1 THEN 'stopped'
+             ELSE status END WHERE singleton=1",
             &[Param::Text(brief_md)],
         )
     }
@@ -724,7 +737,10 @@ impl HotStore {
         }
     }
 
-    fn with_read_txn<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    pub(crate) fn with_read_txn<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
         if !self.db.is_autocommit() {
             return f();
         }
@@ -770,6 +786,14 @@ impl HotStore {
     pub fn insert_frame(&self, frame: &HotFrameInsert<'_>) -> Result<i64, String> {
         self.with_write_txn(|| {
             let poll_seq = self.next_poll_seq()?;
+            // The ring can promote a picture before Vision finishes processing
+            // that very same sample. Once flushed it may already be pinned or
+            // cited. Preserve that identity and publish a new delta for the OCR.
+            if frame.trigger == "before_click"
+                && let Some(seq) = self.enrich_pre_click(frame, poll_seq)?
+            {
+                return Ok(seq);
+            }
             let dhash = frame.signature.dhash_to_bytes();
             let cx = frame
                 .cursor_x
@@ -808,6 +832,44 @@ impl HotStore {
             )?;
             Ok(seq)
         })
+    }
+
+    fn enrich_pre_click(
+        &self,
+        frame: &HotFrameInsert<'_>,
+        poll_seq: i64,
+    ) -> Result<Option<i64>, String> {
+        let rows = self.db.query(
+            "SELECT seq FROM hot_frames WHERE ts_ms=?1 AND trigger='before_click'
+             AND tainted=0 AND app=?2 AND bundle=?3 AND window_title=?4 AND url=?5
+             AND png_len=?6 AND ax_diff='' LIMIT 2",
+            &[
+                Param::Integer(frame.ts_ms),
+                Param::Text(frame.app),
+                Param::Text(frame.bundle),
+                Param::Text(frame.window_title),
+                Param::Text(frame.url),
+                Param::Integer(frame.png_bytes.len() as i64),
+            ],
+        )?;
+        // Avoid binding a full PNG to a statement on the ordinary capture path.
+        let [row] = rows.as_slice() else {
+            return Ok(None);
+        };
+        let seq = cell_int(&row[0])?;
+        let identical = self.db.scalar(
+            "SELECT count(*) FROM hot_frame_px WHERE seq=?1 AND png_bytes=?2",
+            &[Param::Integer(seq), Param::Blob(frame.png_bytes)],
+        )?;
+        if identical != Cell::Integer(1) {
+            return Ok(None);
+        }
+        self.db.execute(
+            "UPDATE hot_frames SET ax_diff=?1, user_pinned=max(user_pinned,?2), poll_seq=?3 WHERE seq=?4",
+            &[Param::Text(frame.ax_diff), Param::Integer(i64::from(frame.user_pinned)),
+                Param::Integer(poll_seq), Param::Integer(seq)],
+        )?;
+        Ok(Some(seq))
     }
 
     pub fn insert_event(&self, ev: &HotEventInsert<'_>) -> Result<i64, String> {
@@ -893,15 +955,66 @@ impl HotStore {
         })
     }
 
+    /// Live pictures have no sequence until the holdback writes them to disk.
+    pub(super) fn omit_pictures_at(&self, ts_ms: i64) -> Result<(), String> {
+        let (seqs, _) = self.page_by_key(0, |after| self.db.query(
+            "SELECT seq FROM hot_frames WHERE ts_ms=?1 AND tainted=0 AND seq>?2 ORDER BY seq LIMIT 500",
+            &[Param::Integer(ts_ms), Param::Integer(after)],
+        ), |row| {
+            let seq = cell_int(&row[0])?;
+            Ok((seq,seq))
+        })?;
+        for seq in seqs {
+            self.omit_frame(seq)?;
+        }
+        Ok(())
+    }
+
+    /// Omit just the selected picture, even when another frame, a click or
+    /// narration shares the timestamp. Privacy taints remain interval-wide.
+    pub fn omit_frame(&self, seq: i64) -> Result<bool, String> {
+        let removed = self.with_write_txn(|| {
+            if self.frame_by_seq(seq)?.is_none() {
+                return Ok(false);
+            }
+            self.db.execute(
+                "DELETE FROM hot_frame_px WHERE seq=?1",
+                &[Param::Integer(seq)],
+            )?;
+            self.db.execute(
+                "DELETE FROM hot_frames WHERE seq=?1",
+                &[Param::Integer(seq)],
+            )?;
+            self.db.execute("DELETE FROM hot_scenes", &[])?;
+            self.invalidate_proposal()?;
+            Ok(true)
+        })?;
+        if removed {
+            let _ = self.checkpoint();
+            if let Some(dir) = self.private_views() {
+                remove_frame_views(&dir, seq);
+            }
+        }
+        Ok(removed)
+    }
+
+    // Match the checks made by export_view_png. In particular, never follow a
+    // replacement "views" symlink when retiring previously exported pictures.
+    fn private_views(&self) -> Option<PathBuf> {
+        let root = self.session_dir.parent()?;
+        let views = root.join("views");
+        let dir = views.join(&self.session_uuid);
+        for path in [root, &views, &dir] {
+            super::verify_private_dir(path).ok()?;
+        }
+        Some(dir)
+    }
+
     /// Retroactively marks any already-committed rows in `[t0_ms, t1_ms]` tainted and scrubs
     /// sensitive blobs/thumbnails/metadata/notes/scenes in-place (`secure_delete=ON` overwrites
     /// freed pages), truncates the WAL, and unlinks any previously exported view PNGs.
     pub fn taint_range(&self, t0_ms: i64, t1_ms: i64) -> Result<(), String> {
-        let views_session = self
-            .session_dir
-            .parent()
-            .map(|root| root.join("views").join(&self.session_uuid))
-            .filter(|dir| dir.is_dir());
+        let views_session = self.private_views();
         let tainted_seqs = if views_session.is_some() {
             self.page_by_key(
                 0,
@@ -945,31 +1058,70 @@ impl HotStore {
                 "DELETE FROM hot_events WHERE ts_ms>=?1 AND ts_ms<=?2",
                 &[Param::Integer(t0_ms), Param::Integer(t1_ms)],
             )?;
+            self.remove_speech_and_summaries(t0_ms, t1_ms)?;
+            // Typed, explicitly submitted questions and answers do not come
+            // from either capture device. Purging by their *write* time would
+            // silently undo unrelated edits and even resurrect withdrawals.
+            // Remove legacy turns without that provenance as before.
             self.db.execute(
-                "DELETE FROM hot_transcript_words WHERE end_ms>=?1 AND start_ms<=?2",
+                "DELETE FROM hot_turns WHERE ts_ms>=?1 AND ts_ms<=?2 AND
+                 NOT EXISTS (SELECT 1 FROM hot_turn_context WHERE turn_seq=hot_turns.seq)",
                 &[Param::Integer(t0_ms), Param::Integer(t1_ms)],
             )?;
-            self.db.execute(
-                "DELETE FROM hot_turns WHERE ts_ms>=?1 AND ts_ms<=?2",
-                &[Param::Integer(t0_ms), Param::Integer(t1_ms)],
-            )?;
-            self.db.execute(
-                "DELETE FROM hot_notes WHERE created_at_ms>=?1 AND created_at_ms<=?2",
-                &[Param::Integer(t0_ms), Param::Integer(t1_ms)],
-            )?;
-            self.db.execute(
-                "DELETE FROM hot_scenes WHERE end_ms>=?1 AND start_ms<=?2",
-                &[Param::Integer(t0_ms), Param::Integer(t1_ms)],
-            )
+            Ok(())
         })?;
         if self.db.is_autocommit() {
             let _ = self.checkpoint();
         }
         if let Some(dir) = views_session {
             for seq in tainted_seqs {
-                let _ = fs::remove_file(dir.join(format!("f-{seq:04}.png")));
-                let _ = fs::remove_file(dir.join(format!("f-{seq:04}.crop.png")));
+                remove_frame_views(&dir, seq);
             }
+        }
+        Ok(())
+    }
+
+    /// Late recognition revisions can reveal a continuation of sensitive
+    /// speech. Only inspect the timestamps in that interval, never reload the
+    /// whole transcript or the words being discarded into process memory.
+    pub(super) fn word_spans_in(&self, lo: i64, hi: i64) -> Result<Vec<(i64, i64)>, String> {
+        let (spans, _) = self.page_by_key(
+            0,
+            |cursor| {
+                self.db.query(
+                    "SELECT seq,start_ms,end_ms FROM hot_transcript_words
+                 WHERE start_ms<=?1 AND end_ms>=?2 AND seq>?3 ORDER BY seq LIMIT 500",
+                    &[
+                        Param::Integer(hi),
+                        Param::Integer(lo),
+                        Param::Integer(cursor),
+                    ],
+                )
+            },
+            |r| Ok((cell_int(&r[0])?, (cell_int(&r[1])?, cell_int(&r[2])?))),
+        )?;
+        Ok(spans)
+    }
+
+    pub(super) fn remove_speech_and_summaries(&self, lo: i64, hi: i64) -> Result<(), String> {
+        let bounds = [Param::Integer(lo), Param::Integer(hi)];
+        self.with_write_txn(|| {
+            self.db.execute(
+                "DELETE FROM hot_transcript_words WHERE end_ms>=?1 AND start_ms<=?2",
+                &bounds,
+            )?;
+            self.db.execute(
+                "DELETE FROM hot_notes WHERE created_at_ms>=?1 AND created_at_ms<=?2",
+                &bounds,
+            )?;
+            self.db.execute(
+                "DELETE FROM hot_scenes WHERE end_ms>=?1 AND start_ms<=?2",
+                &bounds,
+            )?;
+            self.invalidate_proposal()
+        })?;
+        if self.db.is_autocommit() {
+            let _ = self.checkpoint();
         }
         Ok(())
     }
@@ -1136,6 +1288,31 @@ impl HotStore {
         rows.first().map(|r| parse_frame_row(r)).transpose()
     }
 
+    /// Fetch one retained image and its identity from the same stopped snapshot.
+    /// Previewing does not cite the frame or create a plaintext export.
+    pub fn preview_frame(&self, seq: i64) -> Result<(HotFrameRow, Zeroizing<Vec<u8>>), String> {
+        self.with_read_txn(|| {
+            let meta = self.meta()?;
+            if !matches!(meta.status.as_str(), "stopped" | "ready_for_confirm")
+                || meta.expired_at(super::now_wall_ms())
+            {
+                return Err("review_unavailable".into());
+            }
+            let frame = self
+                .frame_by_seq(seq)?
+                .filter(|f| !super::review::frame_has_secret(f))
+                .ok_or("frame_unavailable")?;
+            let image = self.frame_png(seq, false)?.ok_or("frame_unavailable")?;
+            if image.len() > super::MAX_PNG_BYTES
+                || u64::from(frame.width) * u64::from(frame.height) > super::MAX_IMAGE_PIXELS
+                || !crate::appshot::is_stripped_png(&image)
+            {
+                return Err("frame_unavailable".into());
+            }
+            Ok((frame, image))
+        })
+    }
+
     /// Reads encrypted PNG bytes (or crop PNG bytes if `crop == true`) into `Zeroizing`.
     pub fn frame_png(&self, seq: i64, crop: bool) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         let sql = if self.v1_schema {
@@ -1233,17 +1410,7 @@ impl HotStore {
             |r| Ok((cell_int(&r[6])?, parse_word_row(&r[..6])?)),
         )?;
         words.sort_by_key(|w| (w.start_ms, w.seq));
-        let (turns, t_latest) = self.page_by_key(
-            after_poll_seq,
-            |c| {
-                self.db.query(
-                    "SELECT seq,ts_ms,role,text,poll_seq \
-                     FROM hot_turns WHERE poll_seq>?1 ORDER BY poll_seq ASC LIMIT 500",
-                    &[Param::Integer(c)],
-                )
-            },
-            |r| Ok((cell_int(&r[4])?, parse_turn_row(&r[..4])?)),
-        )?;
+        let (turns, t_latest) = self.turn_page(after_poll_seq, true)?;
         let latest = after_poll_seq
             .max(f_latest)
             .max(e_latest)
@@ -1307,25 +1474,25 @@ impl HotStore {
                 ))
             },
         )?;
+        out.retain(|n| !super::contains_sensitive_text(&n.text));
         out.sort_by_key(|n| (n.scene_id, n.id));
         Ok(out)
     }
 
+    /// Tie the proposed brief, status and answer edits to one SQLite snapshot.
+    pub fn poll_turns(&self, after_seq: i64) -> Result<(HotMeta, Vec<HotTurnRow>, i64), String> {
+        self.with_read_txn(|| {
+            let (turns, cursor) = self.turn_page(after_seq, false)?;
+            Ok((self.meta()?, turns, cursor))
+        })
+    }
+
+    pub fn poll_with_meta(&self, after_seq: i64) -> Result<(HotMeta, PollDelta), String> {
+        self.with_read_txn(|| Ok((self.meta()?, self.poll_since_inner(after_seq)?)))
+    }
+
     pub fn turns(&self, after_seq: i64) -> Result<Vec<HotTurnRow>, String> {
-        let (out, _) = self.page_by_key(
-            after_seq,
-            |cursor| {
-                self.db.query(
-                    "SELECT seq,ts_ms,role,text FROM hot_turns WHERE seq>?1 ORDER BY seq ASC LIMIT 500",
-                    &[Param::Integer(cursor)],
-                )
-            },
-            |r| {
-                let row = parse_turn_row(r)?;
-                Ok((row.seq, row))
-            },
-        )?;
-        Ok(out)
+        self.with_read_txn(|| self.turn_page(after_seq, false).map(|(turns, _)| turns))
     }
 
     pub fn total_untainted_frames(&self) -> Result<i64, String> {
@@ -1371,6 +1538,11 @@ fn with_write_txn_conn<T>(
             Err(e)
         }
     }
+}
+
+fn remove_frame_views(dir: &Path, seq: i64) {
+    let _ = fs::remove_file(dir.join(format!("f-{seq:04}.png")));
+    let _ = fs::remove_file(dir.join(format!("f-{seq:04}.crop.png")));
 }
 
 fn has_hot_frame_px(db: &Connection) -> Result<bool, String> {
@@ -1479,15 +1651,6 @@ fn parse_scene_row(r: &[Cell]) -> Result<HotSceneRow, String> {
         summary: cell_text(&r[5])?,
         frame_count: cell_int(&r[6])?,
         word_count: cell_int(&r[7])?,
-    })
-}
-
-fn parse_turn_row(r: &[Cell]) -> Result<HotTurnRow, String> {
-    Ok(HotTurnRow {
-        seq: cell_int(&r[0])?,
-        ts_ms: cell_int(&r[1])?,
-        role: cell_text(&r[2])?,
-        text: cell_text(&r[3])?,
     })
 }
 
@@ -1652,6 +1815,67 @@ mod tests {
             draft_brief_md: String::new(),
             stopped_at_ms: None,
         }
+    }
+
+    #[test]
+    fn a_capture_taint_preserves_explicit_answers_and_withdrawals() {
+        let root = temp_root("taint-typed");
+        let uuid = "77777777-7777-4777-8777-777777777777";
+        let now = crate::onboard::now_wall_ms();
+        let mut meta = sample_meta(uuid, "typed", now);
+        meta.status = "active".into();
+        let store = HotStore::create(&root, &[0x35; 32], &meta).unwrap();
+        let lock = store.try_capture_lock().unwrap().unwrap();
+        let question = Question {
+            section: "goal".into(),
+            frame_seq: None,
+        };
+        let seq = store
+            .ask_question(&question, "What should change?")
+            .unwrap();
+        let answer = Answer {
+            id: "85490459-c189-432c-961a-7ac1031342e2".into(),
+            section: "goal".into(),
+            frame_seq: None,
+            reply_to: Some(seq),
+        };
+        store
+            .save_answer(&answer, Some("Move the checkout button"))
+            .unwrap();
+        let withdrawn = Answer {
+            id: "78cce421-677b-4e16-a709-7a117e4cbeaf".into(),
+            section: "note".into(),
+            frame_seq: None,
+            reply_to: None,
+        };
+        let cursor = store
+            .save_answer(&withdrawn, Some("Withdraw me"))
+            .unwrap()
+            .unwrap();
+        store.save_answer(&withdrawn, None).unwrap();
+        store.insert_turn(now, "human", "Legacy text").unwrap();
+        store
+            .insert_transcript_word(now, now + 10, "spoken", 9000, 2)
+            .unwrap();
+        store.insert_note(1, now, "Draft summary").unwrap();
+        store.set_draft_brief("stale draft").unwrap();
+        store
+            .taint_range(now - 1, crate::onboard::now_wall_ms() + 10)
+            .unwrap();
+        let fresh = store.turns(0).unwrap();
+        assert_eq!(fresh.len(), 2);
+        assert_eq!(fresh[0].seq, seq);
+        assert_eq!(fresh[1].answer.as_ref().unwrap().reply_to, Some(seq));
+        let delta = store.turns(cursor).unwrap();
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].role, "withdrawn");
+        assert!(delta[0].text.is_empty());
+        assert!(store.meta().unwrap().draft_brief_md.is_empty());
+        assert!(store.notes(None).unwrap().is_empty());
+        assert!(store.transcript_words(0).unwrap().is_empty());
+        drop(lock);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn build_v1_store(root: &Path, key: &[u8; 32], uuid: &str, slug: &str) -> FrameSignature {

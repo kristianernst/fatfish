@@ -754,25 +754,27 @@ Example
 const ONBOARD: &str = "\
 Usage: fatfish onboard <subcommand> [options]
 
-Guided multimodal task briefing with an encrypted hot
-recorder, deterministic scene segmentation, submodular
-keyframe compaction, and atomic cold journal commit.
+Start a local interview. The person chooses whether
+to share a window or narrate. Review the steps and
+answers together before saving an encrypted brief.
 
 Subcommands
   start       Create a waiting draft and Mac link
   attach      Open a draft by --slug and --session-id
   review      Review a stopped walkthrough by link
+  preview     Inspect a retained frame in memory
   record      Pipe frames/events/words into hot.db
   poll        Poll new frames, events, words, turns
   say         Append an agent or human turn
+  answer      Save, correct or remove an answer
   stop        Stop capture and segment scenes
   scenes      List deterministic scenes
   scene N     Inspect one scene packet
   frames      List untainted frames
   frame SEQ   Inspect or export one frame (cites it)
   transcript  Print timestamped transcript
-  note        Persist a per-scene note
-  notes       List saved scene notes
+  note        Add a temporary scene note
+  notes       List draft scene notes
   brief       Validate and store draft Task Brief v1
   omit        Remove one frame after stopping
   pin         Pin a frame for 100% survival
@@ -780,6 +782,19 @@ Subcommands
   confirm     Commit to journal and shred (TTY only)
   discard     Crypto-shred hot session (TTY only)
   show SLUG   Show a committed brief and keyframes
+
+Walkthrough links
+  fatfish onboard review <app_link> --json
+  Other draft commands take --slug S --session-id UUID
+  poll --turns-only   Read questions and answers
+  say --stdin --section SECTION [--frame SEQ]
+  preview --frame SEQ --json   Read one retained PNG
+  finish --json       Preview and get confirm_command
+  confirm --expect-sha256 HASH    Verify brief in TTY
+
+Sections
+  goal, why, done_when, do_not_touch, open_questions
+  note                Freeform walkthrough context
 ";
 
 const SESSION: &str = "\
