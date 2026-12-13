@@ -19,10 +19,19 @@ final class OnboardModel {
     struct QueuedWire: Sendable {
         let message: OnboardWireMessage
         let isFrame: Bool
+        var control: Task<[String: String], Never>?
+
+        func resolved() async -> OnboardWireMessage {
+            guard let control, case .event(var event) = message else { return message }
+            event.detail.merge(await control.value) { existing, _ in existing }
+            return .event(event)
+        }
     }
 
     let isSynthetic: Bool
     private(set) var isOpen = false
+    // Owned by this session so unsent edits survive navigation, never a new draft.
+    var workspace = OnboardViewState()
     var flow = OnboardFlow()
     var brief = TaskBrief(title: "")
     var prompts: [OnboardPrompt] = []
@@ -42,10 +51,19 @@ final class OnboardModel {
     private(set) var isBusy = false
     /// The draft is gone and only a notice is left to read.
     private(set) var isEnded = false
+    /// The encrypted draft has gone away without a commit receipt. Only the
+    /// person's text remains, in this window. It must never start another draft.
+    private(set) var isLocalCopy = false
     var surface = OrbSurface.capsule
 
     private(set) var draft: OnboardLink?
     private(set) var review: WalkthroughReview?
+    private(set) var pinnedReviewFrames = Set<Int64>()
+    var answerBindings: [BriefSentence.ID: OnboardAnswer] = [:]
+    @ObservationIgnored var answerQueue: [PendingAnswer] = []
+    @ObservationIgnored var answerTask: Task<Void, Never>?
+    @ObservationIgnored var rejectedAnswerCount: UInt64 = 0
+    @ObservationIgnored var answerRevision: UInt64 = 0
     var proposal: String?
     @ObservationIgnored private(set) var client: OnboardClient
     @ObservationIgnored let openRecorder: (OnboardLink) async throws(FatfishError) -> (any OnboardRecorder, Int, String?)
@@ -57,6 +75,7 @@ final class OnboardModel {
     @ObservationIgnored var recorder: (any OnboardRecorder)?
     @ObservationIgnored var sendQueue: AsyncStream<QueuedWire>.Continuation?
     @ObservationIgnored var sendDrainTask: Task<Void, Never>?
+    @ObservationIgnored var captureRuntime = OnboardCaptureRuntime()
     @ObservationIgnored var screen: OnboardScreenCapture?
     @ObservationIgnored var activePickerCapture: OnboardScreenCapture?
     @ObservationIgnored var monitor: OnboardInteractionMonitor?
@@ -74,11 +93,14 @@ final class OnboardModel {
     @ObservationIgnored var listeningSinceMs: Int64 = 0
     @ObservationIgnored private var quitConfirmed = false
     /// What the shut gate said, so it can be taken back when the gate opens.
-    @ObservationIgnored var gateNotice: OnboardNotice?
+    var gateNotice: OnboardNotice?
+    /// The privacy hold survives dismissing its notice. Brief AX rechecks do
+    /// not change the orb's state on every ordinary click.
+    var heldForPrivacy: Bool { flow.isCaptureActive && gateNotice != nil }
     /// The apps the person shared. Nothing is said about any other app, not even its name.
     @ObservationIgnored var sharedBundles: Set<String> = []
     @ObservationIgnored var sharesWhole = false
-    /// Most recent wall-clock ms at which the share gate became pending or blocked.
+    /// Frames at or before the latest pause or confirmed privacy block are stale.
     @ObservationIgnored var lastGateClosedAtMs: Int64 = 0
 
     init(synthetic backend: SyntheticOnboardBackend) {
@@ -95,10 +117,20 @@ final class OnboardModel {
         }
     }
 
-    var prompt: OnboardPrompt? { prompts.first }
+    var prompt: OnboardPrompt? {
+        guard let prompt = prompts.first else { return nil }
+        guard prompt.turnSeq == nil, proposal == nil, let review,
+            let step = review.steps.first(where: { $0.id == workspace.selectedStep }) ?? review.steps.first
+        else { return prompt }
+        return prompt.about(step)
+    }
+    /// Only agent questions are visible outside the interview window.
+    var orbPrompt: OnboardPrompt? { prompt.flatMap { $0.turnSeq == nil ? nil : $0 } }
 
     /// A draft that closing or quitting would lose.
-    var hasDraft: Bool { isOpen && !isEnded && (!brief.sentences.isEmpty || flow.capture != .waiting) }
+    var hasDraft: Bool {
+        isOpen && !isEnded && (!brief.sentences.isEmpty || flow.capture != .waiting || workspace.hasUnsentAnswer || workspace.hasStepNotes)
+    }
 
     /// The shared window's screen rect in top-left global points, if one window is shared.
     var sharedContentRect: CGRect? {
@@ -117,7 +149,7 @@ final class OnboardModel {
     // MARK: Opening and closing
 
     /// ⌃⌥⌘O. The window in front of everything but fatfish's own is the one offered for sharing.
-    func open(recentWork: [Moment], attached: OnboardStart? = nil) {
+    func open(recentWork: [Moment], attached: OnboardStart? = nil, priorTurns: [OnboardPoll.Turn] = []) {
         guard !isOpen else { return }
         sessionGeneration &+= 1
         let generation = sessionGeneration
@@ -146,10 +178,29 @@ final class OnboardModel {
         if let attached {
             bind(attached)
             starting = Task { attached.slug }
+            restoreAnswers(priorTurns)
             ensurePollTask(generation: generation)
         } else {
             starting = start(generation: generation)
         }
+    }
+
+    /// Opening a stopped link is strictly a review. Never create a draft,
+    /// inspect the front window, start a recorder or offer to resume capture.
+    func openReview(_ result: WalkthroughReview, for link: OnboardLink) {
+        guard !isOpen, link.sessionID == result.sessionUuid, link.slug == result.slug else { return }
+        sessionGeneration &+= 1
+        isOpen = true
+        isEnded = false
+        draft = link
+        client = client.bound(to: link)
+        starting = Task { link.slug }
+        flow.stop()
+        brief = TaskBrief(title: "Task brief")
+        prompts = OnboardPrompt.opening
+        restoreAnswers(result.turns)
+        applyReview(result)
+        ensurePollTask(generation: sessionGeneration)
     }
 
     private func bind(_ session: OnboardStart) {
@@ -178,6 +229,7 @@ final class OnboardModel {
 
     /// The session's slug. A start that failed is tried once more, and says why if it fails again.
     func session(generation: UInt64) async -> String? {
+        guard !isLocalCopy else { return nil }
         if let slug = await starting?.value, isActive(generation) { return slug }
         guard isActive(generation) else { return nil }
         starting = start(generation: generation)
@@ -185,13 +237,27 @@ final class OnboardModel {
         return slug
     }
 
+    /// A written interview need not be polling yet. If it disappears between
+    /// answers, check its receipt just as a shared walkthrough would. Never make
+    /// a replacement draft or silently retry those answers against another link.
+    func checkClosedDraft(_ error: FatfishError, generation: UInt64) async -> Bool {
+        guard error == .notFound || error == .refused(code: "draft_closed") else { return false }
+        guard isActive(generation) else { return true }
+        if pollTask == nil { await poll(generation: generation) }
+        if isActive(generation), !isEnded, !isLocalCopy { ensurePollTask(generation: generation) }
+        return true
+    }
+
     /// Leaves `/onboard`, keeping nothing in the app.
     func close() {
         sessionGeneration &+= 1
+        resetAnswers()
+        workspace = OnboardViewState()
         starting?.cancel()
         starting = nil
         draft = nil
         review = nil
+        pinnedReviewFrames.removeAll()
         proposal = nil
         stopCapturing()
         cancelSendQueue()
@@ -201,6 +267,7 @@ final class OnboardModel {
             Task.detached(priority: .utility) { _ = try? await oldRecorder.finish() }
         }
         isOpen = false
+        isLocalCopy = false
         isBusy = false
         isEnded = false
         isStartingShare = false
@@ -231,6 +298,8 @@ final class OnboardModel {
     /// For the app's last moment: lets go of the screen, the pointer and the microphone.
     func shutdown() {
         sessionGeneration &+= 1
+        resetAnswers()
+        workspace = OnboardViewState()
         starting?.cancel()
         starting = nil
         draft = nil
@@ -267,35 +336,46 @@ final class OnboardModel {
     // MARK: The brief
 
     /// What the person typed: it answers the prompt, and it is theirs, so it is confirmed.
-    func submit(_ text: String) {
-        guard let id = write({ $0.add(text, to: prompt?.section ?? .goal, state: .confirmed) }) else { return }
-        if !prompts.isEmpty { prompts.removeFirst() }
-        let generation = sessionGeneration
-        Task {
-            guard let slug = await starting?.value, !Task.isCancelled, isActive(generation) else { return }
-            do throws(FatfishError) {
-                _ = try await client.say(text, slug: slug)
-            } catch .refused(code: "secret_detected") {
-                guard isActive(generation) else { return }
-                // fatfish would not keep it, so the brief does not either.
-                brief.delete(id)
-                notice = .secretDetected
-            } catch {
-                guard isActive(generation) else { return }
-                // Surface non-secret `say` failures while keeping the person's typed sentence in the draft.
-                notice = OnboardNotice(error: error, command: "fatfish onboard say")
-            }
+    @discardableResult
+    func submit(_ text: String) -> Bool { submit(text, respondingTo: prompt) }
+
+    /// The composer captures the question when typing starts. A later question must
+    /// never acquire an answer meant for a different question (or a freeform note).
+    @discardableResult
+    func submit(_ text: String, respondingTo target: OnboardPrompt?, evidence: EvidenceFrame.ID? = nil) -> Bool {
+        guard isOpen, !isEnded, !isBusy, acceptsAnswer(text) else { return false }
+        let frame = target?.frameSeq.flatMap { review?.timestamp(for: $0) == nil ? nil : $0 }
+        let time = frame.flatMap { review?.timestamp(for: $0) } ?? (target == nil ? evidence : nil)
+        guard let sentence = write({ $0.add(text, to: target?.section ?? .notes, state: .confirmed, evidence: time) }) else { return false }
+        queueAnswer(sentence, frame: frame, replyTo: target?.turnSeq)
+        if let target {
+            prompts.removeAll { $0.id == target.id || ($0.turnSeq == nil && $0.section == target.section) }
         }
+        return true
+    }
+
+    func acceptsAnswer(_ text: String) -> Bool {
+        guard text.utf8.count <= TaskBrief.maxBriefBytes, !text.contains("\0") else {
+            notice = .failed("Shorten this answer or remove unsupported characters.")
+            return false
+        }
+        return true
     }
 
     /// Esc: the prompt goes, unanswered.
-    func skipPrompt() {
-        if !prompts.isEmpty { prompts.removeFirst() }
+    func skipPrompt(_ id: OnboardPrompt.ID) {
+        prompts.removeAll { $0.id == id }
     }
 
-    func confirm(_ id: BriefSentence.ID) { write { $0.confirm(id) } }
-    func redact(_ id: BriefSentence.ID) { write { $0.redact(id) } }
-    func edit(_ id: BriefSentence.ID, text: String) { write { $0.edit(id, text: text) } }
+    func confirm(_ id: BriefSentence.ID) {
+        if !isBusy, !isEnded, write({ $0.confirm(id) }) { queueAnswer(id) }
+    }
+    func redact(_ id: BriefSentence.ID) {
+        if !isBusy, !isEnded, write({ $0.redact(id) }) { queueAnswer(id) }
+    }
+    func edit(_ id: BriefSentence.ID, text: String) {
+        if !isBusy, !isEnded, acceptsAnswer(text), write({ $0.edit(id, text: text) }) { queueAnswer(id) }
+    }
 
     /// Confirmed Task Brief v1 Markdown including active repo/branch anchors for direct agent handoff.
     var handoffMarkdown: String { proposal ?? brief.markdown(anchors: sessionAnchors) }
@@ -303,29 +383,33 @@ final class OnboardModel {
     /// Attaches a recent timeline moment directly into the live draft brief as a confirmed context sentence.
     func attachRecentMoment(_ moment: Moment) {
         guard !isEnded, !isBusy, !attachedRecentIDs.contains(moment.id) else { return }
-        if write({ $0.seed(from: moment) }) != nil {
+        if let id = write({ $0.seed(from: moment) }) {
             attachedRecentIDs.insert(moment.id)
+            queueAnswer(id)
         }
     }
 
     /// Once the pipe has closed, edit the retained frame by its recorder sequence.
-    private func editRetainedFrame(_ id: EvidenceFrame.ID, keep: Bool) {
-        guard !isBusy, let seq = review?.sequence(at: id) else { return }
+    @discardableResult
+    func editRetainedFrame(_ seq: Int64, keep: Bool) -> Task<Void, Never>? {
+        guard isOpen, !isEnded, !isBusy, proposal == nil, let id = review?.timestamp(for: seq) else { return nil }
         isBusy = true
         let generation = sessionGeneration
-        Task {
+        return Task {
             defer { if isActive(generation) { isBusy = false } }
             guard isActive(generation) else { return }
             do {
+                guard await flushAnswers(), isActive(generation) else { return }
                 try await client.updateFrame(seq, keep: keep)
                 guard isActive(generation) else { return }
                 if keep {
+                    pinnedReviewFrames.insert(seq)
                     _ = brief.pin(id)
                 } else {
                     brief.remove(id)
                     thumbnails[id] = nil
+                    detachAnswers(from: seq)
                     review = nil
-                    prompts.removeAll { $0.id == "review" }
                     let updated = try await client.review()
                     if isActive(generation) { applyReview(updated) }
                 }
@@ -336,14 +420,20 @@ final class OnboardModel {
     }
 
     func pin(_ id: EvidenceFrame.ID) {
-        if flow.capture == .stopped { return editRetainedFrame(id, keep: true) }
+        if flow.capture == .stopped {
+            if let seq = review?.sequence(at: id) { editRetainedFrame(seq, keep: true) }
+            return
+        }
         guard brief.pin(id) else { return }
         send(.pin(tsMs: id, frameSeq: nil))
     }
 
     /// Takes a keyframe out of the draft and out of what the recorder holds.
     func remove(_ id: EvidenceFrame.ID) {
-        if flow.capture == .stopped { return editRetainedFrame(id, keep: false) }
+        if flow.capture == .stopped {
+            if let seq = review?.sequence(at: id) { editRetainedFrame(seq, keep: false) }
+            return
+        }
         guard withAnimation(Motion.adaptive(Motion.unfold), { brief.remove(id) }) else { return }
         thumbnails[id] = nil
         send(.taint(tsMs: id, windowMs: 0, reason: .removed))
@@ -381,8 +471,8 @@ final class OnboardModel {
     func stopAndReview() async {
         guard isOpen, !isBusy, !isEnded, flow.showsHUD || flow.capture == .waiting else { return }
         isBusy = true
-        defer { isBusy = false }
         let generation = sessionGeneration
+        defer { if isActive(generation) { isBusy = false } }
         notice = nil
         let drained = await finishRecording()
         guard isActive(generation) else { return }
@@ -391,16 +481,48 @@ final class OnboardModel {
             notice = .failed("Recording ended before all the steps could be saved.")
             return
         }
+        await loadReview(generation: generation)
+    }
+
+    /// A written interview is useful by itself. End it without opening any capture devices.
+    func reviewAnswers() async {
+        guard isOpen, !isBusy, !isEnded, flow.capture == .waiting, !isStartingShare, !isStartingMic,
+            recorder == nil, brief.canCommit else { return }
+        isBusy = true
+        let generation = sessionGeneration
+        defer { if isActive(generation) { isBusy = false } }
+        guard await flushAnswers(), brief.canCommit, isActive(generation) else { return }
         do {
-            let result = try await client.review()
+            try await client.endInterview()
             guard isActive(generation) else { return }
-            applyReview(result)
-            if let step = result.steps.last(where: { !$0.visible.isEmpty }) {
-                let text = String(step.visible.prefix(68))
-                let question = OnboardPrompt(id: "review", section: .doneWhen, text: "You showed “\(text)”. What should happen at this step?")
-                let index = prompts.prefix { $0.id.hasPrefix("turn-") }.count
-                prompts.insert(question, at: index)
+            flow.stop()
+            ensurePollTask(generation: generation)
+            await loadReview(generation: generation)
+        } catch {
+            if await checkClosedDraft(error, generation: generation) { return }
+            if isActive(generation) { notice = .failed("Couldn’t finish the interview. Your answers are still here.") }
+        }
+    }
+
+    func retryReview() async {
+        guard isOpen, !isBusy, !isEnded, flow.capture == .stopped, review == nil else { return }
+        let generation = sessionGeneration
+        isBusy = true
+        defer { if isActive(generation) { isBusy = false } }
+        await loadReview(generation: generation)
+    }
+
+    private func loadReview(generation: UInt64) async {
+        guard await flushAnswers(), isActive(generation) else { return }
+        do {
+            var result = try await client.review()
+            guard isActive(generation) else { return }
+            if bindWalkthroughNotes(in: result) {
+                guard await flushAnswers(), isActive(generation) else { return }
+                result = try await client.review()
+                guard isActive(generation) else { return }
             }
+            applyReview(result)
         } catch {
             guard isActive(generation) else { return }
             notice = .failed("Couldn’t load the walkthrough. Your draft is still here.")
@@ -409,6 +531,12 @@ final class OnboardModel {
 
     private func applyReview(_ result: WalkthroughReview) {
         review = result
+        workspace.reconcileNotes(with: result)
+        pinnedReviewFrames = result.pinnedFrames
+        proposal = nil
+        if result.status == "ready_for_confirm", let text = result.proposal, TaskBrief.validateV1(text) == nil {
+            proposal = text
+        }
         // The recorder may have rejected or purged a preview after it was drawn.
         for frame in brief.evidence where result.sequence(at: frame.id) == nil {
             brief.remove(frame.id)
@@ -421,22 +549,32 @@ final class OnboardModel {
     /// Save a local brief or present the agent's finished proposal for terminal confirmation.
     /// The user reviews the retained steps before this action becomes available.
     func commit() async -> Bool {
-        guard brief.canCommit || proposal != nil, !isBusy, !flow.showsHUD, !isStartingShare, !isStartingMic else { return false }
+        guard isOpen, !isEnded, !isLocalCopy, !workspace.hasStepNotes, brief.canCommit || proposal != nil, !isBusy, !flow.showsHUD, !isStartingShare, !isStartingMic,
+            flow.capture != .stopped || review != nil else { return false }
         isBusy = true
-        defer { isBusy = false }
         let generation = sessionGeneration
+        defer { if isActive(generation) { isBusy = false } }
         guard let slug = await session(generation: generation) else { return false }
+        guard await flushAnswers(), isActive(generation), brief.canCommit || proposal != nil else { return false }
+        let reviewed = handoffMarkdown
+        let digest = OnboardClient.briefDigest(reviewed)
         do {
             if proposal == nil {
-                _ = try await client.brief(brief.markdown(anchors: sessionAnchors), slug: slug)
+                _ = try await client.brief(reviewed, slug: slug)
+                guard isActive(generation) else { return false }
             }
-            _ = try await client.confirm(slug: slug)
+            _ = try await client.confirm(slug: slug, reviewing: reviewed)
         } catch {
             guard isActive(generation) else { return false }
+            if await checkClosedDraft(error, generation: generation) { return false }
             if case .refused(code: "tty_required") = error {
                 ensurePollTask(generation: generation)
             }
-            notice = OnboardNotice(error: error, command: "fatfish onboard confirm --slug \(slug) --session-id \(draft?.sessionID ?? "")")
+            guard handoffMarkdown == reviewed else {
+                notice = .failed("The brief changed. Review it again before saving.")
+                return false
+            }
+            notice = OnboardNotice(error: error, command: "fatfish onboard confirm --slug \(slug) --session-id \(draft?.sessionID ?? "") --expect-sha256 \(digest)")
             return false
         }
         await finishRecording()
@@ -448,9 +586,12 @@ final class OnboardModel {
     /// Drops the draft. Nothing is written to the journal: only `confirm` ever writes there.
     func discard() async {
         guard !isBusy else { return }
+        if isLocalCopy { close(); return }
         isBusy = true
-        defer { isBusy = false }
         let generation = sessionGeneration
+        defer { if isActive(generation) { isBusy = false } }
+        resetAnswers()
+        workspace = OnboardViewState()
         await finishRecording()
         guard isActive(generation) else { return }
         guard let slug = await starting?.value, isActive(generation) else { return close() }
@@ -473,9 +614,51 @@ final class OnboardModel {
         }
     }
 
-    /// Clears the in-app draft and marks the session ended once an external terminal `confirm` or
-    /// `discard` has completed so quit (`⌘Q`) is no longer blocked.
+    /// A missing draft could have expired or been removed. Keep human text
+    /// recoverable without exposing a stale link, pictures or agent proposal.
+    func keepLocalCopy(savedElsewhere: Bool = false) {
+        sessionGeneration &+= 1
+        resetAnswers()
+        stopCapturing()
+        starting?.cancel()
+        starting = nil
+        draft = nil
+        initialGuess = nil
+        recentWork = []
+        attachedRecentIDs = []
+        shareTarget = nil
+        sharePID = nil
+        review = nil
+        proposal = nil
+        pinnedReviewFrames.removeAll()
+        thumbnails.removeAll()
+        for frame in brief.evidence { brief.remove(frame.id) }
+        for sentence in brief.sentences where sentence.state != .confirmed { brief.delete(sentence.id) }
+        prompts.removeAll()
+        workspace.recoverStepNotes()
+        if let edit = workspace.edit, !brief.sentences.contains(where: { $0.id == edit.id }) {
+            workspace.answer += (workspace.answer.isEmpty ? "" : "\n") + edit.text
+            workspace.closeSentence()
+        }
+        workspace.answering = nil
+        workspace.action = nil
+        isStartingShare = false
+        isStartingMic = false
+        isBusy = false
+        isLocalCopy = true
+        notice = .failed(savedElsewhere
+            ? "The brief was saved in Terminal. Copy your unfinished changes before closing."
+            : "This link has expired or closed. You can still copy your brief.")
+    }
+
+    /// Only a confirmed journal status is proof that the brief was saved.
     func markFinishedFromTerminal() {
+        if workspace.hasUnsentAnswer || workspace.hasStepNotes || workspace.edit != nil || !answerQueue.isEmpty {
+            keepLocalCopy(savedElsewhere: true)
+            return
+        }
+        resetAnswers()
+        workspace = OnboardViewState()
         proposal = nil
         review = nil
         draft = nil

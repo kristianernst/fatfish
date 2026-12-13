@@ -19,6 +19,12 @@ public enum OnboardFrameEncoder {
         StrippedPNGEncoder.png(image)
     }
 
+    /// Encodes an already-canonical `RedactedBitmap` into a metadata-free PNG without re-decoding
+    /// or re-drawing pixels (honoring Security Invariant #2).
+    public static func png(_ bitmap: RedactedBitmap) -> (data: Data, width: Int, height: Int)? {
+        StrippedPNGEncoder.png(bitmap)
+    }
+
     /// The PNG with only the chunks that hold its pixels.
     static func strip(_ png: Data) -> Data? {
         StrippedPNGEncoder.strip(png)

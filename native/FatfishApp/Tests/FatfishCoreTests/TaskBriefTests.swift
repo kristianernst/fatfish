@@ -15,7 +15,18 @@ import Testing
         evidence: [frame])
 
     @Test func theBriefHasItsFiveSectionsInOrder() {
-        #expect(TaskBrief.Section.allCases.map(\.rawValue) == ["Goal", "Why", "Done when", "Do not touch", "Open questions"])
+        #expect(TaskBrief.Section.interview.map(\.rawValue) == ["Goal", "Why", "Done when", "Do not touch", "Open questions"])
+        #expect(TaskBrief.Section.allCases == TaskBrief.Section.interview + [.notes])
+    }
+
+    @Test func freeformNotesDoNotTurnIntoRequirements() {
+        var draft = TaskBrief(title: "Invoices")
+        draft.add("Open invoices", to: .notes, state: .confirmed)
+        draft.add("Export the CSV", to: .notes, state: .inferred)
+        #expect(draft.markdown.contains("## Walkthrough notes\n- Open invoices"))
+        #expect(!draft.markdown.contains("Export the CSV"))
+        #expect(draft.markdown.contains("## Do not touch\n- None specified."))
+        #expect(TaskBrief.validateV1(draft.markdown) == nil)
     }
 
     @Test func aGuessNeverLeavesTheDraft() {
@@ -141,7 +152,7 @@ import Testing
     @Test func theSyntheticBriefShowsEveryState() {
         let brief = SyntheticOnboardData.brief
         #expect(Set(brief.sentences.map(\.state)) == [.confirmed, .inferred, .redacted])
-        #expect(Set(brief.sentences.map(\.section)) == Set(TaskBrief.Section.allCases))
+        #expect(Set(brief.sentences.map(\.section)) == Set(TaskBrief.Section.interview))
         #expect(brief.evidence.contains { $0.isPinned })
         #expect(brief.sentences.compactMap(\.evidence).allSatisfy { brief.frame($0) != nil })
         #expect(!brief.markdown.contains("order summary"))
@@ -191,5 +202,22 @@ import Testing
         #expect(prompt.text.contains("Task brief from fatfish: Fix checkout retry backoff"))
         #expect(prompt.text.contains("## Goal"))
         #expect(prompt.text.contains("## Why"))
+
+        // The title is part of the actual handoff even though it isn't in the Markdown.
+        let source = try #require(firstID)
+        var withdrawn = draft
+        withdrawn.redact(source)
+        let corrected = AgentHandoffFormatter.sanitizedPrompt(forBrief: withdrawn.title, markdown: withdrawn.markdown)
+        #expect(!corrected.text.contains(firstMoment.title))
+        #expect(corrected.text.contains(secondMoment.title))
+        var edited = draft
+        edited.edit(source, text: "Use a different approach")
+        #expect(edited.title == "Task brief")
+        var deleted = draft
+        deleted.delete(source)
+        #expect(deleted.title == "Task brief")
+        draft.title = "My own title"
+        draft.redact(source)
+        #expect(draft.title == "My own title")
     }
 }

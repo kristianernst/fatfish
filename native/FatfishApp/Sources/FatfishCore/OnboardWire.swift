@@ -264,9 +264,19 @@ public struct OnboardSessionStatus: Decodable, Hashable, Sendable {
 public struct OnboardPoll: Decodable, Hashable, Sendable {
     public struct Turn: Decodable, Hashable, Sendable {
         public let seq: Int64
-        /// `agent` or `human`.
+        /// Incremental polls can include an empty `withdrawn` marker.
         public let role: String
         public let text: String
+        public let answer: OnboardAnswer?
+        public let question: OnboardQuestion?
+
+        public init(seq: Int64, role: String, text: String, answer: OnboardAnswer? = nil, question: OnboardQuestion? = nil) {
+            self.seq = seq
+            self.role = role
+            self.text = text
+            self.answer = answer
+            self.question = question
+        }
     }
 
     public let status: String?
@@ -356,20 +366,133 @@ public struct OnboardLink: Equatable, Sendable {
 }
 
 public struct WalkthroughReview: Decodable, Sendable {
+    /// Position in the original image, before fitting the frame inside a thumbnail or sheet.
+    public struct ClickPoint: Decodable, Sendable {
+        public let frameSeq: Int64
+        public let x, y, width, height: Int
+
+        public func position(in size: CGSize, frame: Int64) -> CGPoint? {
+            guard frame == frameSeq, width > 0, height > 0,
+                (0..<width).contains(x), (0..<height).contains(y),
+                size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0
+            else { return nil }
+            let scale = min(size.width / CGFloat(width), size.height / CGFloat(height))
+            return CGPoint(
+                x: (size.width - CGFloat(width) * scale) / 2 + (CGFloat(x) + 0.5) * scale,
+                y: (size.height - CGFloat(height) * scale) / 2 + (CGFloat(y) + 0.5) * scale
+            )
+        }
+    }
+
+
     public struct Step: Decodable, Identifiable, Sendable {
         public let scene: Int
+        public let kind: String?
         public let observation: String
         public let visible: String
         public let spoken: String
-        public let beforeFrame: Int?
-        public let afterFrame: Int?
+        public let visibleStatus: String?
+        public let removedVisible: String?
+        public let beforeFrame: Int64?
+        public let afterFrame: Int64?
         public let actionSeq: Int64?
-        public var id: String { "\(scene)-\(actionSeq ?? 0)" }
+        public let momentMs: Int64?
+        public let citedFrames: [Int64]?
+        public let axDetail: String?
+        public let clickPoint: ClickPoint?
+        public var id: String { "\(scene)-\(momentMs ?? 0)-\(actionSeq ?? 0)-\(beforeFrame ?? 0)-\(afterFrame ?? 0)" }
+        public var reference: Int64? { afterFrame ?? beforeFrame ?? citedFrames?.last }
+        public func includes(_ frame: Int64) -> Bool {
+            beforeFrame == frame || afterFrame == frame || citedFrames?.contains(frame) == true
+        }
+        public var visibleLabel: String {
+            switch visibleStatus {
+            case "diff": "New on screen"
+            case "ax_only": "UI detail"
+            default: "On screen"
+            }
+        }
     }
+    public let sessionUuid: String
+    public let slug: String
+    public let status: String
+    public let proposal: String?
     public let steps: [Step]
-    private let frameRefs: [[Int64]]
+    public let turns: [OnboardPoll.Turn]
+    public let pinnedFrames: Set<Int64>
+    private let byTime: [Int64: Int64]
+    private let bySequence: [Int64: Int64]
 
-    public func sequence(at timestamp: Int64) -> Int64? {
-        frameRefs.first { $0.count == 2 && $0.first == timestamp }?.last
+    private enum CodingKeys: CodingKey {
+        case sessionUuid, slug, status, proposal, steps, turns, pinnedFrames, frameRefs
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        sessionUuid = try fields.decode(String.self, forKey: .sessionUuid)
+        slug = try fields.decode(String.self, forKey: .slug)
+        status = try fields.decode(String.self, forKey: .status)
+        proposal = try fields.decodeIfPresent(String.self, forKey: .proposal)
+        steps = try fields.decode([Step].self, forKey: .steps)
+        turns = try fields.decode([OnboardPoll.Turn].self, forKey: .turns)
+        pinnedFrames = try fields.decodeIfPresent(Set<Int64>.self, forKey: .pinnedFrames) ?? []
+        let rows = try fields.decode([[Int64]].self, forKey: .frameRefs)
+        var timestamps: [Int64: Int64] = [:]
+        var ambiguous = Set<Int64>()
+        var sequences: [Int64: Int64] = [:]
+        for pair in rows {
+            guard pair.count == 2, pair[1] > 0, sequences[pair[1]] == nil else { throw FatfishError.unreadable }
+            if timestamps.updateValue(pair[1], forKey: pair[0]) != nil { ambiguous.insert(pair[0]) }
+            sequences[pair[1]] = pair[0]
+        }
+        // A timestamp alone cannot identify one of two simultaneous frames.
+        // Keep both available to the review by sequence, never guess one.
+        for timestamp in ambiguous { timestamps.removeValue(forKey: timestamp) }
+        byTime = timestamps
+        bySequence = sequences
+    }
+
+    public func sequence(at timestamp: Int64) -> Int64? { byTime[timestamp] }
+    public func timestamp(for sequence: Int64) -> Int64? { bySequence[sequence] }
+}
+
+/// A durable reference for one person-authored sentence. Only the matching
+/// turn holds the words. An edit or redaction can therefore replace it.
+public struct OnboardAnswer: Decodable, Hashable, Sendable {
+    public let id: UUID
+    public let section: String
+    public let frameSeq: Int64?
+    public let replyTo: Int64?
+
+    public init(id: UUID = UUID(), section: TaskBrief.Section, frameSeq: Int64? = nil, replyTo: Int64? = nil) {
+        self.id = id
+        self.section = section.wireName
+        self.frameSeq = frameSeq
+        self.replyTo = replyTo
+    }
+
+    public var briefSection: TaskBrief.Section? {
+        TaskBrief.Section.allCases.first { $0.wireName == section }
+    }
+}
+
+public struct OnboardQuestion: Decodable, Hashable, Sendable {
+    public let section: String
+    public let frameSeq: Int64?
+    public var briefSection: TaskBrief.Section? {
+        TaskBrief.Section.allCases.first { $0.wireName == section }
+    }
+}
+
+extension TaskBrief.Section {
+    var wireName: String {
+        switch self {
+        case .goal: "goal"
+        case .why: "why"
+        case .doneWhen: "done_when"
+        case .doNotTouch: "do_not_touch"
+        case .openQuestions: "open_questions"
+        case .notes: "note"
+        }
     }
 }

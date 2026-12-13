@@ -4,6 +4,10 @@ import SwiftUI
 /// The fatfish orb: a Metal sphere of sky and cloud (OrbShaders.metal) on clear Liquid Glass, or
 /// on a solid disc with a quiet edge under Reduce Transparency. It runs live, holds a single frame
 /// under Reduce Motion and in a plate, and blends its state over half a second when the phase changes.
+///
+/// It draws only as often as its phase needs: a dozen frames a second at rest, where the sky drifts
+/// about a point a second, more while it listens or writes, full rate only while a change blends,
+/// and none once it has settled into Paused.
 struct DreamyOrb: View {
     /// A representative moment, for every frame that does not move.
     static let still = 7.0
@@ -17,8 +21,11 @@ struct DreamyOrb: View {
     let phase: OrbPhase
     var diameter = Metric.orb
     var stillImage = false
+    var heldForPrivacy = false
     @State private var start = Date.now
     @State private var change = (from: SIMD4<Float>.zero, at: Date.distantPast)
+    /// From a phase change until its blend is done.
+    @State private var blending = false
     @State private var pausedSettled = false
 
     var body: some View {
@@ -26,28 +33,26 @@ struct DreamyOrb: View {
             if isSnapshot || stillImage {
                 orb(time: Self.still, weights: phase.weights)
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || pausedSettled)) { context in
+                let frozen = reduceMotion || pausedSettled
+                TimelineView(.animation(minimumInterval: blending ? OrbPhase.blendInterval : phase.frameInterval, paused: frozen)) { context in
                     orb(
                         time: Self.still + context.date.timeIntervalSince(start),
-                        weights: (reduceMotion || pausedSettled) ? phase.weights : blend(toward: phase, at: context.date))
+                        weights: frozen ? phase.weights : blend(toward: phase, at: context.date))
                 }
             }
         }
-        .onChange(of: phase) { old, next in
+        .onChange(of: phase) { old, _ in
             change = (blend(toward: old, at: .now), .now)
-            if next != .paused { pausedSettled = false }
+            blending = true
+            pausedSettled = false
         }
         .task(id: phase) {
-            guard phase == .paused else {
-                pausedSettled = false
-                return
-            }
             if !reduceMotion {
                 try? await Task.sleep(for: .milliseconds(550))
             }
-            if !Task.isCancelled, phase == .paused {
-                pausedSettled = true
-            }
+            guard !Task.isCancelled else { return }
+            blending = false
+            pausedSettled = phase == .paused
         }
         .accessibilityElement()
         .accessibilityLabel("fatfish, \(phase.label)")
@@ -60,13 +65,25 @@ struct DreamyOrb: View {
 
     private func orb(time: Double, weights w: SIMD4<Float>) -> some View {
         let palette = OrbPalette.dreamyBlue
+        // Listening: the sky glows just past the sphere, breathing. A drawn falloff rather than a
+        // blur, so it ends a fixed few points out and the orb's panel, 8 pt round it, never cuts it.
+        let reach = (diameter * 0.18).rounded()
         return sphere(time: time, weights: w, palette: palette)
-            // Listening: the sky glows past the sphere, breathing. Skipped completely when idle/capturing.
             .background {
                 if w.y > 0.001 {
-                    Circle().fill(palette.glow.color)
-                        .blur(radius: diameter * 0.22)
-                        .opacity(Double(w.y) * (0.3 + 0.25 * (0.5 + 0.5 * sin(time * 1.4))))
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                stops: [
+                                    .init(color: palette.glow.color, location: 0),
+                                    .init(color: palette.glow.color.opacity(0.42), location: 0.35),
+                                    .init(color: palette.glow.color.opacity(0.12), location: 0.7),
+                                    .init(color: palette.glow.color.opacity(0), location: 1),
+                                ],
+                                center: .center, startRadius: diameter * 0.5 - 1, endRadius: diameter * 0.5 + reach))
+                        .frame(width: diameter + 2 * reach, height: diameter + 2 * reach)
+                        .opacity(Double(w.y) * (0.5 + 0.3 * (0.5 + 0.5 * sin(time * 1.4))))
+                        .allowsHitTesting(false)
                 }
             }
     }
@@ -78,7 +95,12 @@ struct DreamyOrb: View {
                 .color(palette.deep.color), .color(palette.core.color), .color(palette.glow.color), .color(palette.mist.color)))
             .frame(width: diameter, height: diameter)
             .overlay {
-                if phase == .paused { PauseBars(diameter: diameter) }
+                if heldForPrivacy {
+                    Image(systemName: "lock.fill")
+                        .font(.orbTitle)
+                        .foregroundStyle(Color(white: 0.25).opacity(0.8))
+                        .allowsHitTesting(false)
+                } else if phase == .paused { PauseBars(diameter: diameter) }
             }
         if reduceTransparency || solidSurfaces {
             let ground = AppPalette.of(scheme, contrast: contrast)
@@ -88,6 +110,22 @@ struct DreamyOrb: View {
         } else {
             // Under the sphere the glass shows only where the shader leaves the edge clear.
             shaded.glassEffect(.clear.interactive(), in: .circle)
+        }
+    }
+}
+
+private extension OrbPhase {
+    /// While one phase blends into the next.
+    static let blendInterval = 1.0 / 30
+
+    /// How often the orb draws once a phase has settled. At rest the sky drifts about a point a
+    /// second, a fifth of a pixel a frame at twelve: no step can be seen. Listening breathes over
+    /// four and a half seconds; writing curls the middle for a second at a time.
+    var frameInterval: Double {
+        switch self {
+        case .capturing, .paused: 1.0 / 12
+        case .listening: 1.0 / 20
+        case .writing: Self.blendInterval
         }
     }
 }
@@ -107,33 +145,46 @@ private struct PauseBars: View {
     }
 }
 
-/// The screen's edge while capture runs: a sky-blue hairline and a short bloom (`EdgeGlow`), turned
-/// on the same radius at all four corners.
+/// The screen's edge while capture runs: soft sky light at the display's edge and a bloom inside
+/// it (`EdgeGlow.profile`), turned on the same radius at all four corners.
 ///
 /// Its opacity is bound to `isCaptureActive` and to nothing else. It is not told the orb's phase,
 /// so it cannot follow it: it is off while capture is paused or stopped, whatever the orb shows.
+/// It fades in over `Motion.edge`, including the first time it is put on screen with capture
+/// already running, and goes out faster, so a pause reads as a pause at once.
 struct DreamyEdgeHue: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isSnapshot) private var isSnapshot
     let isCaptureActive: Bool
     @State private var start = Date.now
+    /// False until the edge has been on screen for a frame.
+    @State private var arrived = false
 
     var body: some View {
+        let lit = isCaptureActive && (arrived || isSnapshot)
+        let strength = EdgeGlow.opacity(isCaptureActive: true, dark: scheme == .dark) * (contrast == .increased ? 1.3 : 1)
         Group {
             if isSnapshot {
                 field(DreamyOrb.still)
             } else {
                 // Nothing is drawn again while the edge is dark. Under Reduce Transparency it holds
-                // still: a steady edge, not a shifting veil over the screen.
-                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || reduceTransparency || !isCaptureActive)) { context in
+                // still: a steady edge, not a shifting veil over the screen. The swell is slow
+                // enough that a dozen frames a second carry it.
+                TimelineView(.animation(minimumInterval: 1.0 / 12, paused: reduceMotion || reduceTransparency || !lit)) { context in
                     field(DreamyOrb.still + context.date.timeIntervalSince(start))
                 }
             }
         }
-        .opacity(EdgeGlow.opacity(isCaptureActive: isCaptureActive, dark: scheme == .dark))
-        .animation(reduceMotion ? Motion.reduced : Motion.edge, value: isCaptureActive)
+        .opacity(lit ? min(1, strength) : 0)
+        .animation(reduceMotion ? Motion.reduced : lit ? Motion.edge : Motion.leave, value: lit)
+        // A turn after the first frame, so the change animates rather than landing with it.
+        .task {
+            await Task.yield()
+            arrived = true
+        }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

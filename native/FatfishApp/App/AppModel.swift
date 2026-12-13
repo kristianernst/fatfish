@@ -1079,11 +1079,21 @@ final class AppModel {
     }
 
     func copyWalkthroughLink() {
-        guard let draft = onboard.draft else { return }
-        onboard.ensurePollTask(generation: onboard.sessionGeneration)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(draft.string, forType: .string)
-        showToast("Copied walkthrough link")
+        guard let draft = onboard.draft, !onboard.isBusy else { return }
+        let generation = onboard.sessionGeneration
+        Task {
+            guard await onboard.flushAnswers(), onboard.isActive(generation),
+                onboard.draft == draft, !onboard.isBusy else { return }
+            onboard.ensurePollTask(generation: generation)
+            if !isSynthetic {
+                NSPasteboard.general.clearContents()
+                guard NSPasteboard.general.setString(draft.string, forType: .string) else {
+                    showToast("Couldn’t copy the link.")
+                    return
+                }
+            }
+            showToast(onboard.flow.capture == .stopped ? "Copied walkthrough link" : "Copied interview link")
+        }
     }
 
     func copyCurrentLink() {
@@ -1112,13 +1122,31 @@ final class AppModel {
             }
             isOpeningOnboard = true
             defer { isOpeningOnboard = false }
-            do {
-                let attached = try await onboard.client.bound(to: link).attach()
+            let client = onboard.client.bound(to: link)
+            do throws(FatfishError) {
+                let state = try await client.poll(slug: link.slug)
                 guard !onboard.isOpen else { return }
-                onboard.open(recentWork: Array(moments.prefix(8)), attached: attached)
+                switch state.status {
+                case "waiting_for_person":
+                    let attached = try await client.attach()
+                    guard !onboard.isOpen else { return }
+                    onboard.open(recentWork: Array(moments.prefix(8)), attached: attached, priorTurns: state.turns)
+                case "stopped", "ready_for_confirm":
+                    let review = try await client.review()
+                    guard !onboard.isOpen else { return }
+                    onboard.openReview(review, for: link)
+                case "active", "paused", "stopping":
+                    showToast("Finish recording before opening this walkthrough.")
+                    return
+                default:
+                    showToast("This walkthrough has ended.")
+                    return
+                }
                 isShowingOnboard = true
+            } catch .busy {
+                showToast("The walkthrough is still being saved. Try again in a moment.")
             } catch {
-                showToast("That walkthrough is no longer waiting.")
+                showToast("This walkthrough is unavailable or has expired.")
             }
             return
         }
@@ -1220,11 +1248,25 @@ final class AppModel {
         showToast("Copied context\(countLabel)\(Self.redactionSuffix(brief))")
     }
 
-    func copyTaskBrief(title: String, markdown: String) {
-        let sanitized = AgentHandoffFormatter.sanitizedPrompt(forBrief: title, markdown: markdown)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(sanitized.text, forType: .string)
-        showToast("Copied task brief\(Self.redactionSuffix(sanitized))")
+    func copyTaskBrief() {
+        guard onboard.isOpen, !onboard.isBusy else { return }
+        let generation = onboard.sessionGeneration
+        Task {
+            // Assemble the brief only after the recorder has accepted or rejected each edit.
+            guard await onboard.flushAnswers(), onboard.isActive(generation), !onboard.isBusy else { return }
+            let markdown = onboard.handoffMarkdown
+            guard !markdown.isEmpty else { return }
+            let title = onboard.proposal == nil ? onboard.brief.title : "Task brief"
+            let sanitized = AgentHandoffFormatter.sanitizedPrompt(forBrief: title, markdown: markdown)
+            if !isSynthetic {
+                NSPasteboard.general.clearContents()
+                guard NSPasteboard.general.setString(sanitized.text, forType: .string) else {
+                    showToast("Couldn’t copy the brief.")
+                    return
+                }
+            }
+            showToast("Copied task brief\(Self.redactionSuffix(sanitized))")
+        }
     }
 
     func copyCLIRecallCommand(for moments: [Moment]) {

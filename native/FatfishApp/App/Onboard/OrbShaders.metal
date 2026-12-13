@@ -77,6 +77,10 @@ float2x2 rotation(float a) {
     float lit = 0.5 - 0.5 * dot(uv / max(r, 1e-3), float2(0.6, 0.8));
     col = mix(col, D, 0.3 * limb * (1.0 - lit));
     col = mix(col, M, 0.4 * limb * lit);
+    // A quiet azure rim, firmer on the far limb, so the ball keeps its edge on a white page. About
+    // two and a half points wide, and never more than an eighth of a small orb.
+    float rim = smoothstep(1.0 - min(2.5 / radius, 0.12), 1.0, r);
+    col = mix(col, D, rim * (0.12 + 0.22 * (1.0 - lit)));
     col = mix(col, M, w.y * (0.1 + 0.08 * breath) * exp(-r * r * 2.0));  // listening: the middle brightens with each breath
     float2 s = (uv - float2(-0.38, -0.45)) * float2(1.0, 1.4);
     col += 0.1 * exp(-dot(s, s) * 5.0);  // a broad soft sheen
@@ -89,10 +93,11 @@ float2x2 rotation(float a) {
     return half4(half3(saturate(col) * a), half(a));
 }
 
-// The display's edge while capture runs: EdgeGlow.profile (FatfishCore), sampled by the distance in
-// from the display's edge (EdgeGlow.inset), so nothing past its last sample is touched. Each corner
-// is an arc of its own radius in `radii` (top left, top right, bottom left, bottom right; 0 square).
-// A slow swell travels round the perimeter and only ever dims it. SwiftUI's opacity sets how strong it is.
+// The display's edge while capture runs: a profile (EdgeGlow.haze, DreamyOrb.swift) sampled by the
+// distance in from the display's edge (EdgeGlow.inset), so nothing past its last sample is touched.
+// Each corner is an arc of its own radius in `radii` (top left, top right, bottom left, bottom right;
+// 0 square). A slow swell travels round the perimeter; where it ebbs, the light draws back toward
+// the edge and dims a little, so it only ever recedes. SwiftUI's opacity sets how strong it is.
 [[ stitchable ]] half4 dreamyEdgeHue(float2 position, half4 color, float2 size, float4 radii, float time,
                                      device const float *profile, int count, float resolution,
                                      half4 line, half4 bloom, float2 origin) {
@@ -102,14 +107,17 @@ float2x2 rotation(float a) {
     float2 q = r - min(pos, size - pos);
     float inset = r - length(max(q, 0.0)) - min(max(q.x, q.y), 0.0);
     if (count < 2 || inset <= -0.5) return half4(0.0);
-    float i = max(inset, 0.0) * resolution;
+    // The swell only draws the light in, so past the profile without it is past it with it.
+    if (max(inset, 0.0) * resolution >= float(count - 1)) return half4(0.0);
+    float2 around = normalize(pos - size * 0.5 + 0.001);
+    float swell = orb::fbm(around * 1.6 + float2(time * 0.06, -time * 0.045));
+    float i = max(inset, 0.0) * resolution * (1.0 + 0.3 * saturate(1.0 - swell));
     if (i >= float(count - 1)) return half4(0.0);
     int k = int(i);
     // Full strength up to the edge, then gone half a point past it: the display's own mask cuts the
-    // corner's arc, and the hairline never thins or steps inside it.
+    // corner's arc, and the light never thins or steps inside it.
     float alpha = mix(profile[k], profile[k + 1], fract(i)) * saturate(1.0 + 2.0 * inset);
-    float2 around = normalize(pos - size * 0.5 + 0.001);
-    alpha *= 0.8 + 0.2 * orb::fbm(around * 1.6 + float2(time * 0.06, -time * 0.045));
-    float3 col = mix(float3(line.rgb), float3(bloom.rgb), smoothstep(1.0, 4.0, inset));
+    alpha *= 0.85 + 0.15 * swell;
+    float3 col = mix(float3(line.rgb), float3(bloom.rgb), smoothstep(0.5, 6.0, inset));
     return half4(half3(col * alpha), half(alpha));
 }

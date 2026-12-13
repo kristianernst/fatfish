@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 
@@ -127,7 +128,11 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         let recorder = backend.recorder()
         for message in SyntheticOnboardData.walkthrough { _ = await recorder.send(message) }
         let gone = SyntheticOnboardData.frames[1].tsMs
+        let word = OnboardWireMessage.transcriptWord(startMs: gone - 100, endMs: gone + 100, word: "Here", confidence: 1, pass: 2)
+        #expect(await recorder.send(word) == .sent)
         #expect(await recorder.send(.taint(tsMs: gone, windowMs: 0, reason: .removed)) == .sent)
+        #expect(await recorder.send(.frame(.init(tsMs: gone, png: SyntheticOnboardData.pixel))) == .sent)
+        #expect(await backend.recordedWords().contains("Here"))
         let frames = await backend.recordedFrames()
         #expect(frames.map(\.tsMs) == SyntheticOnboardData.frames.map(\.tsMs).filter { $0 != gone })
     }
@@ -162,6 +167,22 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         #expect(await refusal { () async throws(FatfishError) in try await client.confirm(slug: slug) } == .refused(code: "tty_required"))
         #expect(await refusal { () async throws(FatfishError) in try await client.discard(slug: slug) } == .refused(code: "tty_required"))
         #expect(await backend.committedBrief(for: slug) == nil)
+    }
+
+    @Test func confirmationBindsTheExactReviewedText() async throws {
+        #expect(OnboardClient.briefDigest(" abc\n") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        let backend = SyntheticOnboardBackend(atTerminal: true)
+        let client = OnboardClient(backend: backend)
+        let slug = try await client.start().slug
+        let reviewed = SyntheticOnboardData.brief.markdown
+        let replacement = reviewed.replacingOccurrences(of: "Apple Pay", with: "Card")
+        _ = try await client.brief(replacement, slug: slug)
+        await #expect(throws: FatfishError.refused(code: "brief_changed")) {
+            try await client.confirm(slug: slug, reviewing: reviewed)
+        }
+        #expect(await backend.committedBrief(for: slug) == nil)
+        _ = try await client.confirm(slug: slug, reviewing: replacement)
+        #expect(await backend.committedBrief(for: slug) == replacement)
     }
 
     @Test func aSecretOrIncompleteBriefIsRefused() async throws {
@@ -261,5 +282,157 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         #expect(arguments[1].contains("--turns-only"))
         let stale = try #require(OnboardLink(slug: session.slug, sessionID: UUID().uuidString))
         await #expect(throws: FatfishError.notFound) { try await agent.bound(to: stale).attach() }
+    }
+}
+
+@Suite struct WalkthroughReviewTests {
+    @Test func aLiveTimestampCannotPickBetweenSimultaneousFrames() throws {
+        let data = Data("""
+        {"sessionUuid":"synthetic","slug":"one","status":"stopped","steps":[],"turns":[],
+         "frameRefs":[[1000,1],[1100,2],[1000,3]]}
+        """.utf8)
+        let review = try JSONDecoder().decode(WalkthroughReview.self, from: data)
+        #expect(review.timestamp(for: 1) == 1_000)
+        #expect(review.timestamp(for: 3) == 1_000)
+        #expect(review.sequence(at: 1_000) == nil)
+        #expect(review.sequence(at: 1_100) == 2)
+    }
+
+    @Test func clickMarkersUseTheCorrectImageAndRespectLetterboxing() {
+        let marker = WalkthroughReview.ClickPoint(frameSeq: 5, x: 10, y: 9, width: 100, height: 50)
+        #expect(marker.position(in: CGSize(width: 200, height: 200), frame: 5) == CGPoint(x: 21, y: 69))
+        #expect(marker.position(in: CGSize(width: 300, height: 100), frame: 5) == CGPoint(x: 71, y: 19))
+        #expect(marker.position(in: CGSize(width: 200, height: 200), frame: 6) == nil)
+        #expect(marker.position(in: .zero, frame: 5) == nil)
+        let outside = WalkthroughReview.ClickPoint(frameSeq: 5, x: 100, y: 9, width: 100, height: 50)
+        #expect(outside.position(in: CGSize(width: 200, height: 200), frame: 5) == nil)
+    }
+
+
+    @Test func evidenceAndCorrectionsStayBoundToTheSameStep() async throws {
+        let backend = SyntheticOnboardBackend()
+        let runs = Runs(backend)
+        let agent = OnboardClient(backend: backend)
+        let draft = try await agent.start()
+        let link = try #require(OnboardLink(slug: draft.slug, sessionID: draft.sessionUuid))
+        let app = OnboardClient(backend: runs).bound(to: link)
+        let recorder = backend.recorder()
+        for message in SyntheticOnboardData.walkthrough { _ = await recorder.send(message) }
+        await #expect(throws: FatfishError.refused(code: "not_waiting")) { try await app.endInterview() }
+        _ = try await recorder.finish()
+        let review = try await app.review()
+        let step = try #require(review.steps.first)
+        let seq = try #require(step.afterFrame)
+        let result = try #require(OnboardPrompt.opening.first { $0.section == .doneWhen })
+        let focused = result.about(step)
+        #expect(focused.frameSeq == seq && focused.turnSeq == nil)
+        #expect(focused.text == "What should happen after this click?")
+        #expect(result.about(review.steps[1]) == result)
+        let agentQuestion = OnboardPrompt(id: "turn-9", section: .doneWhen, text: "Which layout?", turnSeq: 9)
+        #expect(agentQuestion.about(step) == agentQuestion)
+        let timestamp = try #require(review.timestamp(for: seq))
+        #expect(step.visibleLabel == "New on screen")
+        #expect(step.clickPoint?.frameSeq == step.beforeFrame && step.clickPoint != nil)
+        #expect(review.steps.count == 2)
+        #expect(try await app.preview(seq, at: timestamp) == SyntheticOnboardData.pixel)
+        await #expect(throws: FatfishError.unreadable) { try await app.preview(seq, at: timestamp + 1) }
+        let answer = OnboardAnswer(section: .doneWhen, frameSeq: seq)
+        try await app.saveAnswer(answer, text: "Old payment wording")
+        let original = try await app.poll(slug: draft.slug)
+        try await app.saveAnswer(answer, text: "Show wallets above the card form")
+        let update = try await app.poll(slug: draft.slug, after: original.cursor)
+        #expect(update.turns.count == 1)
+        #expect(update.turns[0].answer == answer)
+        #expect(update.turns[0].text == "Show wallets above the card form")
+        #expect(try await app.review().turns == update.turns)
+        try await app.updateFrame(seq, keep: true)
+        #expect(try await app.review().pinnedFrames.contains(seq))
+        try await app.updateFrame(seq, keep: false)
+        let removed = try await app.review()
+        #expect(!removed.pinnedFrames.contains(seq) && removed.timestamp(for: seq) == nil)
+        #expect(removed.turns.first?.answer?.id == answer.id)
+        #expect(removed.turns.first?.answer?.frameSeq == nil)
+        await #expect(throws: FatfishError.notFound) { try await app.preview(seq, at: timestamp) }
+        await #expect(throws: FatfishError.refused(code: "frame_unavailable")) { try await app.saveAnswer(answer, text: "Stale") }
+        try await app.saveAnswer(answer, text: nil)
+        #expect(try await app.review().turns.isEmpty)
+        let calls = await runs.arguments
+        #expect(calls.allSatisfy { $0.contains("--session-id") && $0.contains(link.sessionID) })
+        #expect(!calls.joined().contains { $0.contains("payment wording") || $0.contains("wallets above") })
+        #expect(calls.contains { $0.contains("--remove") && !$0.contains("--stdin") })
+        #expect(calls.filter { $0.contains("preview") }.allSatisfy { !$0.contains("--export") })
+    }
+
+    @Test func aDirectReplySettlesOnlyItsOwnQuestionAndWithdrawalReopensIt() async throws {
+        let backend = SyntheticOnboardBackend()
+        let client = OnboardClient(backend: backend)
+        let draft = try await client.start()
+        let app = client.bound(to: try #require(OnboardLink(slug: draft.slug, sessionID: draft.sessionUuid)))
+        let recorder = backend.recorder()
+        for message in SyntheticOnboardData.walkthrough { _ = await recorder.send(message) }
+        _ = try await recorder.finish()
+        let review = try await app.review()
+        let seq = try #require(review.steps.first?.afterFrame)
+        for (section, text) in [("why", "Why this change?"), ("done_when", "What should appear here?")] {
+            _ = await backend.run(
+                ["onboard", "say", "--slug", draft.slug, "--session-id", draft.sessionUuid,
+                 "--role", "agent", "--section", section, "--frame", String(seq), "--stdin", "--json"],
+                stdin: Data(text.utf8)
+            )
+        }
+        let questions = OnboardPrompt.unanswered(in: try await app.review().turns)
+        try #require(questions.count == 2)
+        #expect(questions[1].section == .doneWhen && questions[1].frameSeq == seq)
+        let reply = OnboardAnswer(section: .doneWhen, frameSeq: seq, replyTo: questions[1].turnSeq)
+        try await app.saveAnswer(reply, text: "Wallets first")
+        let answered = try await app.poll(slug: draft.slug)
+        #expect(answered.turns.last?.answer == reply)
+        #expect(OnboardPrompt.unanswered(in: answered.turns) == [questions[0]])
+        try await app.saveAnswer(reply, text: nil)
+        let delta = try await app.poll(slug: draft.slug, after: answered.cursor)
+        #expect(delta.turns.count == 1 && delta.turns.first?.role == "withdrawn")
+        #expect(delta.turns.first?.text == "" && delta.turns.first?.answer?.id == reply.id)
+        let fresh = try await app.review()
+        #expect(fresh.turns.count == 2 && OnboardPrompt.unanswered(in: fresh.turns) == questions)
+    }
+
+    @Test func writtenInterviewCanFinishWithAllCaptureOff() async throws {
+        let backend = SyntheticOnboardBackend(atTerminal: false)
+        let agent = OnboardClient(backend: backend)
+        let draft = try await agent.start(mode: .interview)
+        let app = agent.bound(to: try #require(OnboardLink(slug: draft.slug, sessionID: draft.sessionUuid)))
+        let answer = OnboardAnswer(section: .doNotTouch)
+        try await app.saveAnswer(answer, text: "Leave shipping alone")
+        #expect(try await app.poll(slug: draft.slug).turns.first?.answer?.briefSection == .doNotTouch)
+        try await app.endInterview()
+        let review = try await app.review()
+        #expect(review.status == "stopped" && review.steps.isEmpty && review.turns.count == 1)
+        #expect(await backend.recordedFrames().isEmpty)
+        #expect(await backend.recordedWords().isEmpty)
+        #expect(await backend.recordedEvents().isEmpty)
+        await #expect(throws: FatfishError.refused(code: "not_waiting")) { try await app.attach() }
+        await #expect(throws: FatfishError.refused(code: "tty_required")) { try await app.confirm(slug: draft.slug) }
+        await #expect(throws: FatfishError.usage) { try await agent.saveAnswer(answer, text: "Unbound") }
+        await #expect(throws: FatfishError.usage) { try await app.saveAnswer(answer, text: String(repeating: "a", count: TaskBrief.maxBriefBytes + 1)) }
+    }
+
+    private struct Reply: FatfishBackend {
+        let response: Data
+        func rpc(_ line: Data, id: Int) async -> Data { Data() }
+        func run(_ arguments: [String], stdin: Data?) async -> Data { response }
+    }
+
+    @Test func openingAFrameFailsClosedOnMismatchedMetadata() async throws {
+        let link = try #require(OnboardLink(slug: "demo", sessionID: SyntheticOnboardData.sessionID))
+        let valid: [String: Any] = ["v": 1, "ok": true, "session_uuid": link.sessionID, "seq": 7, "ts_ms": 24,
+                                    "png": SyntheticOnboardData.pixel.base64EncodedString()]
+        let invalid: [(String, Any)] = [("session_uuid", UUID().uuidString), ("seq", 9), ("ts_ms", 72),
+                                        ("png", Data("not a PNG".utf8).base64EncodedString())]
+        for (key, wrong) in invalid {
+            var fields = valid
+            fields[key] = wrong
+            let client = OnboardClient(backend: Reply(response: try JSONSerialization.data(withJSONObject: fields))).bound(to: link)
+            await #expect(throws: FatfishError.unreadable) { try await client.preview(7, at: 24) }
+        }
     }
 }

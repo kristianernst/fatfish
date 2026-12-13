@@ -384,10 +384,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             orb = panel
             return
         }
-        guard orb.frame.size != size else { return }
+        let fitted = OnboardHUDPanel.frame(for: size, in: screen.visibleFrame, inset: Metric.orbInset)
+        guard orb.frame != fitted else { return }
         orbShrinkTask?.cancel()
         orbShrinkTask = nil
-        if size.width >= orb.frame.width, size.height >= orb.frame.height {
+        if fitted.width >= orb.frame.width, fitted.height >= orb.frame.height {
             orb.place(size: size, in: screen.visibleFrame, inset: Metric.orbInset)
             orb.orderFrontRegardless()
         } else {

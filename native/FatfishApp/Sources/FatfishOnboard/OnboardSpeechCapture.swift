@@ -23,7 +23,7 @@ public final class OnboardSpeechCapture {
     }
 
     public struct Word: Hashable, Sendable {
-        /// Milliseconds since listening began.
+        /// Milliseconds since listening began (wall-clock adjusted across pause/gate gaps).
         public let startMs: Int64
         public let endMs: Int64
         public let text: String
@@ -31,8 +31,17 @@ public final class OnboardSpeechCapture {
         public let pass: Int
     }
 
+    private struct PendingEmission {
+        let words: [Word]
+        let settled: String?
+    }
+
+    private static let pendingPauseGrace = Duration.milliseconds(200)
+    private static let maxPendingEmissions = 64
+
     private let onWord: @MainActor (Word) -> Void
-    private let onSentence: @MainActor (String) -> Void
+    private let onSentence: (@MainActor (String) -> Void)?
+    private let onSettledWords: (@MainActor ([Word]) -> Void)?
     private let onEnd: (@MainActor () -> Void)?
     private let engine = AVAudioEngine()
     private var feed: Feed?
@@ -43,18 +52,27 @@ public final class OnboardSpeechCapture {
     private var startGeneration: UInt64 = 0
     private var tapInstalled = false
     private var isPaused = false
-    /// Where the fast pass has got to, so a guess is sent once and not again each time it is revised.
+    private var isGatePending = false
+    private var pendingPauseTask: Task<Void, Never>?
+    private var pendingEmissions: [PendingEmission] = []
+    private var clock = OnboardSpeechClock()
+    /// True once audio has been unpaused at least once in this session.
+    public private(set) var hasUnpausedOnce = false
+    /// Where the fast pass has got to (raw audio ms), so a guess is sent once and not again each time it is revised.
     private var guessedThroughMs: Int64 = 0
 
     /// `onWord` gets every word with its time; `onSentence` gets each settled stretch of speech;
+    /// `onSettledWords` supplies only time-aligned words for the walkthrough privacy check.
     /// `onEnd` fires when speech stops unexpectedly on a recognition error.
     public init(
         onWord: @escaping @MainActor (Word) -> Void,
-        onSentence: @escaping @MainActor (String) -> Void,
+        onSentence: (@MainActor (String) -> Void)? = nil,
+        onSettledWords: (@MainActor ([Word]) -> Void)? = nil,
         onEnd: (@MainActor () -> Void)? = nil
     ) {
         self.onWord = onWord
         self.onSentence = onSentence
+        self.onSettledWords = onSettledWords
         self.onEnd = onEnd
     }
 
@@ -69,6 +87,12 @@ public final class OnboardSpeechCapture {
         startGeneration &+= 1
         let generation = startGeneration
         isPaused = startPaused
+        isGatePending = false
+        hasUnpausedOnce = false
+        pendingEmissions.removeAll(keepingCapacity: false)
+        pendingPauseTask?.cancel()
+        pendingPauseTask = nil
+        clock.reset()
 
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: break
@@ -105,21 +129,25 @@ public final class OnboardSpeechCapture {
                 results = Task { [weak self] in
                     do {
                         for try await result in transcriber.results {
+                            guard self?.startGeneration == generation, !Task.isCancelled else { break }
                             self?.heard(Self.words(in: result.text, pass: result.isFinal ? 2 : 1), settled: result.isFinal ? String(result.text.characters) : nil)
+                        }
+                        if !Task.isCancelled {
+                            self?.failed(generation: generation)
                         }
                     } catch {
                         self?.failed(generation: generation)
                     }
                 }
-                feed = Feed(target: .analyzer(continuation, converter, format))
+                feed = Feed(target: .analyzer(continuation, converter, format), initiallyMuted: startPaused)
             } else {
                 guard generation == startGeneration else { return .unavailable }
-                guard let fallback = await makeFallbackFeed(locale: locale, generation: generation) else { return .unavailable }
+                guard let fallback = await makeFallbackFeed(locale: locale, generation: generation, initiallyMuted: startPaused) else { return .unavailable }
                 feed = fallback
             }
         } else {
             guard generation == startGeneration else { return .unavailable }
-            guard let fallback = await makeFallbackFeed(locale: locale, generation: generation) else { return .unavailable }
+            guard let fallback = await makeFallbackFeed(locale: locale, generation: generation, initiallyMuted: startPaused) else { return .unavailable }
             feed = fallback
         }
 
@@ -129,12 +157,18 @@ public final class OnboardSpeechCapture {
             return .unavailable
         }
 
+        // A privacy check can begin during any of the authorization or setup awaits.
+        // Only the current gate may grant the first audio buffer.
+        feed.setMuted(true)
         engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: input) { buffer, _ in feed.take(buffer) }
         tapInstalled = true
         self.feed = feed
-        if !isPaused {
+        if !isPaused && !isGatePending {
             do {
+                feed.setMuted(false)
                 try engine.start()
+                hasUnpausedOnce = true
+                clock.noteResumed(atWallMs: Self.nowWallMs())
             } catch {
                 stop()
                 return .unavailable
@@ -143,7 +177,7 @@ public final class OnboardSpeechCapture {
         return .listening
     }
 
-    private func makeFallbackFeed(locale: Locale, generation: UInt64) async -> Feed? {
+    private func makeFallbackFeed(locale: Locale, generation: UInt64, initiallyMuted: Bool) async -> Feed? {
         guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.supportsOnDeviceRecognition, recognizer.isAvailable else { return nil }
         guard await Self.speechAuthorized(), generation == startGeneration else { return nil }
         let request = SFSpeechAudioBufferRecognitionRequest()
@@ -152,7 +186,8 @@ public final class OnboardSpeechCapture {
         request.shouldReportPartialResults = true
         recognition = recognizer.recognitionTask(with: request) { [weak self] result, error in
             let words: [Word]? = result?.bestTranscription.segments.compactMap { segment in
-                guard segment.timestamp.isFinite, segment.duration.isFinite, segment.timestamp >= 0, segment.duration >= 0 else { return nil }
+                guard segment.timestamp >= 0, segment.duration >= 0,
+                    segment.timestamp + segment.duration < 1e12 else { return nil }
                 let startMs = Int64((segment.timestamp * 1000).rounded(.towardZero))
                 let endMs = Int64(((segment.timestamp + segment.duration) * 1000).rounded(.towardZero))
                 let confidence = Double(segment.confidence)
@@ -163,34 +198,108 @@ public final class OnboardSpeechCapture {
             let settled = result?.isFinal == true ? result?.bestTranscription.formattedString : nil
             let didFail = error != nil
             Task { @MainActor in
+                guard self?.startGeneration == generation else { return }
                 if let words { self?.heard(words, settled: settled) }
                 if didFail { self?.failed(generation: generation) }
             }
         }
-        return Feed(target: .recognizer(request))
+        return Feed(target: .recognizer(request), initiallyMuted: initiallyMuted)
     }
 
     /// Holds the microphone while capture is paused or blocked, without ending the transcription.
     /// Surfaces unpause failures via `onEnd` instead of leaving the UI stuck in listening state.
     public func setPaused(_ paused: Bool) {
         isPaused = paused
-        guard feed != nil else { return }
         if paused {
-            engine.pause()
+            pendingPauseTask?.cancel()
+            pendingPauseTask = nil
+            isGatePending = false
+            pendingEmissions.removeAll(keepingCapacity: false)
+        }
+        guard let feed else { return }
+        if paused {
+            feed.setMuted(true)
+            clock.notePaused(atWallMs: Self.nowWallMs(), audioMs: feed.currentAudioMs)
+            if engine.isRunning {
+                engine.pause()
+            }
+        } else if !isGatePending {
+            resumeAudioFlow(feed: feed)
+        }
+    }
+
+    /// Transiently mutes audio input while an Accessibility gate check is in flight without
+    /// immediately tearing down and restarting `AVAudioEngine` (preventing CoreAudio dropouts on
+    /// harmless clicks/tab switches while guaranteeing zero audio enters the recognizer while pending).
+    public func setGatePending(_ pending: Bool) {
+        guard let feed else {
+            isGatePending = pending
+            return
+        }
+        if pending {
+            guard !isPaused, !isGatePending else { return }
+            isGatePending = true
+            feed.setMuted(true)
+            // The input timeline stops now. Only stopping the engine itself can wait.
+            clock.notePaused(atWallMs: Self.nowWallMs(), audioMs: feed.currentAudioMs)
+            let gen = startGeneration
+            pendingPauseTask?.cancel()
+            pendingPauseTask = Task { [weak self] in
+                try? await Task.sleep(for: Self.pendingPauseGrace)
+                guard let self, !Task.isCancelled, self.startGeneration == gen, self.isGatePending, !self.isPaused else { return }
+                self.pendingPauseTask = nil
+                if self.engine.isRunning {
+                    self.engine.pause()
+                }
+            }
         } else {
+            pendingPauseTask?.cancel()
+            pendingPauseTask = nil
+            let wasPending = isGatePending
+            isGatePending = false
+            guard !isPaused else {
+                pendingEmissions.removeAll(keepingCapacity: false)
+                return
+            }
+            if wasPending {
+                resumeAudioFlow(feed: feed)
+                let buffered = pendingEmissions
+                pendingEmissions.removeAll(keepingCapacity: false)
+                for item in buffered {
+                    emitHeard(item.words, settled: item.settled)
+                }
+            }
+        }
+    }
+
+    private func resumeAudioFlow(feed: Feed) {
+        if !engine.isRunning {
             do {
                 try engine.start()
             } catch {
                 failed(generation: startGeneration)
+                return
             }
         }
+        if !hasUnpausedOnce {
+            hasUnpausedOnce = true
+        }
+        clock.noteResumed(atWallMs: Self.nowWallMs())
+        feed.setMuted(false)
     }
 
     public func stop() {
         startGeneration &+= 1
         isPaused = false
+        isGatePending = false
+        hasUnpausedOnce = false
+        pendingPauseTask?.cancel()
+        pendingPauseTask = nil
+        pendingEmissions.removeAll(keepingCapacity: false)
+        clock.reset()
         let existingFeed = feed
         feed = nil
+        existingFeed?.setMuted(true)
         if tapInstalled {
             engine.inputNode.removeTap(onBus: 0)
             tapInstalled = false
@@ -218,13 +327,38 @@ public final class OnboardSpeechCapture {
 
     private func heard(_ words: [Word], settled: String?) {
         guard feed != nil, !isPaused else { return }
+        if isGatePending {
+            if pendingEmissions.count < Self.maxPendingEmissions {
+                pendingEmissions.append(PendingEmission(words: words, settled: settled))
+            }
+            return
+        }
+        emitHeard(words, settled: settled)
+    }
+
+    private func emitHeard(_ words: [Word], settled: String?) {
+        guard feed != nil, !isPaused, !isGatePending else { return }
+        var maxPass1End = guessedThroughMs
+        var finalWords: [Word] = []
         for word in words where !word.text.isEmpty {
             // A settled word is always sent. A guess is sent the first time its stretch of audio is reached.
             guard word.pass == 2 || word.startMs >= guessedThroughMs else { continue }
-            onWord(word)
+            let adjStart = clock.adjustedMilliseconds(forAudioMs: word.startMs)
+            let adjEnd = max(adjStart, clock.adjustedMilliseconds(forAudioMs: word.endMs))
+            let adjusted = Word(startMs: adjStart, endMs: adjEnd, text: word.text, confidence: word.confidence, pass: word.pass)
+            onWord(adjusted)
+            if word.pass == 2, onSettledWords != nil { finalWords.append(adjusted) }
+            if word.pass == 1 {
+                maxPass1End = max(maxPass1End, word.endMs)
+            }
         }
-        if let last = words.last, last.pass == 1 { guessedThroughMs = max(guessedThroughMs, last.endMs) }
-        if let settled, !settled.allSatisfy(\.isWhitespace) { onSentence(settled) }
+        guessedThroughMs = maxPass1End
+        if !finalWords.isEmpty { onSettledWords?(finalWords) }
+        if let settled, !settled.allSatisfy(\.isWhitespace) { onSentence?(settled) }
+    }
+
+    private static func nowWallMs() -> Int64 {
+        Int64(Date.now.timeIntervalSince1970 * 1000)
     }
 
     /// A transcriber for `locale`, only if its model is already on this Mac.
@@ -278,18 +412,49 @@ private final class Feed: @unchecked Sendable {
         case recognizer(SFSpeechAudioBufferRecognitionRequest)
     }
 
-    private let target: Target
+    private struct GateState: Sendable {
+        var isMuted: Bool
+        var audioSeconds: Double = 0
+    }
 
-    init(target: Target) {
+    private let target: Target
+    private let gate: OSAllocatedUnfairLock<GateState>
+
+    init(target: Target, initiallyMuted: Bool = false) {
         self.target = target
+        self.gate = OSAllocatedUnfairLock(initialState: GateState(isMuted: initiallyMuted))
+    }
+
+    var currentAudioMs: Int64 {
+        let secs = gate.withLock { $0.audioSeconds }
+        return secs.isFinite && secs > 0 ? Int64((secs * 1000).rounded(.towardZero)) : 0
+    }
+
+    func setMuted(_ muted: Bool) {
+        gate.withLock { $0.isMuted = muted }
     }
 
     func take(_ buffer: AVAudioPCMBuffer) {
+        let frameLength = buffer.frameLength
+        let srcRate = buffer.format.sampleRate
+        guard frameLength > 0, srcRate.isFinite, srcRate > 0 else { return }
+
+        let muted = gate.withLock { state -> Bool in
+            if state.isMuted { return true }
+            state.audioSeconds += Double(frameLength) / srcRate
+            return false
+        }
+        guard !muted else { return }
+
         switch target {
         case .recognizer(let request):
             request.append(buffer)
         case .analyzer(let continuation, let converter, let format):
-            let capacity = AVAudioFrameCount((Double(buffer.frameLength) * format.sampleRate / buffer.format.sampleRate).rounded(.up)) + 1
+            let dstRate = format.sampleRate
+            guard dstRate.isFinite, dstRate > 0 else { return }
+            let estimated = (Double(frameLength) * dstRate / srcRate).rounded(.up) + 1
+            guard estimated.isFinite, estimated > 0, estimated < Double(UInt32.max / 2) else { return }
+            let capacity = AVAudioFrameCount(estimated)
             guard let converted = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
             let given = OSAllocatedUnfairLock(initialState: false)
             var error: NSError?
@@ -303,11 +468,14 @@ private final class Feed: @unchecked Sendable {
                 status.pointee = alreadyGiven ? .noDataNow : .haveData
                 return alreadyGiven ? nil : buffer
             }
-            if error == nil, converted.frameLength > 0 { continuation.yield(AnalyzerInput(buffer: converted)) }
+            if error == nil, converted.frameLength > 0, !gate.withLock({ $0.isMuted }) {
+                continuation.yield(AnalyzerInput(buffer: converted))
+            }
         }
     }
 
     func end() {
+        gate.withLock { $0.isMuted = true }
         switch target {
         case .analyzer(let continuation, _, _): continuation.finish()
         case .recognizer(let request): request.endAudio()
