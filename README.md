@@ -63,9 +63,15 @@ npx skills add kristianernst/fatfish --skill fatfish
 npx skills add kristianernst/fatfish --skill onboard
 ```
 
-On macOS, start `/onboard` from your agent or click the **blue orb** in Fatfish (⌃⌥⌘O). Both can use the same local draft. Share a window or choose apps, then optionally narrate. The floating orb and blue screen edge indicate live capture. Pause from the orb or choose **Stop and review** to see how clicks, visible screen changes and narration line up. You can also answer questions using just text.
+### Show an agent how a task works
 
-**Copy link** lets an agent continue that walkthrough. Once stopped, a local agent can read `fatfish onboard review "fatfish://onboard/<slug>/<uuid>" --json` or use MCP `get_item` with that link. Draft links expire when the temporary recording is removed. Review the proposed brief and confirm in your terminal to save it permanently.
+Start `/onboard` from your agent or click the **blue orb** in the Mac app (⌃⌥⌘O). Both open a local draft with recording off. Type an answer and choose **Review answers** for a text-only interview. To demonstrate, share one window or choose apps in the system picker. Narration is optional. A soft blue glow marks active capture. Use the floating orb to add a note, pause, or choose **Done**.
+
+Step through the before and after pictures, inspect the click location, and compare what changed with what you said. Choose **Clarify this step** to explain why it matters or what should happen. A question can point to a specific picture. Notes written in the orb stay separate from interview answers. Removing a picture keeps your words. You can edit or leave out an answer separately.
+
+Choose **Copy link** in the window or right-click the floating orb and choose **Copy Link**. A local agent can ask questions while you work. Once you stop, it can read `fatfish onboard review "fatfish://onboard/<slug>/<uuid>" --json` or MCP `get_item(link=...)`. The first read returns text. An agent can request a particular retained picture with `get_item(link=..., frame_seq=2, with_image=true)` for a reference like `[f-0002]`. Reopen a stopped link on this Mac to review it with capture off.
+
+**Save brief…** prepares a command for Terminal. Check the brief and the number of pictures before confirming. Fatfish saves the approved brief, selected pictures with their screen text, and references to those pictures. The raw transcript and draft scene notes stay out of the journal. If the brief changes, review it again. Draft links expire when the temporary recording is removed. If that happens while the window is open, you can still copy your local text.
 
 See [plugins/fatfish/skills/fatfish/SKILL.md](plugins/fatfish/skills/fatfish/SKILL.md) and [plugins/fatfish/skills/onboard/SKILL.md](plugins/fatfish/skills/onboard/SKILL.md). Agents never run `init` or toggle sources on their own.
 
