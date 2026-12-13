@@ -154,20 +154,33 @@ const BROWSER_BUNDLES: &[&str] = &[
     "com.apple.safaritechnologypreview",
     "company.thebrowser.browser",
     "company.thebrowser.dia",
+    "ai.perplexity.comet",
     "com.microsoft.edgemac",
     "com.brave.browser",
     "org.mozilla.firefox",
     "org.mozilla.firefoxdeveloperedition",
+    "org.mozilla.firefoxbeta",
     "org.mozilla.nightly",
     "org.chromium.chromium",
     "com.kagi.kagimacos",
     "app.zen-browser.zen",
     "com.vivaldi.vivaldi",
     "com.operasoftware.opera",
+    "com.operasoftware.operagx",
+    "com.operasoftware.operaair",
     "com.duckduckgo.macos.browser",
     "net.mullvad.mullvadbrowser",
+    "net.waterfox.waterfox",
+    "org.mozilla.floorp",
+    "com.sigmaos.sigmaos.macos",
+    "io.wavebox.wavebox",
+    "com.pushplaylabs.sidekick",
+    "net.imput.helium",
+    "com.electron.min",
     "google-chrome",
     "google-chrome-stable",
+    "google-chrome-beta",
+    "google-chrome-unstable",
     "chromium",
     "chromium-browser",
     "firefox",
@@ -176,9 +189,15 @@ const BROWSER_BUNDLES: &[&str] = &[
     "brave",
     "microsoft-edge",
     "vivaldi-stable",
+    "vivaldi",
     "opera",
+    "waterfox",
+    "floorp",
     "org.gnome.epiphany",
     "epiphany",
+    "org.kde.falkon",
+    "falkon",
+    "qutebrowser",
     "librewolf",
     "io.gitlab.librewolf-community",
 ];
@@ -326,11 +345,15 @@ pub fn is_browser(bundle_id: &str, app_name: &str) -> bool {
     matches!(
         app.as_str(),
         "google chrome"
+            | "google chrome beta"
+            | "google chrome dev"
+            | "google chrome canary"
             | "chrome"
             | "chromium"
             | "firefox"
             | "mozilla firefox"
             | "firefox developer edition"
+            | "firefox nightly"
             | "brave"
             | "brave browser"
             | "safari"
@@ -339,13 +362,24 @@ pub fn is_browser(bundle_id: &str, app_name: &str) -> bool {
             | "edge"
             | "vivaldi"
             | "opera"
+            | "opera gx"
+            | "opera air"
             | "arc"
             | "dia"
+            | "comet"
             | "zen"
             | "zen browser"
             | "orion"
             | "duckduckgo"
             | "mullvad browser"
+            | "waterfox"
+            | "floorp"
+            | "sigmaos"
+            | "wavebox"
+            | "sidekick"
+            | "helium"
+            | "falkon"
+            | "qutebrowser"
             | "epiphany"
             | "web"
             | "librewolf"

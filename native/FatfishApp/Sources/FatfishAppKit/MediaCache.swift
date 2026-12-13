@@ -11,7 +11,7 @@ public final class MediaCache {
     public static let defaultMaxCachedPictures = 12
     public static let defaultMaxCachedFullPictures = 4
     public static let defaultMaxMissingPictures = 256
-    public static let defaultMaxCachedIcons = 64
+    public static let defaultMaxCachedIcons = 128
 
     /// Downsampled thumbnails of recently visited moments' windows.
     public private(set) var pictures: [MomentItem.ID: NSImage] = [:]

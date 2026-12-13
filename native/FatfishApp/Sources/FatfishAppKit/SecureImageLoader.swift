@@ -248,8 +248,78 @@ public enum SecureImageLoader {
         }
     }
 
+    /// Cached index of installed `.app` bundles keyed by lowercased filename stem, `CFBundleDisplayName`,
+    /// and `CFBundleName` across standard macOS application folders (including Setapp, JetBrains Toolbox,
+    /// Chrome Apps, Utilities, and CoreServices). Built once lazily off `@MainActor`.
+    private static let installedAppIndex: [String: URL] = buildInstalledAppIndex()
+
+    private static func buildInstalledAppIndex() -> [String: URL] {
+        let fm = FileManager.default
+        let homeApps = fm.homeDirectoryForCurrentUser.appending(path: "Applications").path
+        let roots = [
+            "/Applications",
+            "/Applications/Utilities",
+            "/Applications/Setapp",
+            homeApps,
+            homeApps + "/JetBrains Toolbox",
+            homeApps + "/Chrome Apps.localized",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            "/System/Library/CoreServices",
+        ]
+        var index: [String: URL] = [:]
+
+        func register(_ appURL: URL) {
+            let stem = appURL.deletingPathExtension().lastPathComponent
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if !stem.isEmpty, index[stem] == nil {
+                index[stem] = appURL
+            }
+            if let bundle = Bundle(url: appURL), let info = bundle.infoDictionary {
+                for key in ["CFBundleDisplayName", "CFBundleName"] {
+                    if let raw = info[key] as? String {
+                        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if !name.isEmpty, index[name] == nil {
+                            index[name] = appURL
+                        }
+                    }
+                }
+            }
+        }
+
+        for root in roots {
+            let rootURL = URL(fileURLWithPath: root)
+            guard let children = try? fm.contentsOfDirectory(
+                at: rootURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for child in children {
+                if child.pathExtension.caseInsensitiveCompare("app") == .orderedSame {
+                    register(child)
+                } else if (root == "/Applications" || root == homeApps),
+                    let vals = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                    vals.isDirectory == true,
+                    vals.isSymbolicLink != true,
+                    let nested = try? fm.contentsOfDirectory(
+                        at: child,
+                        includingPropertiesForKeys: nil,
+                        options: [.skipsHiddenFiles]
+                    )
+                {
+                    for entry in nested where entry.pathExtension.caseInsensitiveCompare("app") == .orderedSame {
+                        register(entry)
+                    }
+                }
+            }
+        }
+        return index
+    }
+
     /// Resolves an installed macOS `.app` bundle URL via explicit `bundleID`, `SupportedApps`
-    /// bundle IDs, or standard Applications folder lookup.
+    /// bundle IDs, direct Applications probe, or the cached multi-directory `.app` index so ANY
+    /// installed Mac app gets its authentic `.app` icon even when not running or listed.
     public static func resolveInstalledBundleURL(forAppName app: String, bundleID: String? = nil) -> URL? {
         guard isSafeAppName(app) else { return nil }
         let workspace = NSWorkspace.shared
@@ -266,10 +336,26 @@ public enum SecureImageLoader {
             }
         }
         let homeApps = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Applications").path
-        let folders = ["/Applications", "/System/Applications", "/System/Applications/Utilities", homeApps]
-        return folders
-            .map { URL(fileURLWithPath: $0).appendingPathComponent(app + ".app") }
-            .first { FileManager.default.fileExists(atPath: $0.path) }
+        let folders = [
+            "/Applications",
+            "/Applications/Utilities",
+            "/Applications/Setapp",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            homeApps,
+            homeApps + "/JetBrains Toolbox",
+        ]
+        if let direct = folders
+            .map({ URL(fileURLWithPath: $0).appendingPathComponent(app + ".app") })
+            .first(where: { FileManager.default.fileExists(atPath: $0.path) })
+        {
+            return direct
+        }
+        var key = app.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if key.hasSuffix(".app") {
+            key = String(key.dropLast(4))
+        }
+        return installedAppIndex[key]
     }
 
     /// Rejects path separators, NUL bytes, `.` and `..` before probing `/Applications`.
