@@ -756,7 +756,7 @@ final class AppModel {
                         return AutoCaptureMonitor.Context(
                             windowSourceOn: self.source(.window).isOn,
                             autoCaptureEnabled: self.autoCaptureEnabled,
-                            onboardRecording: self.onboard.flow.capture == .running,
+                            onboardRecording: self.onboard.flow.showsHUD || self.onboard.isStartingShare || self.onboard.isStartingMic,
                             pausedUntil: self.autoCapturePausedUntil,
                             userExcludedApps: Set(self.autoCaptureExcludedApps)
                         )
@@ -1078,7 +1078,16 @@ final class AppModel {
         showToast("Copied link\(suffix)")
     }
 
+    func copyWalkthroughLink() {
+        guard let draft = onboard.draft else { return }
+        onboard.ensurePollTask(generation: onboard.sessionGeneration)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(draft.string, forType: .string)
+        showToast("Copied walkthrough link")
+    }
+
     func copyCurrentLink() {
+        if isShowingOnboard, onboard.isOpen { return copyWalkthroughLink() }
         if let item = lightboxItem {
             copyLink(for: item)
         } else if let item = inspected {
@@ -1093,6 +1102,26 @@ final class AppModel {
     /// Resolves an incoming `fatfish://item/<id>` or `fatfish://items/<id1>,<id2>` URI by focusing
     /// the matching moment(s) and opening the targeted capture in the timeline.
     func openFatfishURL(_ url: URL) async {
+        if let link = OnboardLink(url) {
+            dismissMenu()
+            sheet = nil
+            if onboard.isOpen || isOpeningOnboard {
+                isShowingOnboard = true
+                if onboard.draft != link { showToast("Finish your open task before starting another.") }
+                return
+            }
+            isOpeningOnboard = true
+            defer { isOpeningOnboard = false }
+            do {
+                let attached = try await onboard.client.bound(to: link).attach()
+                guard !onboard.isOpen else { return }
+                onboard.open(recentWork: Array(moments.prefix(8)), attached: attached)
+                isShowingOnboard = true
+            } catch {
+                showToast("That walkthrough is no longer waiting.")
+            }
+            return
+        }
         let targetIDs = FatfishLink.parseItemIDs(from: url)
         guard !targetIDs.isEmpty else { return }
         isShowingOnboard = false

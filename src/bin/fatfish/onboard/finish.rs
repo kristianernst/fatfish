@@ -11,7 +11,7 @@ use fatfish::engine::{Engine, Paths};
 use fatfish::onboard::compact::{
     CommitOptions, MAX_BRIEF_BYTES, commit_to_journal, plan_compaction, validate_task_brief_v1,
 };
-use fatfish::onboard::hot::{HOLD_24H_MS, HotStore, shred_hot_session};
+use fatfish::onboard::hot::{HOLD_24H_MS, shred_hot_session};
 use fatfish::onboard::now_wall_ms;
 use fatfish::onboard::segment::segment_and_align;
 use serde_json::json;
@@ -24,8 +24,7 @@ use super::{
 
 pub(super) fn stop(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
     let now = now_wall_ms();
     store
         .set_stopped(now)
@@ -70,8 +69,7 @@ pub(super) fn brief(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
     };
     let parsed =
         validate_task_brief_v1(&text).map_err(|e| CmdFail::rejected("invalid_brief", e))?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
     store
         .set_draft_brief(&parsed.raw_markdown)
         .map_err(|e| CmdFail::blocked("internal", e))?;
@@ -93,6 +91,36 @@ pub(super) fn brief(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
     Ok(0)
 }
 
+/// Apply the same zero-width removal as a live recorder to a retained keyframe.
+pub(super) fn omit(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
+    let slug = require_slug(args)?;
+    let seq: i64 = args
+        .one("--frame")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| CmdFail::usage("Missing --frame"))?;
+    if args.one("--session-id").is_none() {
+        return Err(CmdFail::usage("Missing --session-id"));
+    }
+    let store = super::open_store(args, root, key, slug, false)?;
+    let internal = |e| CmdFail::blocked("internal", e);
+    if store.meta().map_err(internal)?.status != "stopped" {
+        return Err(CmdFail::rejected(
+            "not_stopped",
+            "Remove frames before finalizing the walkthrough",
+        ));
+    }
+    let frame = store
+        .frame_by_seq(seq)
+        .map_err(internal)?
+        .ok_or_else(|| CmdFail::rejected("not_found", "Frame not found"))?;
+    store
+        .taint_range(frame.ts_ms, frame.ts_ms)
+        .map_err(internal)?;
+    segment_and_align(&store).map_err(internal)?;
+    emit_json(&json!({"v":1, "ok":true,"slug":slug, "removed_frame":seq}))?;
+    Ok(0)
+}
+
 pub(super) fn pin(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
     let seq: i64 = args
@@ -100,8 +128,7 @@ pub(super) fn pin(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, Cmd
         .and_then(|s| s.parse().ok())
         .or_else(|| args.positionals.first().and_then(|s| s.parse().ok()))
         .ok_or_else(|| CmdFail::usage("Usage: fatfish onboard pin --slug <slug> --frame <seq>"))?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
     let ok = store
         .pin_frame(seq)
         .map_err(|e| CmdFail::blocked("internal", e))?;
@@ -135,8 +162,7 @@ pub(super) fn finish(
     let slug = require_slug(args)?;
     let target_frames = parse_keep_frames(args)?;
     let hold_24h = parse_hold_24h(args)?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
     let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
     let parsed = validate_task_brief_v1(&meta.draft_brief_md)
         .map_err(|e| CmdFail::rejected("invalid_brief", e))?;
@@ -183,8 +209,7 @@ pub(super) fn confirm(
     let target_frames = parse_keep_frames(args)?;
     let hold_24h = parse_hold_24h(args)?;
     require_human_confirm("commit", slug)?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
     let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
     let effective_hold = hold_24h || meta.hold_until_ms.is_some();
     let mut engine = Engine::open(paths, clock, wait).map_err(CmdFail::from_engine)?;
@@ -231,8 +256,7 @@ pub(super) fn confirm(
 pub(super) fn discard(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
     require_human_confirm("discard", slug)?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
     let uuid = store.session_uuid().to_owned();
     drop(store);
     let report = shred_hot_session(root, &uuid).map_err(|e| CmdFail::blocked("internal", e))?;

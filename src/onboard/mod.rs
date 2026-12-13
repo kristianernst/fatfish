@@ -11,6 +11,7 @@ pub mod compact;
 pub mod detector;
 pub mod hot;
 pub mod record;
+pub mod review;
 pub mod segment;
 pub mod session;
 #[cfg(test)]

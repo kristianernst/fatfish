@@ -210,6 +210,8 @@ fn is_busy_error(err: &str) -> bool {
 
 pub struct PipeRecorder<'a> {
     store: &'a HotStore,
+    desktop: bool,
+    terminal_session: Option<String>,
     session_root: Option<PathBuf>,
     session_cache: Option<(Option<SystemTime>, Option<BoundedSessionState>)>,
     session_mono_cap: Option<(Instant, Duration)>,
@@ -233,6 +235,8 @@ impl<'a> PipeRecorder<'a> {
     pub fn new(store: &'a HotStore, holdback_ms: i64) -> Self {
         Self {
             store,
+            desktop: false,
+            terminal_session: None,
             session_root: None,
             session_cache: None,
             session_mono_cap: None,
@@ -321,6 +325,24 @@ impl<'a> PipeRecorder<'a> {
         self
     }
 
+    /// Claim a waiting draft once, after desktop consent and before acknowledging the pipe.
+    pub fn begin_desktop(&mut self, remaining_secs: u64) -> Result<Option<String>, String> {
+        if remaining_secs == 0 || remaining_secs > super::session::MAX_SESSION_DURATION_SECS {
+            return Err("session_not_active".into());
+        }
+        self.terminal_session = self.load_active_session()?.map(|s| s.session_id);
+        self.store.write_batch(|| {
+            if self.store.meta()?.status != "waiting_for_person" {
+                return Err("not_waiting".into());
+            }
+            self.store.update_status("active")
+        })?;
+        self.desktop = true;
+        self.session_mono_cap
+            .get_or_insert((Instant::now(), Duration::from_secs(remaining_secs)));
+        Ok(self.terminal_session.clone())
+    }
+
     fn refresh_session_state(&mut self) -> Result<Option<&BoundedSessionState>, String> {
         let Some(ref root) = self.session_root else {
             return Ok(None);
@@ -356,7 +378,15 @@ impl<'a> PipeRecorder<'a> {
         let mono = now_mono_ms();
         let state = self.refresh_session_state()?.cloned();
         match state {
-            Some(s) if s.active && !s.paused && session_remaining_ms(&s, now, mono) > 0 => {
+            Some(s)
+                if s.active
+                    && !s.paused
+                    && session_remaining_ms(&s, now, mono) > 0
+                    && self
+                        .terminal_session
+                        .as_ref()
+                        .is_none_or(|id| *id == s.session_id) =>
+            {
                 if self.session_mono_cap.is_none() {
                     let rem_ms = session_remaining_ms(&s, now, mono) as u64;
                     self.session_mono_cap = Some((Instant::now(), Duration::from_millis(rem_ms)));
@@ -379,12 +409,19 @@ impl<'a> PipeRecorder<'a> {
         };
         let now = now_wall_ms();
         let mono = now_mono_ms();
+        if self
+            .terminal_session
+            .as_ref()
+            .is_some_and(|id| *id != state.session_id)
+        {
+            return Ok(false);
+        }
         Ok(app_allowed_with_mono(&state, app, now, mono)
             || (!bundle.is_empty() && app_allowed_with_mono(&state, bundle, now, mono)))
     }
 
     pub fn run_stream<R: BufRead>(&mut self, mut reader: R) -> Result<RecordStats, String> {
-        if self.session_root.is_some() {
+        if self.session_root.is_some() && !self.desktop {
             let _ = self.load_active_session()?;
             let _ = self.retry_busy(|| self.store.update_status("active"));
         }
@@ -462,6 +499,17 @@ impl<'a> PipeRecorder<'a> {
             self.stats.malformed_lines += 1;
             return Ok(false);
         };
+        // A stopped walkthrough cannot be restarted by a queued resume. Still accept
+        // taints and stop so a late privacy signal can purge the holdback.
+        if self.desktop
+            && !matches!(msg, WireMessage::Taint(_) | WireMessage::Stop { .. })
+            && (self.monotonic_cap_expired()
+                || self.load_active_session().is_err()
+                || !self.store.capture_live()?)
+        {
+            self.stats.paused_drops += 1;
+            return Ok(false);
+        }
         match msg {
             WireMessage::Pause {} => self.handle_pause()?,
             WireMessage::Resume {} => self.handle_resume()?,
@@ -477,12 +525,25 @@ impl<'a> PipeRecorder<'a> {
 
     fn handle_pause(&mut self) -> Result<(), String> {
         self.paused = true;
-        self.retry_busy(|| self.store.update_status("paused"))
+        self.set_capture_status("paused")
     }
 
     fn handle_resume(&mut self) -> Result<(), String> {
         self.paused = false;
-        self.retry_busy(|| self.store.update_status("active"))
+        self.set_capture_status("active")
+    }
+
+    fn set_capture_status(&mut self, status: &str) -> Result<(), String> {
+        let store = self.store;
+        let desktop = self.desktop;
+        self.retry_busy(|| {
+            store.write_batch(|| {
+                if desktop && !store.capture_live()? {
+                    return Ok(());
+                }
+                store.update_status(status)
+            })
+        })
     }
 
     fn handle_stop(&mut self, ts_ms: Option<i64>) -> Result<bool, String> {
@@ -1197,6 +1258,42 @@ mod tests {
         )
         .unwrap();
         (root, store)
+    }
+
+    #[test]
+    fn desktop_consent_is_single_use_and_stops_admitting_media_at_expiry_or_external_stop() {
+        for expired in [true, false] {
+            let (root, store) = temp_store("desktop");
+            store.update_status("waiting_for_person").unwrap();
+            let mut recorder = PipeRecorder::new(&store, 0);
+            recorder.begin_desktop(1800).unwrap();
+            assert!(PipeRecorder::new(&store, 0).begin_desktop(1800).is_err());
+            assert!(!root.join("session-state.json").exists());
+            if expired {
+                recorder.session_mono_cap = Some((Instant::now(), Duration::ZERO));
+            } else {
+                store.set_stopped(1000).unwrap();
+            }
+            let stats = recorder
+                .run_stream(Cursor::new(
+                    br#"{"type":"resume"}
+{"type":"event","ts_ms":1200,"kind":"click","app":"Design"}
+{"type":"transcript_word","start_ms":1300,"end_ms":1500,"word":"hello"}
+{"type":"frame","ts_ms":1800,"app":"Design","png_b64":"AA=="}
+{"type":"taint","ts_ms":2000,"window_ms":500,"reason":"secure_field"}
+{"type":"stop"}
+"#,
+                ))
+                .unwrap();
+            assert_eq!(stats.paused_drops, 4);
+            assert_eq!(stats.taint_events, 1);
+            assert_eq!(store.meta().unwrap().status, "stopped");
+            assert!(store.events(0).unwrap().is_empty());
+            assert!(store.transcript_words(0).unwrap().is_empty());
+            assert!(store.frames(None, 0).unwrap().is_empty());
+            drop(store);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     fn make_png(

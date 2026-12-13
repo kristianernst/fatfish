@@ -221,3 +221,45 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
         #expect(try await client.moments().count == SyntheticFatfishData.moments.count)
     }
 }
+
+@Suite struct WalkthroughLinkTests {
+    @Test func onlyAnExactLocalDraftReferenceIsAccepted() throws {
+        let slug = SyntheticOnboardData.slug
+        let id = SyntheticOnboardData.sessionID
+        let link = "fatfish://onboard/\(slug)/\(id)"
+        #expect(OnboardLink(try #require(URL(string: link)))?.string == link)
+        for bad in [link + "?capture=1", link + "#start", link + "/", link + "/record", "fatfish://onboard/\(slug)", "fatfish://onboard/../\(id)",
+                    "fatfish://onboard/bad%2Fname/\(id)", "fatfish://onboard/a/invalid", "fatfish://user@onboard/a/\(id)", "https://onboard/a/\(id)"] {
+            if let url = URL(string: bad) { #expect(OnboardLink(url) == nil) }
+        }
+    }
+
+    @Test func interviewUsesTheAgentsDraftAndReviewsOnlyRetainedFrames() async throws {
+        let backend = SyntheticOnboardBackend()
+        let agent = OnboardClient(backend: backend)
+        let session = try await agent.start(mode: .interview)
+        let draft = try #require(OnboardLink(slug: session.slug, sessionID: session.sessionUuid))
+        let runs = Runs(backend)
+        let app = OnboardClient(backend: runs).bound(to: draft)
+        _ = await backend.run(["onboard","say","--slug",draft.slug,"--role","agent","--text","Which step?"], stdin: nil)
+        #expect(try await app.attach() == session)
+        #expect(try await app.poll(slug: draft.slug).turns.first?.text == "Which step?")
+        #expect(await backend.recordedFrames().isEmpty)
+        _ = try await app.say("Payment", slug: draft.slug)
+        #expect(try await agent.poll(slug: draft.slug).turns.last?.text == "Payment")
+        let recorder = backend.recorder()
+        for message in SyntheticOnboardData.walkthrough { _ = await recorder.send(message) }
+        let removed = SyntheticOnboardData.frames[1].tsMs
+        _ = await recorder.send(.taint(tsMs: removed, windowMs: 0, reason: .removed))
+        _ = try await recorder.finish()
+        let review = try await app.review()
+        #expect(review.sequence(at: removed) == nil)
+        #expect(review.sequence(at: SyntheticOnboardData.frames[0].tsMs) != nil)
+        #expect(review.steps.first?.visible.contains("Apple Pay") == true)
+        let arguments = await runs.arguments
+        #expect(arguments.allSatisfy { $0.contains("--session-id") && $0.contains(draft.sessionID) })
+        #expect(arguments[1].contains("--turns-only"))
+        let stale = try #require(OnboardLink(slug: session.slug, sessionID: UUID().uuidString))
+        await #expect(throws: FatfishError.notFound) { try await agent.bound(to: stale).attach() }
+    }
+}

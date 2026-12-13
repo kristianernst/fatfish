@@ -96,6 +96,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--home",
     "--wait",
     "--slug",
+    "--session-id",
     "--mode",
     "--hold",
     "--repo",
@@ -169,7 +170,13 @@ impl SubArgs {
                         out.options.push((flag.to_owned(), Some(v.clone())));
                     } else if matches!(
                         flag,
-                        "--crop" | "--export" | "--stdin" | "--confirm" | "--with-images"
+                        "--crop"
+                            | "--export"
+                            | "--stdin"
+                            | "--confirm"
+                            | "--with-images"
+                            | "--desktop"
+                            | "--turns-only"
                     ) {
                         out.options.push((flag.to_owned(), None));
                     } else {
@@ -180,6 +187,17 @@ impl SubArgs {
                 word if out.subcommand.is_none() => out.subcommand = Some(word.to_owned()),
                 word => out.positionals.push(word.to_owned()),
             }
+        }
+        if out.subcommand.as_deref() == Some("review") && !out.positionals.is_empty() {
+            if out.positionals.len() != 1 || out.has("--slug") || out.has("--session-id") {
+                return Err(CmdFail::usage(
+                    "Use one walkthrough link or --slug and --session-id",
+                ));
+            }
+            let (slug, id) = fatfish::onboard::review::parse_link(&out.positionals[0])
+                .map_err(CmdFail::usage)?;
+            out.options.push(("--slug".into(), Some(slug.into())));
+            out.options.push(("--session-id".into(), Some(id.into())));
         }
         Ok(out)
     }
@@ -348,6 +366,32 @@ pub(super) fn parse_hold_24h(args: &SubArgs) -> Result<bool, CmdFail> {
     }
 }
 
+/// Desktop operations are bound to an exact draft, even if a slug is reused.
+fn open_store(
+    args: &SubArgs,
+    root: &Path,
+    key: &[u8; 32],
+    slug: &str,
+    readonly: bool,
+) -> Result<fatfish::onboard::hot::HotStore, CmdFail> {
+    use fatfish::onboard::hot::HotStore;
+    if let Some(id) = args.one("--session-id") {
+        let store = HotStore::open(root, key, id, readonly)
+            .map_err(|e| CmdFail::rejected("not_found", e))?;
+        let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
+        if meta.slug != slug || meta.session_uuid != id || meta.expired_at(now_wall_ms()) {
+            return Err(CmdFail::rejected(
+                "not_found",
+                "Walkthrough link does not match this draft",
+            ));
+        }
+        Ok(store)
+    } else {
+        HotStore::find_by_slug(root, key, slug, readonly)
+            .map_err(|e| CmdFail::rejected("not_found", e))
+    }
+}
+
 fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdFail> {
     let sub = args.subcommand.as_deref().ok_or_else(|| {
         CmdFail::usage("Usage: fatfish onboard <subcommand>. See fatfish onboard --help")
@@ -361,10 +405,16 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
     }
 
     let key = read_agents_key(paths)?;
-    let _ = sweep_expired_sessions(&root, &key, now_wall_ms());
+    // Bound UI polling checks the one requested draft in open_store. Avoid opening
+    // and decrypting every other draft on every interview tick.
+    if sub != "poll" || !args.has("--turns-only") || args.one("--session-id").is_none() {
+        let _ = sweep_expired_sessions(&root, &key, now_wall_ms());
+    }
 
     match sub {
         "start" => session::start(args, paths, &root, &key, clock, wait),
+        "attach" => session::attach(args, &root, &key),
+        "review" => inspect::review(args, &root, &key),
         "record" => session::record(args, &root, &key),
         "poll" => inspect::poll(args, &root, &key),
         "say" => inspect::say_turn(args, &root, &key),
@@ -377,6 +427,7 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
         "note" => inspect::note(args, &root, &key),
         "notes" => inspect::notes(args, &root, &key),
         "brief" => finish::brief(args, &root, &key),
+        "omit" => finish::omit(args, &root, &key),
         "pin" => finish::pin(args, &root, &key),
         "finish" => finish::finish(args, paths, &root, &key, clock, wait),
         "confirm" => finish::confirm(args, paths, &root, &key, clock, wait),

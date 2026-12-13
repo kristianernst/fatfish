@@ -759,7 +759,9 @@ recorder, deterministic scene segmentation, submodular
 keyframe compaction, and atomic cold journal commit.
 
 Subcommands
-  start       Initialize a session and initial guess
+  start       Create a waiting draft and Mac link
+  attach      Open a draft by --slug and --session-id
+  review      Review a stopped walkthrough by link
   record      Pipe frames/events/words into hot.db
   poll        Poll new frames, events, words, turns
   say         Append an agent or human turn
@@ -772,6 +774,7 @@ Subcommands
   note        Persist a per-scene note
   notes       List saved scene notes
   brief       Validate and store draft Task Brief v1
+  omit        Remove one frame after stopping
   pin         Pin a frame for 100% survival
   finish      Preview compaction (or --confirm)
   confirm     Commit to journal and shred (TTY only)

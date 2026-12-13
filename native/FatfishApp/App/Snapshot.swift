@@ -166,9 +166,12 @@ enum Snapshot {
                 model.setupStep = .journal
             },
             RenderCase(name: "setup-permissions-light", scheme: .light, view: setup) { model.setupStep = .permissions },
-            RenderCase(name: "onboard-inapp-light", scheme: .light, view: AnyView(OnboardInAppPlate())) {
+            RenderCase(name: "onboard-ready-light", scheme: .light, view: AnyView(OnboardInAppPlate())) {
                 model.setupStep = nil
                 await model.explainTask()
+                _ = await onboard.starting?.value
+            },
+            RenderCase(name: "onboard-inapp-light", scheme: .light, view: AnyView(OnboardInAppPlate())) {
                 await onboard.shareFrontWindow()
                 onboard.surface = .sheet
             },
@@ -181,15 +184,35 @@ enum Snapshot {
                 onboard.togglePause()
             },
             RenderCase(name: "onboard-edge-states-dark", scheme: .dark, view: AnyView(OnboardEdgeStatesPlate())),
+            RenderCase(name: "onboard-review-light", scheme: .light, view: AnyView(OnboardInAppPlate())) {
+                await onboard.stopAndReview()
+            },
         ]
         let status = await render(cases: plates, model: model, to: directory, failPrefix: "Snapshot failed: ")
         guard status == 0 else { return status }
+        guard onboard.review?.steps.count == 1, !onboard.flow.showsHUD else {
+            print("onboard: walkthrough review failed")
+            return 1
+        }
+        // A second URL cannot replace the draft under review.
+        let current = onboard.draft
+        guard let other = URL(string: "fatfish://onboard/other/12345678-0000-4000-8000-000000000033") else { return 1 }
+        await model.openFatfishURL(other)
+        guard onboard.draft == current, onboard.review != nil else { return 1 }
         // The made-up walkthrough ends as a real one does: committed, and back at the timeline.
         await model.commitOnboard()
         guard !onboard.isOpen, !model.isShowingOnboard else {
             print("onboard: the made-up brief was not committed")
             return 1
         }
+        // Agent-first opens the same draft with every capture gate closed.
+        guard let session = try? await onboard.client.start(mode: .interview),
+            let link = OnboardLink(slug: session.slug, sessionID: session.sessionUuid),
+            let url = URL(string: link.string) else { return 1 }
+        await model.openFatfishURL(url)
+        guard onboard.draft == link, onboard.flow.capture == .waiting, onboard.recorder == nil,
+            onboard.screen == nil, !onboard.isMicOn, !onboard.flow.showsHUD else { return 1 }
+        model.closeOnboard()
         return 0
     }
 }

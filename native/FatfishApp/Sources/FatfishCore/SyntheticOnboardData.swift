@@ -3,6 +3,7 @@ import Foundation
 /// A made-up `/onboard` walkthrough for `--synthetic`, the plates and the tests, on the same
 /// invented work as SyntheticFatfishData. Nothing here was captured or heard.
 public enum SyntheticOnboardData {
+    public static let sessionID = "5d02c11e-0000-4000-8000-000000000033"
     public static let slug = "payment-step-5d02c1"
     static let startMs = Int64(SyntheticFatfishData.now.timeIntervalSince1970 * 1000)
 
@@ -144,11 +145,14 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         switch (arguments.first, arguments.dropFirst().first) {
         case ("session", "status"):
             return Self.line(["active": atTerminal, "paused": false])
-        case ("onboard", "start"):
-            let mode = value("--mode") ?? "walkthrough"
-            session = Session(slug: SyntheticOnboardData.slug, mode: mode)
+        case ("onboard", "start"), ("onboard", "attach"):
+            if arguments[1] == "start" {
+                session = Session(slug: SyntheticOnboardData.slug, mode: value("--mode") ?? "walkthrough")
+            } else if session?.slug != value("--slug") || value("--session-id") != SyntheticOnboardData.sessionID {
+                return Self.refusal("not_found")
+            }
             return Self.line([
-                "slug": SyntheticOnboardData.slug,
+                "slug": SyntheticOnboardData.slug, "session_uuid": SyntheticOnboardData.sessionID,
                 "initial_guess": [
                     "repo": "checkout-web", "branch": "payment-step",
                     "dirty_files": ["M src/PaymentForm.tsx", "M src/CvcHint.tsx"],
@@ -165,10 +169,27 @@ public actor SyntheticOnboardBackend: FatfishBackend {
 
     private func onboard(_ command: String, _ open: inout Session, arguments: [String], value: (String) -> String?, stdin: Data?) -> Data {
         switch command {
+        case "pin", "omit":
+            guard let seq = value("--frame").flatMap(Int64.init), let index = open.frames.firstIndex(where: { $0.seq == seq }) else {
+                return Self.refusal("not_found")
+            }
+            if command == "pin" {
+                open.frames[index].value.userPinned = true
+            } else {
+                open.frames.remove(at: index)
+            }
+            return Self.line(["slug": open.slug])
+        case "review":
+            guard open.stopped else { return Self.refusal("review_unavailable") }
+            let refs = open.frames.map { [$0.value.tsMs, $0.seq] }
+            return Self.line(["frame_refs": refs, "steps": [[
+                "scene": 1, "observation": "Clicked in Design — Checkout payment step",
+                "visible": "Apple Pay · Pay by card", "spoken": "Apple Pay goes above the card form", "after_frame": 2,
+            ] as [String: Any]]])
         case "poll":
             let after = value("--after-seq").flatMap { Int64($0) } ?? 0
             return Self.line([
-                "cursor": open.seq,
+                "cursor": open.seq, "status": open.status,
                 "turns": open.turns.filter { $0.seq > after }.map { stored -> [String: Any] in
                     ["seq": stored.seq, "role": stored.value.role, "text": stored.value.text]
                 },

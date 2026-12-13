@@ -250,11 +250,11 @@ public struct OnboardStart: Decodable, Hashable, Sendable {
     }
 
     public let slug: String
+    public let sessionUuid: String
     public let initialGuess: Guess
 }
 
-/// `session status`: the bounded capture session a person starts in a terminal. Without an active
-/// one `onboard record` stores nothing.
+/// `session status` describes a bounded terminal session. Desktop grants stay on their own pipe.
 public struct OnboardSessionStatus: Decodable, Hashable, Sendable {
     public let active: Bool
     public let paused: Bool
@@ -269,6 +269,9 @@ public struct OnboardPoll: Decodable, Hashable, Sendable {
         public let text: String
     }
 
+    public let status: String?
+    public let proposal: String?
+    public let terminalSession: String?
     public let cursor: Int64
     public let turns: [Turn]
 }
@@ -318,5 +321,46 @@ extension OnboardRecordStats {
             let stats: OnboardRecordStats
         }
         return try RPCCodec.result(Recorded.self, stdout: stdout).stats
+    }
+}
+
+
+/// A draft reference carries no capture authority. Reject alternate encodings and extra actions.
+public struct OnboardLink: Equatable, Sendable {
+    public let slug: String
+    public let id: UUID
+    public var sessionID: String { id.uuidString.lowercased() }
+    public var string: String { "fatfish://onboard/\(slug)/\(sessionID)" }
+
+    public init?(slug: String, sessionID: String) {
+        guard OnboardClient.isValidSlug(slug), let id = UUID(uuidString: sessionID) else { return nil }
+        self.id = id
+        self.slug = slug
+    }
+
+    public init?(_ url: URL) {
+        let path = url.pathComponents
+        guard path.count == 3 else { return nil }
+        self.init(slug: path[1], sessionID: path[2])
+        guard url.absoluteString == string else { return nil }
+    }
+}
+
+public struct WalkthroughReview: Decodable, Sendable {
+    public struct Step: Decodable, Identifiable, Sendable {
+        public let scene: Int
+        public let observation: String
+        public let visible: String
+        public let spoken: String
+        public let beforeFrame: Int?
+        public let afterFrame: Int?
+        public let actionSeq: Int64?
+        public var id: String { "\(scene)-\(actionSeq ?? 0)" }
+    }
+    public let steps: [Step]
+    private let frameRefs: [[Int64]]
+
+    public func sequence(at timestamp: Int64) -> Int64? {
+        frameRefs.first { $0.count == 2 && $0.first == timestamp }?.last
     }
 }

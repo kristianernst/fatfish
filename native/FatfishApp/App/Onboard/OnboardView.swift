@@ -31,12 +31,22 @@ private struct ConversationColumn: View {
         let palette = AppPalette.of(scheme, contrast: contrast)
         let onboard = model.onboard
         VStack(alignment: .leading, spacing: 0) {
-            Text("Explain a task")
-                .font(.sheetTitle)
-                .foregroundStyle(palette.ink.color)
-                .accessibilityAddTraits(.isHeader)
-                .padding(.bottom, 20)
-            if !onboard.recentWork.isEmpty {
+            HStack(spacing: 9) {
+                DreamyOrb(phase: onboard.flow.phase, diameter: 25, stillImage: !onboard.flow.showsHUD)
+                    .accessibilityHidden(true)
+                Text("Explain a task")
+                    .font(.sheetTitle)
+                    .foregroundStyle(palette.ink.color)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .padding(.bottom, 18)
+            if !onboard.isEnded {
+                SidebarGroup(title: "Walkthrough", note: shareNote(onboard.flow.capture)) {
+                    ShareRow().disabled(onboard.isBusy || onboard.isStartingShare || onboard.isStartingMic)
+                }
+                .padding(.bottom, 12)
+            }
+            if !onboard.recentWork.isEmpty && onboard.notice == nil && onboard.flow.capture != .stopped {
                 SidebarGroup(
                     title: "Recent",
                     note: onboard.isEnded ? nil : "Click a moment to add it to the brief."
@@ -71,9 +81,6 @@ private struct ConversationColumn: View {
                 }
                 .padding(.bottom, 18)
             }
-            if !onboard.isEnded {
-                SidebarGroup(title: "Sharing", note: shareNote(onboard.flow.capture)) { ShareRow() }
-            }
             if let notice = onboard.notice {
                 OnboardNoticeCard(notice: notice, perform: onboard.perform, dismiss: onboard.dismissNotice)
                     .fixedSize(horizontal: false, vertical: true)
@@ -99,7 +106,7 @@ private struct ConversationColumn: View {
 
     private func shareNote(_ capture: OnboardFlow.Capture) -> String? {
         switch capture {
-        case .waiting: "Nothing is captured until you share."
+        case .waiting: "Share a window to show the steps. Narration is optional."
         case .running, .paused: "Only what you share. Never keystrokes."
         case .stopped: nil
         }
@@ -222,6 +229,10 @@ private struct ShareRow: View {
             } trailing: {
                 IconButton(title: paused ? "Resume" : "Pause", symbol: paused ? "play.fill" : "pause.fill") { onboard.togglePause() }
             }
+            if onboard.sharing == nil && !paused {
+                Button("Share apps…") { Task { await onboard.chooseApps() } }
+                    .buttonStyle(PillButtonStyle(compact: true))
+            }
         case .stopped:
             line(.symbol("stop"), "Capture has stopped") { EmptyView() } trailing: { EmptyView() }
         }
@@ -283,18 +294,21 @@ private struct PromptCard: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .background(palette.quietFill, in: field)
-                Button {
-                    Task { await onboard.toggleMic() }
-                } label: {
-                    Image(systemName: onboard.isMicOn ? "mic.fill" : "mic")
-                        .font(.control)
-                        .foregroundStyle(onboard.isMicOn ? palette.onControl.color : palette.ink.color)
-                        .frame(width: Metric.controlHeight + 2, height: Metric.controlHeight + 2)
-                        .background(onboard.isMicOn ? palette.control.color : palette.quietFill, in: .circle)
+                if onboard.flow.capture != .stopped {
+                    Button {
+                        Task { await onboard.toggleMic() }
+                    } label: {
+                        Image(systemName: onboard.isMicOn ? "mic.fill" : "mic")
+                            .font(.control)
+                            .foregroundStyle(onboard.isMicOn ? palette.onControl.color : palette.ink.color)
+                            .frame(width: Metric.controlHeight + 2, height: Metric.controlHeight + 2)
+                            .background(onboard.isMicOn ? palette.control.color : palette.quietFill, in: .circle)
+                    }
+                    .buttonStyle(.plain)
+                    .help(onboard.isMicOn ? "Stop listening" : "Talk instead")
+                    .accessibilityLabel(onboard.isMicOn ? "Stop listening" : "Talk instead")
+                    .disabled(onboard.isStartingMic || onboard.isStartingShare || onboard.isBusy)
                 }
-                .buttonStyle(.plain)
-                .help(onboard.isMicOn ? "Stop listening" : "Talk instead")
-                .accessibilityLabel(onboard.isMicOn ? "Stop listening" : "Talk instead")
             }
             if onboard.prompt != nil {
                 HStack {
@@ -324,7 +338,7 @@ private struct Footer: View {
         let palette = AppPalette.of(scheme, contrast: contrast)
         let onboard = model.onboard
         VStack(alignment: .leading, spacing: 10) {
-            if onboard.brief.hasGuesses {
+            if onboard.brief.hasGuesses && onboard.proposal == nil {
                 HStack(spacing: 5) {
                     Image(systemName: "info.circle")
                         .font(.metaIcon)
@@ -337,11 +351,17 @@ private struct Footer: View {
                 IconButton(title: "Discard draft", symbol: "trash") { Task { await model.discardOnboard() } }
                     .disabled(onboard.isBusy)
                 Spacer()
-                Button("Commit") { Task { await model.commitOnboard() } }
-                    .buttonStyle(PillButtonStyle(kind: .primary))
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .help("Commit (⌘↩)")
-                    .disabled(!onboard.brief.canCommit || onboard.isBusy)
+                if onboard.flow.showsHUD {
+                    Button("Stop and review") { Task { await onboard.stopAndReview() } }
+                        .buttonStyle(PillButtonStyle(kind: .primary))
+                        .disabled(onboard.isBusy)
+                } else {
+                    Button("Commit") { Task { await model.commitOnboard() } }
+                        .buttonStyle(PillButtonStyle(kind: .primary))
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .help("Commit (⌘↩)")
+                        .disabled((!onboard.brief.canCommit && onboard.proposal == nil) || onboard.isBusy || onboard.isStartingShare || onboard.isStartingMic)
+                }
             }
         }
     }
@@ -457,14 +477,21 @@ private struct BriefColumn: View {
                     Image(systemName: "doc.text")
                         .font(.metaIcon)
                         .accessibilityHidden(true)
-                    Text("Draft · kept only when you commit")
+                    Text("Local draft · review before saving")
                         .font(.rowTime)
                 }
                 .foregroundStyle(palette.ink3.color)
 
                 Spacer(minLength: 8)
 
-                if brief.canCommit && !model.onboard.isEnded {
+                if model.onboard.draft != nil && !model.onboard.isEnded {
+                    QuietInlineActionButton(title: "Copy link", tooltip: "Continue this walkthrough in /onboard") {
+                        model.copyWalkthroughLink()
+                    } icon: {
+                        Image(systemName: "link").font(.metaIcon).accessibilityHidden(true)
+                    }
+                }
+                if (brief.canCommit || model.onboard.proposal != nil) && !model.onboard.isEnded {
                     QuietInlineActionButton(
                         title: "Copy brief",
                         tooltip: "Copy sanitized Task Brief Markdown"
@@ -482,12 +509,57 @@ private struct BriefColumn: View {
             }
             .padding(.top, 5)
             .padding(.bottom, 10)
-            ForEach(TaskBrief.Section.allCases, id: \.self) { section in
-                BriefSection(section: section, sentences: brief.sentences(in: section), selection: $selection)
+            if let proposal = model.onboard.proposal {
+                Text("Proposed brief").font(.dayHeader).foregroundStyle(palette.ink3.color).padding(.top, 16)
+                Text(verbatim: proposal).font(.readingBody).textSelection(.enabled).padding(.top, 8)
             }
-            if !brief.evidence.isEmpty {
+            if let review = model.onboard.review {
+                Text("What you showed").font(.dayHeader).foregroundStyle(palette.ink3.color).padding(.top, 18)
+                if review.steps.isEmpty {
+                    Text("No steps were retained. You can still describe the task.").font(.readingBody).padding(.top, 8)
+                }
+                ForEach(review.steps) { step in
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(verbatim: step.observation).font(.controlStrong).foregroundStyle(palette.ink.color)
+                        if !step.visible.isEmpty {
+                            Text(verbatim: step.beforeFrame == nil ? "On screen · " + step.visible : "New on screen · " + step.visible)
+                                .font(.control).foregroundStyle(palette.ink2.color)
+                        }
+                        if !step.spoken.isEmpty {
+                            Text(verbatim: "“" + step.spoken + "”").font(.readingBody).foregroundStyle(palette.ink2.color)
+                        }
+                    }
+                    .padding(.vertical, 10)
+                    .textSelection(.enabled)
+                }
+            } else if brief.sentences.isEmpty && brief.evidence.isEmpty && !model.onboard.isEnded && model.onboard.flow.capture != .stopped {
+                VStack(spacing: 10) {
+                    DreamyOrb(phase: model.onboard.flow.phase, diameter: 74, stillImage: !model.onboard.flow.showsHUD)
+                        .accessibilityHidden(true)
+                        .shadow(color: OrbPalette.dreamyBlue.core.color.opacity(0.18), radius: 16, y: 7)
+                        .padding(.bottom, 8)
+                    Text(model.onboard.flow.showsHUD ? "Your walkthrough" : "Show how it works")
+                        .font(.sheetTitle).foregroundStyle(palette.ink.color)
+                    Text(model.onboard.flow.showsHUD
+                        ? "Use the floating orb to add a note, pause or stop. Your steps will appear here for review."
+                        : "Share a window and walk through the task. Fatfish connects your clicks with what changes on screen and what you say.")
+                        .font(.readingBody).foregroundStyle(palette.ink2.color)
+                        .multilineTextAlignment(.center).lineSpacing(3)
+                        .frame(maxWidth: 350)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 86)
+            }
+            ForEach(TaskBrief.Section.allCases, id: \.self) { section in
+                if !brief.sentences(in: section).isEmpty {
+                    BriefSection(section: section, sentences: brief.sentences(in: section), selection: $selection)
+                }
+            }
+            if !brief.evidence.isEmpty && (model.onboard.flow.showsHUD || model.onboard.review != nil) {
                 Text("Evidence").font(.dayHeader).foregroundStyle(palette.ink3.color).padding(.top, 26).padding(.bottom, 9)
                 EvidenceFilmstrip()
+                    .disabled(model.onboard.isBusy || model.onboard.proposal != nil)
             }
         }
         .padding(.horizontal, Metric.readingInset)

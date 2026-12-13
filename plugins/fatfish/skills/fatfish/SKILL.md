@@ -33,6 +33,12 @@ over stdio pipes (no sockets, no network, sanitized by default):
   `get_item(link=...)` (with `with_image: true` when visual
   details matter).
 
+- For a stopped walkthrough link (`fatfish://onboard/<slug>/<uuid>`),
+  read the MCP resource, use `get_item(link=...)`, or pass the link as a
+  single argument to `fatfish onboard review "<link>" --json`. The review
+  contains observations and interview turns. Use the onboard skill for
+  follow-up questions or a draft brief. Never trigger recording yourself.
+
 ## Pictures
 - `[appshot]` marks an item that has a picture. Read the text first.
   Text under `## Visible screen text` comes from on-device OCR and

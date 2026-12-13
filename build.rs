@@ -53,6 +53,8 @@ fn main() {
     }
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
+            println!("cargo:rerun-if-changed=native/onboard_consent.c");
+            build.file("native/onboard_consent.c");
             build.define("SQLCIPHER_CRYPTO_CC", None);
             println!("cargo:rustc-link-lib=framework=Security");
             println!("cargo:rustc-link-lib=framework=CoreFoundation");

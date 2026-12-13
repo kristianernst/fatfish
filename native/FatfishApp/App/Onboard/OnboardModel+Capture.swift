@@ -26,13 +26,13 @@ extension OnboardModel {
             guard let pid = sharePID else { return }
             let capture = makeScreenCapture(generation: generation)
             let result = await capture.shareFrontWindow(of: target, pid: pid)
-            guard isActive(generation, waitingOnly: true) else {
+            guard isActive(generation, forSharing: true) else {
                 capture.stop()
                 return
             }
             switch result {
             case .success:
-                guard openRecorderAndPoll(slug: slug, generation: generation) else {
+                guard await openRecorderAndPoll(slug: slug, generation: generation) else {
                     capture.stop()
                     return
                 }
@@ -40,7 +40,7 @@ extension OnboardModel {
                 began(sharing: target.name, apps: capture.sharedBundleIDs, targetPID: pid, whole: false)
             case .failure(.screenRecordingMissing):
                 // Clicks and focus are still worth having: carry on without pixels (AX pre-check already passed).
-                guard openRecorderAndPoll(slug: slug, generation: generation) else { return }
+                guard await openRecorderAndPoll(slug: slug, generation: generation) else { return }
                 notice = .screenRecordingMissing
                 began(sharing: target.name, apps: Set([target.bundleID].compactMap { $0 }), targetPID: pid, whole: false)
             case .failure(.notShareable(let app)):
@@ -63,13 +63,13 @@ extension OnboardModel {
                 if activePickerCapture === capture { activePickerCapture = nil }
             }
             let result = await capture.chooseApps(excluding: excluded)
-            guard isActive(generation, waitingOnly: true) else {
+            guard isActive(generation, forSharing: true) else {
                 capture.stop()
                 return
             }
             switch result {
             case .success:
-                guard openRecorderAndPoll(slug: slug, generation: generation) else {
+                guard await openRecorderAndPoll(slug: slug, generation: generation) else {
                     capture.stop()
                     return
                 }
@@ -86,14 +86,14 @@ extension OnboardModel {
     }
 
     private func startShare(_ body: (String, UInt64) async -> Void) async {
-        guard isActive(sessionGeneration, waitingOnly: true), !isStartingShare, canWatchFocus() else { return }
+        guard isActive(sessionGeneration, forSharing: true), !isStartingShare, !isStartingMic, canWatchFocus() else { return }
         isStartingShare = true
-        defer { isStartingShare = false }
         let generation = sessionGeneration
+        defer { if isActive(generation) { isStartingShare = false } }
 
-        guard let slug = await readyToRecord(generation: generation), isActive(generation, waitingOnly: true) else { return }
+        guard let slug = await session(generation: generation), isActive(generation, forSharing: true) else { return }
         guard !isSynthetic else {
-            if openRecorderAndPoll(slug: slug, generation: generation) { await playWalkthrough() }
+            if await openRecorderAndPoll(slug: slug, generation: generation) { await playWalkthrough() }
             return
         }
         await body(slug, generation)
@@ -118,12 +118,21 @@ extension OnboardModel {
             speech = nil
             isMicOn = false
             flow.isListening = false
+            if sharing == nil, flow.showsHUD { await stopAndReview() }
             return
         }
-        guard !isBusy, !isStartingMic, isOpen, !isEnded, flow.capture != .stopped else { return }
+        guard !isBusy, !isStartingMic, !isStartingShare, isOpen, !isEnded, flow.capture != .stopped else { return }
         isStartingMic = true
-        defer { isStartingMic = false }
         let generation = sessionGeneration
+        defer {
+            if isActive(generation) {
+                isStartingMic = false
+                if !isMicOn && sharing == nil {
+                    monitor?.stop()
+                    monitor = nil
+                }
+            }
+        }
         let wasPaused = flow.capture == .paused
 
         if !isSynthetic {
@@ -138,9 +147,8 @@ extension OnboardModel {
                 onSentence: { [weak self] in self?.heard(sentence: $0) },
                 onEnd: { [weak self] in self?.speechEnded() })
             self.speech = speech
-            listeningSinceMs = Self.nowMs()
-            let blockedAtStart = wasPaused || !(monitor?.isCaptureAllowed ?? false)
-            let availability = await speech.start(startPaused: blockedAtStart)
+            // The mic feed is closed until this walkthrough has an approved recorder.
+            let availability = await speech.start(startPaused: true)
             guard isActive(generation), !isEnded, !isBusy, flow.capture != .stopped else {
                 speech.stop()
                 if self.speech === speech { self.speech = nil }
@@ -152,21 +160,23 @@ extension OnboardModel {
                 notice = .textOnly
                 return
             }
-            // A missing recorder is said in a notice. The words still reach the brief.
-            if recorder == nil, let slug = await readyToRecord(generation: generation), canContinueMic(generation, speech: speech) {
-                _ = openRecorderAndPoll(slug: slug, generation: generation)
-            }
-            guard canContinueMic(generation, speech: speech) else {
+            guard let slug = await session(generation: generation), canContinueMic(generation, speech: speech),
+                await openRecorderAndPoll(slug: slug, generation: generation), canContinueMic(generation, speech: speech)
+            else {
                 speech.stop()
                 if self.speech === speech { self.speech = nil }
                 return
             }
+        }
+        if isSynthetic && recorder == nil {
+            guard let slug = await session(generation: generation), await openRecorderAndPoll(slug: slug, generation: generation) else { return }
         }
         // If capture was paused when the user clicked Mic, resume honestly so DreamyEdgeHue and UI
         // match the live microphone. If they clicked Pause while awaiting the permission prompt, keep paused.
         if wasPaused, flow.capture == .paused {
             togglePause()
         }
+        listeningSinceMs = Self.nowMs()
         isMicOn = true
         flow.isListening = true
         // A live microphone always shows as capture: the orb and the edge come on with it.
@@ -184,6 +194,13 @@ extension OnboardModel {
         isMicOn = false
         flow.isListening = false
         if wasListening {
+            if sharing == nil, flow.showsHUD {
+                let generation = sessionGeneration
+                Task { [weak self] in
+                    guard let self, self.isActive(generation) else { return }
+                    await self.stopAndReview()
+                }
+            }
             notice = .textOnly
         }
     }
@@ -203,31 +220,24 @@ extension OnboardModel {
         return true
     }
 
-    /// Checks that an onboard session exists and a person has an active, unpaused capture session
-    /// without spawning `fatfish onboard record` yet.
-    private func readyToRecord(generation: UInt64) async -> String? {
-        guard let slug = await session(generation: generation) else { return nil }
+    /// Share and Mic are the only entry points. Keep screen and speech gates closed
+    /// until the recorder acknowledges this exact draft, off the main thread.
+    private func openRecorderAndPoll(slug: String, generation: UInt64) async -> Bool {
+        guard let draft, draft.slug == slug, isActive(generation), !isEnded, !isBusy else { return false }
+        if recorder != nil { return flow.isCaptureActive || flow.capture == .paused }
         do {
-            let status = try await client.sessionStatus()
-            guard isActive(generation) else { return nil }
-            guard status.active && !status.paused else {
-                notice = .terminalNeeded(command: "fatfish session start")
-                return nil
+            let (newRecorder, remaining, terminal) = try await openRecorder(draft)
+            guard isActive(generation), !isEnded, !isBusy, flow.capture != .stopped, !Task.isCancelled else {
+                _ = try? await newRecorder.finish()
+                return false
             }
-            return slug
-        } catch {
-            guard isActive(generation) else { return nil }
-            notice = OnboardNotice(error: error, command: "fatfish session start")
-            return nil
-        }
-    }
-
-    /// Opens the recorder's pipe and starts the ordered FIFO send queue + poll loop.
-    @discardableResult
-    private func openRecorderAndPoll(slug: String, generation: UInt64) -> Bool {
-        if recorder != nil { return true }
-        do {
-            let newRecorder = try openRecorder(slug)
+            expiryTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(remaining))
+                guard !Task.isCancelled, let self, self.isActive(generation) else { return }
+                self.expiryTask = nil
+                await self.stopAndReview()
+            }
+            terminalSession = terminal
             recorder = newRecorder
             let (stream, continuation) = AsyncStream<QueuedWire>.makeStream()
             sendQueue = continuation
@@ -247,7 +257,9 @@ extension OnboardModel {
             ensurePollTask(generation: generation)
             return true
         } catch {
-            notice = OnboardNotice(error: error, command: "fatfish session start")
+            guard isActive(generation), !isEnded else { return false }
+            if case .refused(code: "confirmation_declined") = error { return false }
+            notice = .failed("Couldn’t start the walkthrough. Check capture access and try again.")
             return false
         }
     }
@@ -256,8 +268,8 @@ extension OnboardModel {
         guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
                 await self?.poll(generation: generation)
+                try? await Task.sleep(for: .seconds(3))
             }
         }
     }
@@ -283,6 +295,10 @@ extension OnboardModel {
         // Hold screen closed until monitor finishes its first AX evaluation.
         syncGate()
         monitor.start()
+        if let targetPID, let app = NSRunningApplication(processIdentifier: targetPID),
+            let bundle = app.bundleIdentifier, apps.contains(bundle) {
+            app.activate()
+        }
     }
 
     /// The made-up walkthrough: its lines go to the made-up recorder, and its brief appears.
@@ -295,6 +311,9 @@ extension OnboardModel {
     }
 
     func stopCapturing() {
+        terminalSession = nil
+        expiryTask?.cancel()
+        expiryTask = nil
         cancelPendingKeyframeOCR(clearRateLimit: true)
         activePickerCapture?.stop()
         activePickerCapture = nil
@@ -320,7 +339,9 @@ extension OnboardModel {
         sendDrainTask = nil
     }
 
-    func finishRecording() async {
+    @discardableResult
+    func finishRecording() async -> Bool {
+        let generation = sessionGeneration
         stopCapturing()
         // Drain every queued control/taint/pin message in strict FIFO order before writing `stop`.
         sendQueue?.finish()
@@ -328,17 +349,26 @@ extension OnboardModel {
         let drain = sendDrainTask
         sendDrainTask = nil
         await drain?.value
-        guard let recorder else { return }
+        guard isActive(generation) else { return false }
+        guard let recorder else { return true }
         self.recorder = nil
-        _ = try? await recorder.finish()
+        do {
+            _ = try await recorder.finish()
+            return true
+        } catch {
+            return false
+        }
     }
 
-    /// The person ended sharing from the menu bar: capture is held until they resume.
+    /// macOS has ended this stream. A stopped stream cannot be resumed with Pause.
     private func sharingEnded(generation: UInt64) {
         guard generation == sessionGeneration, screen != nil else { return }
         screen?.stop()
         screen = nil
-        if flow.isCaptureActive { togglePause() }
+        Task { [weak self] in
+            guard let self, self.isActive(generation) else { return }
+            await self.stopAndReview()
+        }
     }
 
     // MARK: What capture sees
@@ -928,27 +958,47 @@ extension OnboardModel {
             notice = .failed("fatfish stopped recording")
         } catch {
             guard isActive(generation) else { return }
-            notice = OnboardNotice(error: error, command: "fatfish session start")
+            notice = .failed("The recording stopped. Check the draft before sharing it.")
         }
     }
 
-    /// An agent's question, if one is waiting, joins the prompts. Also detects external terminal
-    /// confirmation/discard and surfaces unexpected poll errors instead of swallowing them.
+    /// Put incoming questions before the default prompts and watch for an external stop or confirmation.
     private func poll(generation: UInt64) async {
         guard !Task.isCancelled, isActive(generation),
             let slug = await starting?.value,
             !Task.isCancelled, isActive(generation)
         else { return }
         do throws(FatfishError) {
+            let priorSession = terminalSession
             let poll = try await client.poll(slug: slug, after: cursor)
             guard !Task.isCancelled, isActive(generation) else { return }
             cursor = poll.cursor
-            for turn in poll.turns where turn.role == "agent" {
-                prompts.append(OnboardPrompt(id: "turn-\(turn.seq)", section: .openQuestions, text: turn.text))
+            if poll.status == "ready_for_confirm", let text = poll.proposal, TaskBrief.validateV1(text) == nil {
+                proposal = text
+            }
+            let questions = poll.turns.filter { $0.role == "agent" }.map {
+                OnboardPrompt(id: "turn-\($0.seq)", section: .openQuestions, text: $0.text)
+            }
+            if !questions.isEmpty {
+                let index = prompts.prefix { $0.id.hasPrefix("turn-") }.count
+                prompts.insert(contentsOf: questions, at: index)
+            }
+            if poll.status == "committed" {
+                stopCapturing()
+                markFinishedFromTerminal()
+                return
+            }
+            let terminalStopped = priorSession != nil && priorSession == terminalSession && priorSession != poll.terminalSession
+            if poll.status == "stopped" || poll.status == "ready_for_confirm" || terminalStopped, flow.capture != .stopped, !isBusy {
+                // Finishing cancels the polling task. Drain the pipe in a separate task.
+                Task { [weak self] in
+                    guard let self, self.isActive(generation) else { return }
+                    await self.stopAndReview()
+                }
             }
         } catch .busy {
             return
-        } catch .notFound where awaitingTerminalConfirm {
+        } catch .notFound {
             guard !Task.isCancelled, isActive(generation) else { return }
             await finishRecording()
             guard isActive(generation) else { return }

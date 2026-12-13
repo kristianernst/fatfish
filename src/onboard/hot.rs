@@ -189,6 +189,17 @@ pub struct HotMeta {
     pub stopped_at_ms: Option<i64>,
 }
 
+impl HotMeta {
+    pub fn expired_at(&self, now_ms: i64) -> bool {
+        if let Some(until) = self.hold_until_ms {
+            now_ms >= until
+        } else {
+            matches!(self.status.as_str(), "committed" | "discarded" | "expired")
+                || now_ms.saturating_sub(self.created_at_ms) >= ORPHAN_TTL_MS
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HotFrameRow {
     pub seq: i64,
@@ -600,6 +611,10 @@ impl HotStore {
             draft_brief_md: cell_text(&row[8])?,
             stopped_at_ms: cell_opt_int(&row[9])?,
         })
+    }
+
+    pub(crate) fn capture_live(&self) -> Result<bool, String> {
+        Ok(!self.db.query("SELECT 1 FROM meta WHERE singleton=1 AND status IN ('active', 'paused') AND stopped_at_ms IS NULL", &[])?.is_empty())
     }
 
     pub fn update_status(&self, status: &str) -> Result<(), String> {

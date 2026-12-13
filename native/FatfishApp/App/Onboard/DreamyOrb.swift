@@ -16,13 +16,14 @@ struct DreamyOrb: View {
     @Environment(\.isSnapshot) private var isSnapshot
     let phase: OrbPhase
     var diameter = Metric.orb
+    var stillImage = false
     @State private var start = Date.now
     @State private var change = (from: SIMD4<Float>.zero, at: Date.distantPast)
     @State private var pausedSettled = false
 
     var body: some View {
         Group {
-            if isSnapshot {
+            if isSnapshot || stillImage {
                 orb(time: Self.still, weights: phase.weights)
             } else {
                 TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || pausedSettled)) { context in

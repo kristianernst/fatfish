@@ -44,8 +44,13 @@ final class OnboardModel {
     private(set) var isEnded = false
     var surface = OrbSurface.capsule
 
-    @ObservationIgnored let client: OnboardClient
-    @ObservationIgnored let openRecorder: (String) throws(FatfishError) -> any OnboardRecorder
+    private(set) var draft: OnboardLink?
+    private(set) var review: WalkthroughReview?
+    var proposal: String?
+    @ObservationIgnored private(set) var client: OnboardClient
+    @ObservationIgnored let openRecorder: (OnboardLink) async throws(FatfishError) -> (any OnboardRecorder, Int, String?)
+    @ObservationIgnored var terminalSession: String?
+    @ObservationIgnored var expiryTask: Task<Void, Never>?
     @ObservationIgnored var sessionGeneration: UInt64 = 0
     @ObservationIgnored var starting: Task<String?, Never>?
     @ObservationIgnored private var initialGuess: OnboardStart.Guess?
@@ -63,8 +68,8 @@ final class OnboardModel {
     /// What the next frame is a picture of: the click or the rest that came just before it.
     @ObservationIgnored var pending: (trigger: String, at: CGPoint)?
     @ObservationIgnored var isSendingFrame = false
-    @ObservationIgnored var isStartingShare = false
-    @ObservationIgnored var isStartingMic = false
+    var isStartingShare = false
+    var isStartingMic = false
     @ObservationIgnored var lastKeyframeApp: String?
     @ObservationIgnored var listeningSinceMs: Int64 = 0
     @ObservationIgnored private var quitConfirmed = false
@@ -75,19 +80,19 @@ final class OnboardModel {
     @ObservationIgnored var sharesWhole = false
     /// Most recent wall-clock ms at which the share gate became pending or blocked.
     @ObservationIgnored var lastGateClosedAtMs: Int64 = 0
-    /// True once `confirm` requested a human terminal (`tty_required`) so polling can detect completion.
-    @ObservationIgnored var awaitingTerminalConfirm = false
 
     init(synthetic backend: SyntheticOnboardBackend) {
         isSynthetic = true
         client = OnboardClient(backend: backend)
-        openRecorder = { _ in backend.recorder() }
+        openRecorder = { _ in (backend.recorder(), 1800, nil) }
     }
 
     init(transport: FatfishTransport) {
         isSynthetic = false
         client = OnboardClient(backend: transport)
-        openRecorder = { slug throws(FatfishError) in try OnboardPipeSession(transport: transport, slug: slug) }
+        openRecorder = { draft async throws(FatfishError) in
+            try await OnboardPipeSession.open(transport: transport, draft: draft)
+        }
     }
 
     var prompt: OnboardPrompt? { prompts.first }
@@ -101,10 +106,10 @@ final class OnboardModel {
         return rect
     }
 
-    func isActive(_ generation: UInt64, waitingOnly: Bool = false) -> Bool {
+    func isActive(_ generation: UInt64, forSharing: Bool = false) -> Bool {
         guard generation == sessionGeneration, isOpen else { return false }
-        if waitingOnly {
-            return !isEnded && !isBusy && flow.capture == .waiting
+        if forSharing {
+            return !isEnded && !isBusy && sharing == nil && (flow.capture == .waiting || flow.isCaptureActive)
         }
         return true
     }
@@ -112,7 +117,7 @@ final class OnboardModel {
     // MARK: Opening and closing
 
     /// ⌃⌥⌘O. The window in front of everything but fatfish's own is the one offered for sharing.
-    func open(recentWork: [Moment]) {
+    func open(recentWork: [Moment], attached: OnboardStart? = nil) {
         guard !isOpen else { return }
         sessionGeneration &+= 1
         let generation = sessionGeneration
@@ -122,7 +127,6 @@ final class OnboardModel {
         isStartingMic = false
         isSendingFrame = false
         lastGateClosedAtMs = 0
-        awaitingTerminalConfirm = false
         initialGuess = nil
         self.recentWork = recentWork
         attachedRecentIDs = []
@@ -139,7 +143,20 @@ final class OnboardModel {
                 sharePID = front.processIdentifier
             }
         }
-        starting = start(generation: generation)
+        if let attached {
+            bind(attached)
+            starting = Task { attached.slug }
+            ensurePollTask(generation: generation)
+        } else {
+            starting = start(generation: generation)
+        }
+    }
+
+    private func bind(_ session: OnboardStart) {
+        guard let link = OnboardLink(slug: session.slug, sessionID: session.sessionUuid) else { return }
+        draft = link
+        initialGuess = session.initialGuess
+        client = client.bound(to: link)
     }
 
     /// `onboard start` makes a session that waits for the person. It captures nothing.
@@ -148,7 +165,8 @@ final class OnboardModel {
             do throws(FatfishError) {
                 let started = try await client.start()
                 guard !Task.isCancelled, isActive(generation) else { return nil }
-                initialGuess = started.initialGuess
+                bind(started)
+                guard draft != nil else { throw FatfishError.unreadable }
                 return started.slug
             } catch {
                 guard !Task.isCancelled, isActive(generation) else { return nil }
@@ -172,6 +190,9 @@ final class OnboardModel {
         sessionGeneration &+= 1
         starting?.cancel()
         starting = nil
+        draft = nil
+        review = nil
+        proposal = nil
         stopCapturing()
         cancelSendQueue()
         if let oldRecorder = recorder {
@@ -180,12 +201,12 @@ final class OnboardModel {
             Task.detached(priority: .utility) { _ = try? await oldRecorder.finish() }
         }
         isOpen = false
+        isBusy = false
         isEnded = false
         isStartingShare = false
         isStartingMic = false
         isSendingFrame = false
         lastGateClosedAtMs = 0
-        awaitingTerminalConfirm = false
         initialGuess = nil
         flow = OnboardFlow()
         brief = TaskBrief(title: "")
@@ -212,6 +233,9 @@ final class OnboardModel {
         sessionGeneration &+= 1
         starting?.cancel()
         starting = nil
+        draft = nil
+        review = nil
+        proposal = nil
         stopCapturing()
         cancelSendQueue()
         if let oldRecorder = recorder {
@@ -274,7 +298,7 @@ final class OnboardModel {
     func edit(_ id: BriefSentence.ID, text: String) { write { $0.edit(id, text: text) } }
 
     /// Confirmed Task Brief v1 Markdown including active repo/branch anchors for direct agent handoff.
-    var handoffMarkdown: String { brief.markdown(anchors: sessionAnchors) }
+    var handoffMarkdown: String { proposal ?? brief.markdown(anchors: sessionAnchors) }
 
     /// Attaches a recent timeline moment directly into the live draft brief as a confirmed context sentence.
     func attachRecentMoment(_ moment: Moment) {
@@ -284,13 +308,42 @@ final class OnboardModel {
         }
     }
 
+    /// Once the pipe has closed, edit the retained frame by its recorder sequence.
+    private func editRetainedFrame(_ id: EvidenceFrame.ID, keep: Bool) {
+        guard !isBusy, let seq = review?.sequence(at: id) else { return }
+        isBusy = true
+        let generation = sessionGeneration
+        Task {
+            defer { if isActive(generation) { isBusy = false } }
+            guard isActive(generation) else { return }
+            do {
+                try await client.updateFrame(seq, keep: keep)
+                guard isActive(generation) else { return }
+                if keep {
+                    _ = brief.pin(id)
+                } else {
+                    brief.remove(id)
+                    thumbnails[id] = nil
+                    review = nil
+                    prompts.removeAll { $0.id == "review" }
+                    let updated = try await client.review()
+                    if isActive(generation) { applyReview(updated) }
+                }
+            } catch {
+                if isActive(generation) { notice = .failed("Couldn’t update the walkthrough. Check the draft before saving.") }
+            }
+        }
+    }
+
     func pin(_ id: EvidenceFrame.ID) {
+        if flow.capture == .stopped { return editRetainedFrame(id, keep: true) }
         guard brief.pin(id) else { return }
         send(.pin(tsMs: id, frameSeq: nil))
     }
 
     /// Takes a keyframe out of the draft and out of what the recorder holds.
     func remove(_ id: EvidenceFrame.ID) {
+        if flow.capture == .stopped { return editRetainedFrame(id, keep: false) }
         guard withAnimation(Motion.adaptive(Motion.unfold), { brief.remove(id) }) else { return }
         thumbnails[id] = nil
         send(.taint(tsMs: id, windowMs: 0, reason: .removed))
@@ -323,30 +376,67 @@ final class OnboardModel {
         return anchors
     }
 
+    /// End collection first, then read the recorder's retained evidence. Never promote
+    /// observations or speech to confirmed intent without a person's answer.
+    func stopAndReview() async {
+        guard isOpen, !isBusy, !isEnded, flow.showsHUD || flow.capture == .waiting else { return }
+        isBusy = true
+        defer { isBusy = false }
+        let generation = sessionGeneration
+        notice = nil
+        let drained = await finishRecording()
+        guard isActive(generation) else { return }
+        ensurePollTask(generation: generation)
+        guard drained else {
+            notice = .failed("Recording ended before all the steps could be saved.")
+            return
+        }
+        do {
+            let result = try await client.review()
+            guard isActive(generation) else { return }
+            applyReview(result)
+            if let step = result.steps.last(where: { !$0.visible.isEmpty }) {
+                let text = String(step.visible.prefix(68))
+                let question = OnboardPrompt(id: "review", section: .doneWhen, text: "You showed “\(text)”. What should happen at this step?")
+                let index = prompts.prefix { $0.id.hasPrefix("turn-") }.count
+                prompts.insert(question, at: index)
+            }
+        } catch {
+            guard isActive(generation) else { return }
+            notice = .failed("Couldn’t load the walkthrough. Your draft is still here.")
+        }
+    }
+
+    private func applyReview(_ result: WalkthroughReview) {
+        review = result
+        // The recorder may have rejected or purged a preview after it was drawn.
+        for frame in brief.evidence where result.sequence(at: frame.id) == nil {
+            brief.remove(frame.id)
+            thumbnails[frame.id] = nil
+        }
+    }
+
     // MARK: Committing
 
-    /// ⌘↩: saves the confirmed brief and asks fatfish to commit it. Checks terminal confirmation
-    /// before irreversibly stopping capture so a `tty_required` refusal never strands the draft or
-    /// wedges capture in `.stopped`. True when it is in the journal.
+    /// Save a local brief or present the agent's finished proposal for terminal confirmation.
+    /// The user reviews the retained steps before this action becomes available.
     func commit() async -> Bool {
-        guard brief.canCommit, !isBusy else { return false }
+        guard brief.canCommit || proposal != nil, !isBusy, !flow.showsHUD, !isStartingShare, !isStartingMic else { return false }
         isBusy = true
         defer { isBusy = false }
         let generation = sessionGeneration
         guard let slug = await session(generation: generation) else { return false }
         do {
-            _ = try await client.brief(brief.markdown(anchors: sessionAnchors), slug: slug)
+            if proposal == nil {
+                _ = try await client.brief(brief.markdown(anchors: sessionAnchors), slug: slug)
+            }
             _ = try await client.confirm(slug: slug)
         } catch {
             guard isActive(generation) else { return false }
             if case .refused(code: "tty_required") = error {
-                // Pause active capture reversibly while the user confirms in Terminal, and poll
-                // so external completion clears `hasDraft` and unblocks quit.
-                if flow.isCaptureActive { togglePause() }
-                awaitingTerminalConfirm = true
                 ensurePollTask(generation: generation)
             }
-            notice = OnboardNotice(error: error, command: "fatfish onboard confirm --slug \(slug)")
+            notice = OnboardNotice(error: error, command: "fatfish onboard confirm --slug \(slug) --session-id \(draft?.sessionID ?? "")")
             return false
         }
         await finishRecording()
@@ -370,19 +460,25 @@ final class OnboardModel {
             close()
         } catch {
             guard isActive(generation) else { return }
+            let sessionID = draft?.sessionID ?? ""
+            proposal = nil
+            review = nil
+            draft = nil
             // The app's copy is gone either way. fatfish shreds its own when it is asked at a terminal.
             brief = TaskBrief(title: "")
             thumbnails = [:]
             prompts = []
             isEnded = true
-            notice = OnboardNotice(error: error, command: "fatfish onboard discard --slug \(slug)")
+            notice = OnboardNotice(error: error, command: "fatfish onboard discard --slug \(slug) --session-id \(sessionID)")
         }
     }
 
     /// Clears the in-app draft and marks the session ended once an external terminal `confirm` or
     /// `discard` has completed so quit (`⌘Q`) is no longer blocked.
     func markFinishedFromTerminal() {
-        awaitingTerminalConfirm = false
+        proposal = nil
+        review = nil
+        draft = nil
         brief = TaskBrief(title: "")
         thumbnails = [:]
         prompts = []

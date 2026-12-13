@@ -9,9 +9,7 @@ use std::time::Duration;
 use fatfish::clock::MonotonicClock;
 use fatfish::engine::{Paths, Reader, Reads};
 use fatfish::onboard::compact::{MAX_BRIEF_BYTES, extract_ocr_text, show_committed_session};
-use fatfish::onboard::hot::{
-    HotFrameRow, HotStore, VIEW_TTL_SECS, export_view_png, sweep_stale_views,
-};
+use fatfish::onboard::hot::{HotFrameRow, VIEW_TTL_SECS, export_view_png, sweep_stale_views};
 use fatfish::onboard::segment::{group_utterances, segment_and_align};
 use fatfish::onboard::{contains_secret_anywhere, now_wall_ms};
 use serde::Serialize;
@@ -114,9 +112,24 @@ pub(super) fn poll(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, Cm
             .map_err(|_| CmdFail::usage("--after-seq must be an integer"))?,
         None => 0,
     };
-    let store = HotStore::find_by_slug(root, key, slug, true)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, true)?;
     let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
+    if args.has("--turns-only") {
+        let terminal_session = fatfish::onboard::session::status_session(root, None)
+            .ok()
+            .filter(|s| s.active && !s.paused)
+            .and_then(|s| s.session_id);
+        let turns = store
+            .turns(after_seq)
+            .map_err(|e| CmdFail::blocked("internal", e))?;
+        let cursor = turns.last().map_or(after_seq, |turn| turn.seq);
+        emit_json(
+            &json!({"v":1, "ok":true, "session_uuid":meta.session_uuid, "slug":slug,
+            "status":meta.status,"cursor":cursor,"turns":turns,"terminal_session":terminal_session,
+            "proposal": (meta.status == "ready_for_confirm").then_some(meta.draft_brief_md)}),
+        )?;
+        return Ok(0);
+    }
     let (frames, events, words, turns, latest_seq) = store
         .poll_since(after_seq)
         .map_err(|e| CmdFail::blocked("internal", e))?;
@@ -186,8 +199,7 @@ pub(super) fn say_turn(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8
             "Message looks like a secret",
         ));
     }
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
     let seq = store
         .insert_turn(now_wall_ms(), role, text)
         .map_err(|e| CmdFail::blocked("internal", e))?;
@@ -201,8 +213,7 @@ pub(super) fn say_turn(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8
 
 pub(super) fn scenes(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
     let mut scenes = store
         .scenes()
         .map_err(|e| CmdFail::blocked("internal", e))?;
@@ -234,8 +245,7 @@ pub(super) fn scene(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
         .and_then(|s| s.parse().ok())
         .or_else(|| args.one("--scene").and_then(|s| s.parse().ok()))
         .ok_or_else(|| CmdFail::usage("Usage: fatfish onboard scene --slug <slug> <N>"))?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
     if store
         .scenes()
         .map_err(|e| CmdFail::blocked("internal", e))?
@@ -311,8 +321,7 @@ pub(super) fn scene(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
 pub(super) fn frames(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
     let scene_id = optional_scene(args)?;
-    let store = HotStore::find_by_slug(root, key, slug, true)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, true)?;
     let frames = store
         .frames(scene_id, 0)
         .map_err(|e| CmdFail::blocked("internal", e))?;
@@ -353,8 +362,7 @@ pub(super) fn frame(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
         })?;
     let crop = args.has("--crop");
     let export = args.has("--export");
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
     let frame = store
         .frame_by_seq(seq)
         .map_err(|e| CmdFail::blocked("internal", e))?
@@ -413,8 +421,7 @@ pub(super) fn frame(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
 pub(super) fn transcript(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
     let scene_id = optional_scene(args)?;
-    let store = HotStore::find_by_slug(root, key, slug, true)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, true)?;
     let mut words = store
         .transcript_words(0)
         .map_err(|e| CmdFail::blocked("internal", e))?;
@@ -480,8 +487,7 @@ pub(super) fn note(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, Cm
             "Note looks like a secret",
         ));
     }
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
     let id = store
         .insert_note(scene_id, now_wall_ms(), text)
         .map_err(|e| CmdFail::blocked("internal", e))?;
@@ -496,8 +502,7 @@ pub(super) fn note(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, Cm
 pub(super) fn notes(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
     let scene_id = optional_scene(args)?;
-    let store = HotStore::find_by_slug(root, key, slug, true)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, true)?;
     let notes = store
         .notes(scene_id)
         .map_err(|e| CmdFail::blocked("internal", e))?;
@@ -509,6 +514,22 @@ pub(super) fn notes(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
         for n in &notes {
             say(&format!("[scene {} #{}] {}", n.scene_id, n.id, n.text))?;
         }
+    }
+    Ok(0)
+}
+
+pub(super) fn review(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
+    let slug = require_slug(args)?;
+    let store = super::open_store(args, root, key, slug, true)?;
+    let review = fatfish::onboard::review::Review::read(&store)
+        .map_err(|e| CmdFail::rejected("review_unavailable", e))?;
+    if args.json {
+        emit_json(
+            &json!({"v":1, "ok":true, "session_uuid":store.session_uuid(), "slug":slug,
+            "steps":review.steps, "turns":review.turns, "frame_refs":review.frames}),
+        )?;
+    } else {
+        say(&review.markdown())?;
     }
     Ok(0)
 }

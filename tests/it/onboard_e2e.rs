@@ -984,3 +984,177 @@ None.
         "compacted keyframe OCR must be discoverable via fatfish context: {ctx_out}"
     );
 }
+
+#[test]
+fn desktop_walkthrough_attaches_without_recording_and_reviews_retained_interactions() {
+    let home = CliHome::new("desktop");
+    assert_eq!(home.run(&["init", "--json"], "").0, 0);
+    let start = || {
+        let (code, out, err) = home.run(&["onboard", "start", "--slug", "demo", "--json"], "");
+        assert_eq!(code, 0, "{err}");
+        last_json_line(&out)
+    };
+    let first = start();
+    let id = first["session_uuid"].as_str().unwrap();
+    assert_eq!(first["app_link"], format!("fatfish://onboard/demo/{id}"));
+    let other = start();
+    assert_ne!(other["session_uuid"], id);
+    let run = |cmd, flags: &[&str], input| {
+        let mut args = vec![
+            "onboard",
+            cmd,
+            "--slug",
+            "demo",
+            "--session-id",
+            id,
+            "--json",
+        ];
+        args.extend_from_slice(flags);
+        home.run(&args, input)
+    };
+    let attached = last_json_line(&run("attach", &[], "").1);
+    assert_eq!(attached["session_uuid"], id);
+    assert_eq!(attached["initial_guess"], first["initial_guess"]);
+    assert_eq!(attached["status"], "waiting_for_person");
+    assert_eq!(
+        home.run(
+            &[
+                "onboard",
+                "attach",
+                "--slug",
+                "other",
+                "--session-id",
+                id,
+                "--json"
+            ],
+            ""
+        )
+        .0,
+        1
+    );
+    assert_eq!(
+        home.run(
+            &["onboard", "record", "--desktop", "--slug", "demo", "--json"],
+            ""
+        )
+        .0,
+        64
+    );
+    assert_eq!(run("review", &[], "").0, 1);
+    assert_eq!(
+        run(
+            "say",
+            &["--role", "agent", "--stdin"],
+            "What should change?"
+        )
+        .0,
+        0
+    );
+    let poll = last_json_line(&run("poll", &["--turns-only"], "").1);
+    assert_eq!(poll["turns"][0]["text"], "What should change?");
+    assert!(poll.get("frames").is_none());
+    assert_eq!(poll["status"], "waiting_for_person");
+    assert_eq!(
+        run("record", &[], "").0,
+        1,
+        "opening a draft must not grant capture"
+    );
+    // Run the desktop handshake within an existing synthetic bounded session. No GUI prompts.
+    let (code, out) = home.run_in_tty(
+        &[
+            "session",
+            "start",
+            "--duration",
+            "10m",
+            "--allow-apps",
+            "Design",
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{out}");
+    let stream = [
+        json!({"type":"frame","ts_ms":1000,"trigger":"visual","app":"Design","window_title":"Checkout","png_b64":synthetic_png_b64(1),"force_keep":true,"ocr_text":"Customer checkout\nPay by card"}),
+        json!({"type":"event","ts_ms":1900,"kind":"click","app":"Design","window_title":"Checkout","x":25,"y":30}),
+        json!({"type":"frame","ts_ms":2100,"trigger":"click","app":"Design","window_title":"Checkout","png_b64":synthetic_png_b64(2),"force_keep":true,"ocr_text":"Customer checkout\nExpress wallet available"}),
+        json!({"type":"transcript_word","start_ms":2150,"end_ms":2400,"word":"here"}),
+        json!({"type":"event","ts_ms":2500,"kind":"click","app":"Unshared"}),
+        json!({"type":"frame","ts_ms":12000,"trigger":"click","app":"Design","png_b64":synthetic_png_b64(4),"force_keep":true,"ocr_text":"Remove this moment"}),
+        json!({"type":"taint","ts_ms":12000,"window_ms":500,"reason":"secure_field"}),
+        json!({"type":"stop","ts_ms":13000}),
+    ].into_iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
+    let (code, out, err) = run("record", &["--desktop"], &stream);
+    assert_eq!(code, 0, "{out} {err}");
+    let ack: Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+    assert_eq!(ack["session_uuid"], id);
+    assert!(ack["remaining_secs"].as_u64().unwrap() <= 600);
+    assert_eq!(last_json_line(&out)["stats"]["paused_drops"], 1);
+    assert_eq!(run("record", &["--desktop"], "").0, 1);
+    assert_eq!(run("attach", &[], "").0, 1);
+    let (code, out, err) = run("review", &[], "");
+    assert_eq!(code, 0, "{err}");
+    let review = last_json_line(&out);
+    let step = &review["steps"][0];
+    assert_eq!(step["observation"], "Clicked in Design — Checkout", "{out}");
+    assert_eq!(step["visible"], "Express wallet available", "{out}");
+    assert_eq!(step["spoken"], "here");
+    assert!(step["before_frame"].is_number() && step["after_frame"].is_number());
+    assert!(!out.contains("Unshared") && !out.contains("Remove this moment"));
+    let link = first["app_link"].as_str().unwrap();
+    let from_link = home.run(&["onboard", "review", link, "--json"], "");
+    assert_eq!(last_json_line(&from_link.1), review);
+    assert_ne!(
+        home.run(
+            &[
+                "onboard",
+                "review",
+                &format!("{link}?action=record"),
+                "--json"
+            ],
+            ""
+        )
+        .0,
+        0
+    );
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":link}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_item","arguments":{"link":link}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":link.replace("/demo/","/wrong/")}}),
+    ].iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    let (code, out, err) = home.run(&["mcp"], &format!("{reqs}\n"));
+    assert_eq!(code, 0, "{err}");
+    let replies: Vec<Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 3);
+    for reply in &replies[..2] {
+        assert!(
+            reply.to_string().contains("Express wallet available"),
+            "{reply}"
+        );
+        assert!(!reply.to_string().contains("Remove this moment"));
+    }
+    assert!(replies[2].get("error").is_some());
+    let seq = step["after_frame"].to_string();
+    assert_eq!(run("omit", &["--frame", &seq], "").0, 0);
+    let revised = run("review", &[], "");
+    assert_eq!(revised.0, 0);
+    assert!(!revised.1.contains("Express wallet available"));
+    let other_id = other["session_uuid"].as_str().unwrap();
+    let other_poll = home.run(
+        &[
+            "onboard",
+            "poll",
+            "--slug",
+            "demo",
+            "--session-id",
+            other_id,
+            "--json",
+        ],
+        "",
+    );
+    let other_poll = last_json_line(&other_poll.1);
+    assert_eq!(other_poll["status"], "waiting_for_person");
+    assert!(other_poll["turns"].as_array().unwrap().is_empty());
+}

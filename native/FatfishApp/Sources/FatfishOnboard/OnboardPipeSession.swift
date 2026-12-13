@@ -24,6 +24,44 @@ public actor OnboardPipeSession: OnboardRecorder {
         child = try transport.spawn(["onboard", "record", "--slug", slug, "--json"])
     }
 
+    private init(transport: FatfishTransport, draft: OnboardLink) throws(FatfishError) {
+        sendTimeout = .seconds(5)
+        child = try transport.spawn(["onboard", "record", "--slug", draft.slug, "--session-id", draft.sessionID, "--desktop", "--json"])
+    }
+
+    /// The caller keeps every input gate closed until this pipe has been approved.
+    public static func open(transport: FatfishTransport, draft: OnboardLink) async throws(FatfishError) -> (OnboardPipeSession, Int, String?) {
+        let pipe = try OnboardPipeSession(transport: transport, draft: draft)
+        let approval = try await pipe.waitForConsent(to: draft)
+        return (pipe, approval.remainingSecs, approval.terminalSession)
+    }
+
+    private struct Approval: Decodable {
+        let sessionUuid: String
+        let remainingSecs: Int
+        let terminalSession: String?
+    }
+
+    private func waitForConsent(to draft: OnboardLink) async throws(FatfishError) -> Approval {
+        guard let child else { throw .unreadable }
+        var approved = false
+        defer {
+            if !approved {
+                self.child = nil
+                child.finish(graceful: false)
+            }
+        }
+        let cancel = CancelFlag()
+        let response = await withTaskCancellationHandler {
+            child.readLine(limit: 4096, deadline: .now + .seconds(70), cancel: cancel)
+        } onCancel: { cancel.cancel() }
+        guard let response, !cancel.isCancelled else { throw .unreadable }
+        let grant = try RPCCodec.result(Approval.self, stdout: response)
+        guard grant.sessionUuid == draft.sessionID, (1...7200).contains(grant.remainingSecs) else { throw .unreadable }
+        approved = true
+        return grant
+    }
+
     public func send(_ message: OnboardWireMessage) async -> OnboardSendResult {
         guard let child, !pipeCorrupted else { return .broken }
         guard let line = message.line() else { return .dropped }

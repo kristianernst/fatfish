@@ -187,3 +187,36 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async -> B
         return nil
     }
 }
+
+extension OnboardPipeSessionTests {
+    @Test func desktopHandshakeRequiresAnExactApprovalBeforeWriting() async throws {
+        let draft = try #require(OnboardLink(slug: "demo", sessionID: SyntheticOnboardData.sessionID))
+        let fake = try FakeFatfish("""
+            echo '{"v":1,"ok":true,"session_uuid":"\(draft.sessionID)","remaining_secs":1800}'
+            \(recorder)
+            """)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        let (pipe, seconds, terminal) = try await OnboardPipeSession.open(transport: transport, draft: draft)
+        #expect(seconds == 1800 && terminal == nil)
+        #expect(fake.read(".args") == "onboard record --slug demo --session-id \(draft.sessionID) --desktop --json")
+        #expect(fake.lines.isEmpty)
+        _ = try await pipe.finish()
+        #expect(fake.lines == [#"{"type":"stop"}"#])
+    }
+
+    @Test func rejectedOrMismatchedDesktopGrantReceivesNoMedia() async throws {
+        let draft = try #require(OnboardLink(slug: "demo", sessionID: SyntheticOnboardData.sessionID))
+        for reply in [
+            #"{"v":1,"ok":false,"code":"confirmation_declined","error":"Cancelled"}"#,
+            #"{"v":1,"ok":true,"session_uuid":"different","remaining_secs":1800}"#,
+            #"{"v":1,"ok":true,"session_uuid":"\#(draft.sessionID)","remaining_secs":0}"#,
+        ] {
+            let fake = try FakeFatfish("echo '\(reply)'\ncat > \"$0.stdin\"")
+            defer { fake.cleanup() }
+            let transport = FatfishTransport(executable: fake.executable)
+            await #expect(throws: FatfishError.self) { try await OnboardPipeSession.open(transport: transport, draft: draft) }
+            #expect(fake.lines.isEmpty)
+        }
+    }
+}

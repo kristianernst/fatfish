@@ -139,12 +139,17 @@ struct TimelineWindowView: View {
                     model.isShowingOnboard = false
                 }
             } else {
-                ToolbarIconButton(
-                    title: "Explain a task (\(model.onboardShortcut.displayLabel))",
-                    symbol: "text.bubble"
-                ) {
+                Button {
                     Task { await model.explainTask() }
+                } label: {
+                    DreamyOrb(phase: model.onboard.flow.phase, diameter: 18, stillImage: !model.onboard.flow.showsHUD)
+                        .accessibilityHidden(true)
+                        .frame(width: Metric.iconButton, height: Metric.iconButton)
+                        .contentShape(.circle)
                 }
+                .buttonStyle(.plain)
+                .help("Explain a task · /onboard (\(model.onboardShortcut.displayLabel))")
+                .accessibilityLabel("Explain a task")
                 .disabled(model.isNotInitialized)
             }
             ToolbarIconButton(

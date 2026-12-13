@@ -63,6 +63,10 @@ npx skills add kristianernst/fatfish --skill fatfish
 npx skills add kristianernst/fatfish --skill onboard
 ```
 
+On macOS, start `/onboard` from your agent or click the **blue orb** in Fatfish (⌃⌥⌘O). Both can use the same local draft. Share a window or choose apps, then optionally narrate. The floating orb and blue screen edge indicate live capture. Pause from the orb or choose **Stop and review** to see how clicks, visible screen changes and narration line up. You can also answer questions using just text.
+
+**Copy link** lets an agent continue that walkthrough. Once stopped, a local agent can read `fatfish onboard review "fatfish://onboard/<slug>/<uuid>" --json` or use MCP `get_item` with that link. Draft links expire when the temporary recording is removed. Review the proposed brief and confirm in your terminal to save it permanently.
+
 See [plugins/fatfish/skills/fatfish/SKILL.md](plugins/fatfish/skills/fatfish/SKILL.md) and [plugins/fatfish/skills/onboard/SKILL.md](plugins/fatfish/skills/onboard/SKILL.md). Agents never run `init` or toggle sources on their own.
 
 ## Sources

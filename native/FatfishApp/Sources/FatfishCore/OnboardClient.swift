@@ -31,9 +31,32 @@ public enum OnboardMode: String, Hashable, Sendable {
 /// as `OnboardNotice.terminalNeeded`.
 public actor OnboardClient {
     private let backend: any FatfishBackend
+    private let draft: OnboardLink?
 
-    public init(backend: any FatfishBackend) {
+    public init(backend: any FatfishBackend, draft: OnboardLink? = nil) {
         self.backend = backend
+        self.draft = draft
+    }
+
+    public nonisolated func bound(to draft: OnboardLink) -> OnboardClient {
+        OnboardClient(backend: backend, draft: draft)
+    }
+
+    public func attach() async throws(FatfishError) -> OnboardStart {
+        guard let draft else { throw .usage }
+        let start: OnboardStart = try await run(["onboard", "attach", "--slug", draft.slug], slug: draft.slug)
+        guard start.slug == draft.slug, start.sessionUuid == draft.sessionID else { throw .unreadable }
+        return start
+    }
+
+    public func review() async throws(FatfishError) -> WalkthroughReview {
+        guard let draft else { throw .usage }
+        return try await run(["onboard", "review", "--slug", draft.slug], slug: draft.slug)
+    }
+
+    public func updateFrame(_ seq: Int64, keep: Bool) async throws(FatfishError) {
+        guard let draft else { throw .usage }
+        let _: OnboardBriefSaved = try await run(["onboard", keep ? "pin" : "omit", "--slug", draft.slug, "--frame", String(seq)], slug: draft.slug)
     }
 
     public func start(mode: OnboardMode = .walkthrough) async throws(FatfishError) -> OnboardStart {
@@ -45,7 +68,8 @@ public actor OnboardClient {
     }
 
     public func poll(slug: String, after cursor: Int64 = 0) async throws(FatfishError) -> OnboardPoll {
-        try await run(["onboard", "poll", "--slug", slug, "--after-seq", "\(cursor)"], slug: slug)
+        let options = draft == nil ? [] : ["--turns-only"]
+        return try await run(["onboard", "poll", "--slug", slug, "--after-seq", "\(cursor)"] + options, slug: slug)
     }
 
     /// What the person typed, as their turn. Travels on stdin so freeform text and accidental
@@ -77,6 +101,11 @@ public actor OnboardClient {
 
     private func run<R: Decodable>(_ arguments: [String], slug: String? = nil, stdin: Data? = nil) async throws(FatfishError) -> R {
         if let slug, !Self.isValidSlug(slug) { throw .usage }
-        return try RPCCodec.result(R.self, stdout: try await backend.run(arguments + ["--json"], stdin: stdin))
+        var command = arguments
+        if let draft, let slug {
+            guard slug == draft.slug else { throw .usage }
+            command += ["--session-id", draft.sessionID]
+        }
+        return try RPCCodec.result(R.self, stdout: try await backend.run(command + ["--json"], stdin: stdin))
     }
 }

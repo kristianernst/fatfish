@@ -62,15 +62,17 @@ private struct NoteCapsule: View {
         let palette = AppPalette.of(scheme, contrast: contrast)
         let onboard = model.onboard
         let paused = onboard.flow.capture == .paused
+        let question = onboard.prompt.flatMap { $0.id.hasPrefix("turn-") ? $0.text : nil }
         HStack(spacing: 8) {
             Group {
                 // ImageRenderer cannot draw an AppKit text field, so a plate shows its placeholder.
                 if isSnapshot {
                     Text("Add a note…").foregroundStyle(palette.ink.color.opacity(0.45))
                 } else {
-                    TextField("Add a note…", text: $note)
+                    TextField(question ?? "Add a note…", text: $note)
                         .textFieldStyle(.plain)
-                        .accessibilityLabel("Note")
+                        .accessibilityLabel(question ?? "Note")
+                        .help(question ?? "Add a note")
                         .onSubmit {
                             onboard.submit(note)
                             note = ""
@@ -84,6 +86,10 @@ private struct NoteCapsule: View {
                     Task { await onboard.toggleMic() }
                 }
                 OrbIcon(symbol: paused ? "play" : "pause", name: paused ? "Resume" : "Pause") { onboard.togglePause() }
+                OrbIcon(symbol: "stop.fill", name: "Stop and review") {
+                    openApp()
+                    Task { await onboard.stopAndReview() }
+                }
                 OrbIcon(symbol: "sidebar.right", name: "Notes", on: onboard.surface == .sheet) {
                     withAnimation(reduceMotion ? Motion.reduced : Motion.unfold) { onboard.surface = onboard.surface == .sheet ? .capsule : .sheet }
                 }
@@ -161,6 +167,9 @@ private struct NotesSheet: View {
                 .foregroundStyle(quiet)
                 .padding(.top, 2)
                 .padding(.bottom, 12)
+            if let prompt = onboard.prompt, prompt.id.hasPrefix("turn-") {
+                Text(verbatim: prompt.text).font(.controlStrong).lineLimit(3).padding(.bottom, 8)
+            }
             if isSnapshot {
                 bodyText
             } else {
