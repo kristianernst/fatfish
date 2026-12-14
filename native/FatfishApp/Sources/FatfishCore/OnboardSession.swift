@@ -1,7 +1,6 @@
 import Foundation
 
-/// Where an `/onboard` capture stands. The screen's edge glows on `isCaptureActive` and nothing
-/// else; `phase` is only what the orb shows.
+/// Where an `/onboard` capture stands. The app also checks privacy holds before lighting the edge.
 public struct OnboardFlow: Hashable, Sendable {
     public enum Capture: Hashable, Sendable {
         /// Nothing is shared yet: the default until the person says go.

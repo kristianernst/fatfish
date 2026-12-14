@@ -631,11 +631,11 @@ struct OrbHUDHost: View {
     }
 }
 
-/// What the edge glow's panel hosts. It reads `isCaptureActive` and nothing else from the model.
+/// The panel follows the same capture and privacy state as the orb.
 struct EdgeGlowHost: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        DreamyEdgeHue(isCaptureActive: model.onboard.flow.isCaptureActive)
+        DreamyEdgeHue(isCaptureActive: model.onboard.showsCaptureGlow)
     }
 }

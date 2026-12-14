@@ -83,9 +83,16 @@ extension OnboardModel {
         guard isActive(sessionGeneration, forSharing: true), !isStartingShare, !isStartingMic, canWatchFocus() else { return }
         isStartingShare = true
         let generation = sessionGeneration
-        defer { if isActive(generation) { isStartingShare = false } }
+        defer {
+            if isActive(generation) {
+                isStartingShare = false
+                if !flow.showsHUD { desktopSession = nil }
+            }
+        }
 
-        guard let slug = await session(generation: generation), isActive(generation, forSharing: true) else { return }
+        guard prepareDesktop(), let slug = await session(generation: generation),
+            isActive(generation, forSharing: true), desktopSession?.check() != false
+        else { return }
         guard !isSynthetic else {
             if await openRecorderAndPoll(slug: slug, generation: generation) { await playWalkthrough() }
             return
@@ -93,7 +100,38 @@ extension OnboardModel {
         await body(slug, generation)
     }
 
+    private func prepareDesktop() -> Bool {
+        guard !isSynthetic else { return true }
+        if desktopSession == nil {
+            desktopSession = OnboardDesktopSession { [weak self] in self?.desktopInterrupted() }
+        }
+        guard desktopSession?.check() == true else {
+            notice = flow.showsHUD ? .paused : .failed("Unlock your Mac to start capture.")
+            return false
+        }
+        return true
+    }
+
+    /// A desktop interruption outlives wake and unlock. A fresh focus check on
+    /// Resume must approve the newly visible window before either input reopens.
+    func desktopInterrupted() {
+        screen?.isOpen = false
+        speech?.setPaused(true)
+        if monitor?.isGatePending == true { discardPrivateInterval(reason: .secureField) }
+        monitor?.stop()
+        if flow.isCaptureActive {
+            togglePause()
+        } else if !flow.showsHUD && (isStartingShare || isStartingMic) {
+            notice = .failed("Capture was interrupted. Try again when your Mac is unlocked.")
+        }
+    }
+
     func togglePause() {
+        if flow.capture == .paused, let desktopSession {
+            let interrupted = desktopSession.interrupted
+            guard desktopSession.resume() else { return }
+            if interrupted { monitor?.start() }
+        }
         guard let message = flow.togglePause() else { return }
         send(message)
         let paused = flow.capture == .paused
@@ -139,11 +177,13 @@ extension OnboardModel {
                     monitor?.stop()
                     monitor = nil
                 }
+                if !flow.showsHUD { desktopSession = nil }
             }
         }
         let wasPaused = flow.capture == .paused
 
         if !isSynthetic {
+            guard prepareDesktop() else { return }
             // Ensure focus/password-field monitoring is active even for mic-only sessions (fail closed).
             if monitor == nil {
                 let interactionMonitor = OnboardInteractionMonitor { [weak self] in self?.signal($0) }
@@ -181,7 +221,7 @@ extension OnboardModel {
         }
         // If capture was paused when the user clicked Mic, resume honestly so DreamyEdgeHue and UI
         // match the live microphone. If they clicked Pause while awaiting the permission prompt, keep paused.
-        if wasPaused, flow.capture == .paused {
+        if wasPaused, flow.capture == .paused, desktopSession?.interrupted != true {
             togglePause()
         }
         listeningSinceMs = Self.nowMs()
@@ -189,6 +229,10 @@ extension OnboardModel {
         flow.isListening = true
         // A live microphone always shows as capture: the orb and the edge come on with it.
         flow.begin()
+        guard desktopSession?.check() != false else {
+            desktopInterrupted()
+            return
+        }
         syncGate()
     }
 
@@ -243,7 +287,9 @@ extension OnboardModel {
     /// Share and Mic are the only entry points. Keep screen and speech gates closed
     /// until the recorder acknowledges this exact draft, off the main thread.
     private func openRecorderAndPoll(slug: String, generation: UInt64) async -> Bool {
-        guard let draft, draft.slug == slug, isActive(generation), !isEnded, !isBusy else { return false }
+        guard let draft, draft.slug == slug, isActive(generation), !isEnded, !isBusy,
+            desktopSession?.check() != false
+        else { return false }
         if recorder != nil { return flow.isCaptureActive || flow.capture == .paused }
         do {
             let (newRecorder, remaining, terminal) = try await openRecorder(draft)
@@ -314,6 +360,10 @@ extension OnboardModel {
         monitor.sharedTargetPID = targetPID
         if whole { monitor.sharedBrowsers = apps.filter { WindowExclusion.isBrowserBundle($0) } }
         self.monitor = monitor
+        guard desktopSession?.check() == true else {
+            desktopInterrupted()
+            return
+        }
         // Hold screen closed until monitor finishes its first AX evaluation.
         syncGate()
         monitor.start()
@@ -334,6 +384,7 @@ extension OnboardModel {
 
     func stopCapturing() {
         workspace.recoverOrbNote()
+        desktopSession = nil
         if notice == gateNotice { notice = nil }
         gateNotice = nil
         terminalSession = nil
@@ -784,10 +835,11 @@ extension OnboardModel {
     /// shut/pending. Fails closed whenever no interaction monitor is active.
     private func syncGate() {
         let monitorAllowed = monitor?.isCaptureAllowed ?? false
-        let allowed = flow.isCaptureActive && monitorAllowed
+        let active = flow.isCaptureActive && desktopSession?.interrupted != true
+        let allowed = active && monitorAllowed
         screen?.isOpen = allowed
         guard let speech else { return }
-        if !flow.isCaptureActive {
+        if !active || !isMicOn {
             speech.setPaused(true)
         } else if let monitor, monitor.isGatePending && monitor.hasEvaluatedGate && monitor.gate.isOpen {
             speech.setGatePending(true)

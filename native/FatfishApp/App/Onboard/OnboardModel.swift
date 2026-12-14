@@ -77,6 +77,7 @@ final class OnboardModel {
     @ObservationIgnored var sendDrainTask: Task<Void, Never>?
     @ObservationIgnored var captureRuntime = OnboardCaptureRuntime()
     @ObservationIgnored var screen: OnboardScreenCapture?
+    @ObservationIgnored var desktopSession: OnboardDesktopSession?
     @ObservationIgnored var activePickerCapture: OnboardScreenCapture?
     @ObservationIgnored var monitor: OnboardInteractionMonitor?
     @ObservationIgnored var speech: OnboardSpeechCapture?
@@ -97,6 +98,7 @@ final class OnboardModel {
     /// The privacy hold survives dismissing its notice. Brief AX rechecks do
     /// not change the orb's state on every ordinary click.
     var heldForPrivacy: Bool { flow.isCaptureActive && gateNotice != nil }
+    var showsCaptureGlow: Bool { flow.isCaptureActive && gateNotice == nil }
     /// The apps the person shared. Nothing is said about any other app, not even its name.
     @ObservationIgnored var sharedBundles: Set<String> = []
     @ObservationIgnored var sharesWhole = false
