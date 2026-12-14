@@ -138,6 +138,65 @@ private func waitUntil(
                 DispatchQueue.main.async { done.resume() }
             }
         }
+
+        /// Reproduce a system service posting while the main thread is waiting on that service.
+        func postFromWorker(_ name: Notification.Name, in center: NotificationCenter) -> Bool {
+            let returned = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                center.post(name: name, object: nil)
+                returned.signal()
+            }
+            return returned.wait(timeout: .now() + 1) == .success
+        }
+    }
+
+    @Test func backgroundRevocationClosesCaptureWithoutWaitingForTheMainThread() async {
+        let h = Harness()
+        h.monitor.start()
+        defer { h.monitor.stop() }
+        h.monitor.finishSyntheticDecision(app: AppIdentity(name: "Safari"), windowTitle: "Docs")
+        #expect(h.monitor.isCaptureAllowed)
+        h.trusted = false
+        #expect(h.postFromWorker(PermissionProbe.accessibilityNotificationName, in: h.distributed))
+        #expect(!h.monitor.isCaptureAllowed)
+        #expect(h.monitor.isGatePending)
+        await h.drainMainTurn()
+        #expect(!h.monitor.isAccessibilityTrusted)
+        #expect(!h.monitor.isGatePending)
+        #expect(!h.monitor.isCaptureAllowed)
+    }
+
+    @Test func pendingTrustNotificationsHoldAnOverlappingFocusDecisionUntilAllAreHandled() async {
+        let h = Harness()
+        h.monitor.start()
+        defer { h.monitor.stop() }
+        for _ in 0..<2 {
+            #expect(h.postFromWorker(PermissionProbe.accessibilityNotificationName, in: h.distributed))
+        }
+        h.monitor.finishSyntheticDecision(app: AppIdentity(name: "Safari"), windowTitle: "Docs")
+        #expect(h.monitor.isGatePending)
+        #expect(!h.monitor.isCaptureAllowed)
+        #expect(!h.signals.contains(.gate(.open)))
+        await h.drainMainTurn()
+        #expect(h.monitor.isCaptureAllowed)
+        #expect(h.signals.filter { $0 == .gate(.open) }.count == 1)
+    }
+
+    @Test func backgroundActivationCannotReenterARestartedMonitor() async {
+        let h = Harness()
+        let app = AppIdentity(name: "Safari")
+        h.monitor.start()
+        h.monitor.finishSyntheticDecision(app: app, windowTitle: "Docs")
+        #expect(h.postFromWorker(NSWorkspace.didActivateApplicationNotification, in: h.workspace))
+        #expect(!h.monitor.isCaptureAllowed)
+        h.monitor.stop()
+        h.monitor.start()
+        defer { h.monitor.stop() }
+        h.monitor.finishSyntheticDecision(app: app, windowTitle: "New session")
+        #expect(h.monitor.isCaptureAllowed)
+        await h.drainMainTurn()
+        #expect(h.monitor.isCaptureAllowed)
+        #expect(h.evaluations == [true, true])
     }
 
     @Test func accessibilityRevocationFailsClosedImmediatelyAndRegrantAutoRecovers() async {
@@ -592,6 +651,28 @@ private func waitUntil(
         #expect(!speech.isListening)
         #expect(!driver.isRunning)
         #expect(endedCount == 1)
+        _ = stream
+    }
+
+    @Test func stoppingBeforeRecoveryCannotReinstallAnOldMicrophoneTap() async throws {
+        let driver = MockAudioEngineDriver()
+        let center = NotificationCenter()
+        let speech = OnboardSpeechCapture(
+            engine: driver, notificationCenter: center, routeSettleDelay: .milliseconds(1), onWord: { _ in }
+        )
+        let (feed, stream) = try makeAnalyzerFeed(inputFormat: driver.currentFormat)
+        #expect(speech.startSynthetic(feed: feed) == .listening)
+        center.post(name: .AVAudioEngineConfigurationChange, object: driver.token)
+        speech.stop()
+        let installs = driver.installCount
+        let starts = driver.startCount
+        await withCheckedContinuation { done in
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(20)) { done.resume() }
+        }
+        #expect(driver.installCount == installs)
+        #expect(driver.startCount == starts)
+        #expect(driver.tapHandler == nil)
+        #expect(!driver.isRunning)
         _ = stream
     }
 

@@ -136,8 +136,8 @@ public final class OnboardSpeechCapture {
     }
 
     private static let defaultPendingPauseGrace = Duration.milliseconds(200)
-    private static let defaultRouteSettleDelay = Duration.milliseconds(80)
-    private static let defaultRouteLossGraceDelay = Duration.milliseconds(350)
+    private static let defaultRouteSettleDelay = DispatchTimeInterval.milliseconds(80)
+    private static let defaultRouteLossGraceDelay = DispatchTimeInterval.milliseconds(350)
     private static let maxPendingEmissions = 64
     private static let maxRouteRetries = 2
 
@@ -148,8 +148,8 @@ public final class OnboardSpeechCapture {
     private let engine: any OnboardAudioEngineDriver
     private let notificationCenter: NotificationCenter
     private let pendingPauseGrace: Duration
-    private let routeSettleDelay: Duration
-    private let routeLossGraceDelay: Duration
+    private let routeSettleDelay: DispatchTimeInterval
+    private let routeLossGraceDelay: DispatchTimeInterval
     private var configChangeObserver: (any NSObjectProtocol)?
     private var feed: OnboardAudioFeed?
     private var results: Task<Void, Never>?
@@ -164,7 +164,7 @@ public final class OnboardSpeechCapture {
     private var routeChangePending = false
     private var routeRetryCount = 0
     private var pendingPauseTask: Task<Void, Never>?
-    private var routeRecoveryTask: Task<Void, Never>?
+    private var routeRecoveryTask: DispatchWorkItem?
     private var pendingEmissions = OnboardPendingSpeechBuffer(capacity: maxPendingEmissions)
     /// True once audio has been unpaused at least once in this session.
     public private(set) var hasUnpausedOnce = false
@@ -195,8 +195,8 @@ public final class OnboardSpeechCapture {
         engine: any OnboardAudioEngineDriver,
         notificationCenter: NotificationCenter,
         pendingPauseGrace: Duration = .milliseconds(40),
-        routeSettleDelay: Duration = .milliseconds(20),
-        routeLossGraceDelay: Duration = .milliseconds(40),
+        routeSettleDelay: DispatchTimeInterval = .milliseconds(20),
+        routeLossGraceDelay: DispatchTimeInterval = .milliseconds(40),
         onWord: @escaping @MainActor (Word) -> Void,
         onSentence: (@MainActor (String) -> Void)? = nil,
         onSettledWords: (@MainActor ([Word]) -> Void)? = nil,
@@ -498,14 +498,19 @@ public final class OnboardSpeechCapture {
         scheduleRouteRecovery(generation: generation, delay: routeSettleDelay)
     }
 
-    private func scheduleRouteRecovery(generation: UInt64, delay: Duration) {
+    /// A busy cooperative pool must not delay restarting the input device. Configuration changes
+    /// and teardown already run on the main queue, so schedule the cancellable retry there too.
+    private func scheduleRouteRecovery(generation: UInt64, delay: DispatchTimeInterval) {
         routeRecoveryTask?.cancel()
-        routeRecoveryTask = Task { [weak self] in
-            try? await Task.sleep(for: delay)
-            guard let self, !Task.isCancelled, self.startGeneration == generation else { return }
-            self.routeRecoveryTask = nil
-            self.recoverAudioRoute(generation: generation)
+        let retry = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.startGeneration == generation, self.routeChangePending else { return }
+                self.routeRecoveryTask = nil
+                self.recoverAudioRoute(generation: generation)
+            }
         }
+        routeRecoveryTask = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: retry)
     }
 
     private func recoverAudioRoute(generation: UInt64) {

@@ -87,8 +87,11 @@ public final class OnboardInteractionMonitor {
     public private(set) var gate = ShareGate.open
     /// False until the first AX check has resolved.
     public private(set) var hasEvaluatedGate = false
-    /// True while an app-switch or focus AX check is in flight.
-    public private(set) var isGatePending = false
+    private var checkingFocus = false
+    /// Hold frames and the stop-time privacy check through queued system notifications too.
+    public var isGatePending: Bool {
+        checkingFocus || (!isPaused && notifications.pending.withLock { $0 > 0 })
+    }
     /// Last observed Accessibility trust state (updated on notifications and every gate check).
     public private(set) var isAccessibilityTrusted = true
     /// True while capture is paused and monitor AX/pointer work is suspended.
@@ -112,11 +115,11 @@ public final class OnboardInteractionMonitor {
     private var isStarted = false
     private var isPointerPaused = false
     private var mouseMonitor: Any?
-    private var activation: (any NSObjectProtocol)?
-    private var unhideObserver: (any NSObjectProtocol)?
-    private var launchObserver: (any NSObjectProtocol)?
-    private var terminateObserver: (any NSObjectProtocol)?
-    private var accessibilityObserver: (any NSObjectProtocol)?
+    private final class NotificationSession: Sendable {
+        let pending = Mutex(0)
+    }
+    private var notifications = NotificationSession()
+    private var notificationObservers: [(NotificationCenter, any NSObjectProtocol)] = []
     private var accessibilityRecheckTask: Task<Void, Never>?
     private var observersByPID: [pid_t: AXObserver] = [:]
     private var cachedSharedSnapshots: SharedSnapshots?
@@ -163,7 +166,7 @@ public final class OnboardInteractionMonitor {
         isPaused = false
         isPointerPaused = false
         hasEvaluatedGate = false
-        isGatePending = true
+        checkingFocus = true
         isAccessibilityTrusted = checkAccessibilityTrusted()
         cachedSharedSnapshots = nil
         deferredClicks.removeAll(keepingCapacity: true)
@@ -173,35 +176,51 @@ public final class OnboardInteractionMonitor {
                 MainActor.assumeIsolated { self?.pointer(event) }
             }
         }
-        activation = workspaceCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.frontChanged() }
+        observe(NSWorkspace.didActivateApplicationNotification, in: workspaceCenter) { monitor, _ in
+            monitor.frontChanged()
         }
-        unhideObserver = workspaceCenter.addObserver(
-            forName: NSWorkspace.didUnhideApplicationNotification, object: nil, queue: .main
-        ) { [weak self] notification in
-            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            MainActor.assumeIsolated { self?.applicationUnhidden(app) }
+        observe(NSWorkspace.didUnhideApplicationNotification, in: workspaceCenter) { monitor, app in
+            monitor.applicationUnhidden(app)
         }
-        launchObserver = workspaceCenter.addObserver(
-            forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
-        ) { [weak self] notification in
-            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            MainActor.assumeIsolated { self?.applicationLaunched(app) }
+        observe(NSWorkspace.didLaunchApplicationNotification, in: workspaceCenter) { monitor, app in
+            monitor.applicationLaunched(app)
         }
-        terminateObserver = workspaceCenter.addObserver(
-            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] notification in
-            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            MainActor.assumeIsolated { self?.applicationTerminated(app) }
+        observe(NSWorkspace.didTerminateApplicationNotification, in: workspaceCenter) { monitor, app in
+            monitor.applicationTerminated(app)
         }
-        accessibilityObserver = distributedCenter.addObserver(
-            forName: PermissionProbe.accessibilityNotificationName, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.handleAccessibilityNotification() }
+        observe(PermissionProbe.accessibilityNotificationName, in: distributedCenter) { monitor, _ in
+            monitor.handleAccessibilityNotification()
         }
         frontChanged()
+    }
+
+    /// NotificationCenter can synchronously wait for a specified operation queue. A service
+    /// posting from a worker must be able to return while the main thread waits for that service.
+    /// Hold capture closed until the main thread has handled all posts from this session.
+    private func observe(
+        _ name: Notification.Name, in center: NotificationCenter,
+        handle: @escaping @MainActor @Sendable (OnboardInteractionMonitor, NSRunningApplication?) -> Void
+    ) {
+        let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self, notifications] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self, self.notifications === notifications else { return }
+                    handle(self, app)
+                }
+            } else {
+                notifications.pending.withLock { $0 += 1 }
+                DispatchQueue.main.async { [weak self] in
+                    notifications.pending.withLock { $0 -= 1 }
+                    guard let self, self.notifications === notifications else { return }
+                    handle(self, app)
+                    // A previously started AX decision may have finished while the post was queued.
+                    // Resume held work only after the last post and any new check have cleared.
+                    if self.isCaptureAllowed { self.emit(.gate(.open)) }
+                }
+            }
+        }
+        notificationObservers.append((center, token))
     }
 
     public func stop() {
@@ -209,17 +228,10 @@ public final class OnboardInteractionMonitor {
         isPaused = false
         isPointerPaused = false
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
-        if let activation { workspaceCenter.removeObserver(activation) }
-        if let unhideObserver { workspaceCenter.removeObserver(unhideObserver) }
-        if let launchObserver { workspaceCenter.removeObserver(launchObserver) }
-        if let terminateObserver { workspaceCenter.removeObserver(terminateObserver) }
-        if let accessibilityObserver { distributedCenter.removeObserver(accessibilityObserver) }
         mouseMonitor = nil
-        activation = nil
-        unhideObserver = nil
-        launchObserver = nil
-        terminateObserver = nil
-        accessibilityObserver = nil
+        notifications = NotificationSession()
+        for (center, observer) in notificationObservers { center.removeObserver(observer) }
+        notificationObservers.removeAll()
         accessibilityRecheckTask?.cancel()
         accessibilityRecheckTask = nil
         cachedSharedSnapshots = nil
@@ -230,7 +242,7 @@ public final class OnboardInteractionMonitor {
         unobserve()
         manualAXPIDs.withLock { $0.removeAll() }
         hasEvaluatedGate = false
-        isGatePending = false
+        checkingFocus = false
         bumpGeneration()
     }
 
@@ -248,11 +260,11 @@ public final class OnboardInteractionMonitor {
             unobserve()
             cachedSharedSnapshots = nil
             hasEvaluatedGate = false
-            isGatePending = false
+            checkingFocus = false
             _ = bumpGeneration()
         } else {
             hasEvaluatedGate = false
-            isGatePending = true
+            checkingFocus = true
             isAccessibilityTrusted = checkAccessibilityTrusted()
             cachedSharedSnapshots = nil
             frontChanged()
@@ -497,17 +509,17 @@ public final class OnboardInteractionMonitor {
         cachedSharedSnapshots = nil
         cancelDwell()
         deferredClicks.removeAll(keepingCapacity: true)
-        isGatePending = true
+        checkingFocus = true
         emit(.gatePending)
         evaluateFront(reobserve: true)
     }
 
     /// Coalesces bursts of same-turn AX observer callbacks into a single off-main AX walk while
-    /// still closing the gate (`isGatePending = true`) synchronously on the very first callback.
+    /// still closing the gate (`checkingFocus = true`) synchronously on the very first callback.
     package func handleAXNotification() {
         guard isStarted, !isPaused else { return }
-        if !isGatePending {
-            isGatePending = true
+        if !checkingFocus {
+            checkingFocus = true
             emit(.gatePending)
         }
         guard !coalescedEvalScheduled else { return }
@@ -568,8 +580,8 @@ public final class OnboardInteractionMonitor {
         coalescedEvalToken &+= 1
         // Hold capture closed on same-app AX notifications as well as app switches until
         // the off-main AX query settles, preventing fail-open windows during slow AX IPC.
-        if !isGatePending {
-            isGatePending = true
+        if !checkingFocus {
+            checkingFocus = true
             emit(.gatePending)
         }
         if let evaluateOverride {
@@ -781,13 +793,13 @@ public final class OnboardInteractionMonitor {
         let pendingClicks = deferredClicks
         deferredClicks.removeAll(keepingCapacity: true)
         hasEvaluatedGate = true
-        isGatePending = false
+        checkingFocus = false
         if !next.isOpen { cancelDwell() }
         if wasFirst || wasPending || next != gate {
             gate = next
-            emit(.gate(next))
+            if !next.isOpen || !isGatePending { emit(.gate(next)) }
         }
-        if next.isOpen {
+        if next.isOpen && !isGatePending {
             for click in pendingClicks where click.source == front.app
                 && ContinuousClock.now - click.atTime <= Self.maxDeferredClickAge {
                 emit(click.signal)
