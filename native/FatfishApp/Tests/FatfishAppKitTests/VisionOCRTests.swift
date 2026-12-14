@@ -39,6 +39,18 @@ enum VisionTestWarmup {
 }
 
 @Suite struct VisionOCRTests {
+    // These synchronous fixtures all wait on Vision. Share a serial queue so they neither
+    // occupy Swift's cooperative workers nor compete with each other for an OCR time sample.
+    private static let fixtureQueue = DispatchQueue(label: "org.fatfish.tests.vision", qos: .userInitiated)
+
+    private static func runBlockingOCR<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { result in
+            fixtureQueue.async {
+                result.resume(returning: work())
+            }
+        }
+    }
+
     /// Renders a crisp synthetic sRGB image containing dark English lines on a light background
     /// using CoreGraphics + CoreText (purely in memory, zero external files).
     private static func renderTextFixture(
@@ -205,7 +217,7 @@ enum VisionTestWarmup {
         let bitmap = try #require(RedactedBitmap(image, opaqueMasks: [maskRect]))
         defer { bitmap.scrub() }
 
-        let result = VisionOCR.recognize(bitmap: bitmap, timeout: .seconds(5))
+        let result = await Self.runBlockingOCR { VisionOCR.recognize(bitmap: bitmap, timeout: .seconds(5)) }
         #expect(result.status == .ok)
         #expect(result.engine == "vn-text/3")
         let joined = result.lines.map(\.t).joined(separator: "\n")
@@ -243,7 +255,7 @@ enum VisionTestWarmup {
         #expect(bitmap.height == 1045)
 
         // Warm-up pass initializes Vision's on-device model caches.
-        let warm = VisionOCR.recognize(bitmap: bitmap, timeout: .seconds(5))
+        let warm = await Self.runBlockingOCR { VisionOCR.recognize(bitmap: bitmap, timeout: .seconds(5)) }
         #expect(warm.v == 1)
         #expect(warm.engine == "vn-text/3")
         #expect(warm.status == .ok)
@@ -272,9 +284,11 @@ enum VisionTestWarmup {
         var samplesMs: [Double] = []
         samplesMs.reserveCapacity(iterations)
         for _ in 0..<iterations {
-            let start = clock.now
-            let run = VisionOCR.recognize(bitmap: bitmap, timeout: sampleTimeout)
-            let elapsed = clock.now - start
+            let (run, elapsed) = await Self.runBlockingOCR {
+                let start = clock.now
+                let run = VisionOCR.recognize(bitmap: bitmap, timeout: sampleTimeout)
+                return (run, clock.now - start)
+            }
             let ms = Double(elapsed.components.seconds) * 1000.0
                 + Double(elapsed.components.attoseconds) / 1e15
             #expect(run.status == .ok)
@@ -467,7 +481,7 @@ enum VisionTestWarmup {
 
     @Test func ocrStdinPipeHandlesValidOversizedPixelCappedAndMalformedInputs() async throws {
         await VisionTestWarmup.ensureWarmed()
-        func runPipe(_ payload: Data) throws -> (exitCode: Int32, rawOut: String, parsed: OCRResult) {
+        func runPipe(_ payload: Data) async throws -> (exitCode: Int32, rawOut: String, parsed: OCRResult) {
             let inPipe = Pipe()
             let outPipe = Pipe()
             // Write payload asynchronously so large (> 64 KiB) pipes never deadlock the reader.
@@ -476,11 +490,13 @@ enum VisionTestWarmup {
                 try? inPipe.fileHandleForWriting.write(contentsOf: payload)
                 try? inPipe.fileHandleForWriting.close()
             }
-            let exitCode = VisionOCR.runStdin(
-                input: inPipe.fileHandleForReading,
-                output: outPipe.fileHandleForWriting,
-                timeout: .seconds(5)
-            )
+            let exitCode = await Self.runBlockingOCR {
+                VisionOCR.runStdin(
+                    input: inPipe.fileHandleForReading,
+                    output: outPipe.fileHandleForWriting,
+                    timeout: .seconds(5)
+                )
+            }
             try? outPipe.fileHandleForWriting.close()
             let outData = try #require(try outPipe.fileHandleForReading.readToEnd())
             let rawOut = String(decoding: outData, as: UTF8.self)
@@ -499,7 +515,7 @@ enum VisionTestWarmup {
             lines: [("Keep Apple Pay above the card form", 40, 80, 34)]
         )
         let png = try #require(StrippedPNGEncoder.png(cgImage)).data
-        let valid = try runPipe(png)
+        let valid = try await runPipe(png)
         #expect(valid.exitCode == 0)
         #expect(valid.parsed.v == 1)
         #expect(valid.parsed.engine == "vn-text/3")
@@ -507,32 +523,32 @@ enum VisionTestWarmup {
         #expect(valid.parsed.lines.map(\.t).joined(separator: "\n").contains("Keep Apple Pay above the card form"))
 
         // 2. Empty stdin -> exit 1 + failed JSON.
-        let empty = try runPipe(Data())
+        let empty = try await runPipe(Data())
         #expect(empty.exitCode == 1)
         #expect(empty.parsed == OCRResult(v: 1, engine: "vn-text/3", status: .failed, lines: []))
 
         // 3. Non-PNG input -> exit 1 + failed JSON.
-        let nonPNG = try runPipe(Data("not a png payload".utf8))
+        let nonPNG = try await runPipe(Data("not a png payload".utf8))
         #expect(nonPNG.exitCode == 1)
         #expect(nonPNG.parsed == OCRResult(v: 1, engine: "vn-text/3", status: .failed, lines: []))
 
         // 4. Truncated/corrupt PNG with valid signature -> exit 1 + failed JSON.
         var corrupt = Data(StrippedPNGEncoder.pngSignature)
         corrupt.append(contentsOf: [0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x01])
-        let corruptRun = try runPipe(corrupt)
+        let corruptRun = try await runPipe(corrupt)
         #expect(corruptRun.exitCode == 1)
         #expect(corruptRun.parsed == OCRResult(v: 1, engine: "vn-text/3", status: .failed, lines: []))
 
         // 5. PNG declaring > 33_177_600 pixels (8000x5000 = 40M px) -> exit 0 + too_large JSON.
         let hugeDims = Self.syntheticPNGHeaderOnly(width: 8000, height: 5000)
-        let dimsRun = try runPipe(hugeDims)
+        let dimsRun = try await runPipe(hugeDims)
         #expect(dimsRun.exitCode == 0)
         #expect(dimsRun.parsed == OCRResult(v: 1, engine: "vn-text/3", status: .tooLarge, lines: []))
         #expect(dimsRun.rawOut.contains("\"status\":\"too_large\""))
 
         // 6. Encoded payload > 16 MiB -> exit 0 + too_large JSON.
         let oversized = Data(repeating: 0x41, count: VisionOCR.maxEncodedPNGBytes + 1)
-        let oversizedRun = try runPipe(oversized)
+        let oversizedRun = try await runPipe(oversized)
         #expect(oversizedRun.exitCode == 0)
         #expect(oversizedRun.parsed == OCRResult(v: 1, engine: "vn-text/3", status: .tooLarge, lines: []))
     }
@@ -576,7 +592,10 @@ enum VisionTestWarmup {
         CGImageDestinationAddImage(dest, transparentCG, nil)
         #expect(CGImageDestinationFinalize(dest))
 
-        let outcome = VisionOCR.processPNGData(rawPNG as Data, timeout: .seconds(15))
+        let png = rawPNG as Data
+        let outcome = await Self.runBlockingOCR {
+            VisionOCR.processPNGData(png, timeout: .seconds(15))
+        }
         #expect(outcome.exitCode == 0)
         #expect(outcome.result.status == .ok)
         let joined = outcome.result.lines.map(\.t).joined(separator: "\n")
