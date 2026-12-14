@@ -537,6 +537,7 @@ enum VisionTestWarmup {
     }
 
     @Test func transparentPNGCompositesOntoWhiteForOCR() throws {
+        VisionTestWarmup.ensureWarmed()
         // Draw dark text onto a fully transparent RGBA canvas (alpha = 0 background).
         let width = 880
         let height = 220
