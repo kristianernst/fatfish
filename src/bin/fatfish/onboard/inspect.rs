@@ -124,23 +124,36 @@ pub(super) fn poll(
             .map_err(|_| CmdFail::usage("--after-seq must be an integer"))?,
         None => 0,
     };
-    if args.has("--turns-only")
-        && let Some(id) = args.one("--session-id")
-        && fatfish::onboard::validate_session_uuid(id).is_ok()
-        && let Ok(reader) = Reader::open(paths, clock.clone(), wait)
-        && was_committed(reader.journal(), slug, id).unwrap_or(false)
-    {
-        emit_json(&json!({"v":1, "ok":true, "session_uuid":id, "slug":slug,
-            "status":"committed","cursor":after_seq,"turns":[]}))?;
-        return Ok(0);
-    }
-    let store = super::open_store(args, root, key, slug, true)?;
+    let store = super::open_store(args, root, key, slug, true);
     if args.has("--turns-only") {
+        let draft = store.and_then(|s| s.poll_turns(after_seq).map_err(CmdFail::store));
+        // A live recorder owns the capture lock, so it cannot have been
+        // committed. Don't open the entire journal on each recording tick.
+        // Otherwise check the receipt *after* reading the draft. A concurrent
+        // save may have shredded it while this request was starting up.
+        let recording = draft.as_ref().is_ok_and(|(meta, _, _)| {
+            matches!(meta.status.as_str(), "active" | "paused" | "stopping")
+        });
+        if !recording
+            && let Some(id) = args.one("--session-id")
+            && fatfish::onboard::validate_session_uuid(id).is_ok()
+        {
+            let committed = match Reader::open(paths, clock, wait) {
+                Ok(reader) => was_committed(reader.journal(), slug, id).map_err(CmdFail::store)?,
+                Err(err) if err.code == "not_initialized" => false,
+                Err(err) => return Err(CmdFail::from_engine(err)),
+            };
+            if committed {
+                emit_json(&json!({"v":1, "ok":true, "session_uuid":id, "slug":slug,
+                    "status":"committed","cursor":after_seq,"turns":[]}))?;
+                return Ok(0);
+            }
+        }
+        let (meta, turns, cursor) = draft?;
         let terminal_session = fatfish::onboard::session::status_session(root, None)
             .ok()
             .filter(|s| s.active && !s.paused)
             .and_then(|s| s.session_id);
-        let (meta, turns, cursor) = store.poll_turns(after_seq).map_err(CmdFail::store)?;
         if args.one("--session-id").is_some() && meta.status == "committed" {
             // Cold journal has no live committed session for this link (e.g. forgotten while
             // hot.db was still held 24h). Never report committed or resurrect held turns.
@@ -153,7 +166,7 @@ pub(super) fn poll(
         )?;
         return Ok(0);
     }
-    let (meta, (mut frames, mut events, words, turns, latest_seq)) = store
+    let (meta, (mut frames, mut events, words, turns, latest_seq)) = store?
         .poll_with_meta(after_seq)
         .map_err(|e| CmdFail::blocked("internal", e))?;
     // The cursor covers every raw row, including guesses superseded in this batch.

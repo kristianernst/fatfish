@@ -1508,6 +1508,44 @@ fn open_desktop_pipe(home: &CliHome) -> (String, Child, BufReader<ChildStdout>) 
 }
 
 #[test]
+fn desktop_status_skips_journal_during_capture_and_preserves_receipt_errors() {
+    let home = CliHome::new("desktop-status");
+    let (id, mut child, _output) = open_desktop_pipe(&home);
+    let poll = || {
+        home.run(
+            &[
+                "onboard",
+                "poll",
+                "--slug",
+                "checkout",
+                "--session-id",
+                &id,
+                "--turns-only",
+                "--json",
+            ],
+            "",
+        )
+    };
+    // The test home alone has an unreadable journal. The capture pipe and
+    // draft can continue independently while the recorder has the lock.
+    let journal = home.home_dir().join("agents/journal.db");
+    let original = journal.with_extension("db.real");
+    std::fs::rename(&journal, &original).unwrap();
+    std::os::unix::fs::symlink(&original, &journal).unwrap();
+    let live = poll();
+    writeln!(child.stdin.take().unwrap(), "{}", json!({"type":"stop"})).unwrap();
+    assert!(child.wait().unwrap().success());
+    let stopped = poll();
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::rename(&original, &journal).unwrap();
+    assert_eq!(live.0, 0, "{live:?}");
+    assert_eq!(last_json_line(&live.1)["status"], "active");
+    assert_eq!(stopped.0, 2, "{stopped:?}");
+    assert_ne!(last_json_line(&stopped.1)["code"], "not_found");
+    assert_eq!(last_json_line(&poll().1)["status"], "stopped");
+}
+
+#[test]
 fn desktop_review_waits_for_privacy_buffer_after_external_stop() {
     let home = CliHome::new("desktop-drain");
     let (id, mut child, mut output) = open_desktop_pipe(&home);
