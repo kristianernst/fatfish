@@ -36,6 +36,8 @@ targets:
         buildPhase: resources
     dependencies:
       - package: FatfishApp
+        product: InterviewProtocol
+      - package: FatfishApp
         product: FatfishCore
       - package: FatfishApp
         product: FatfishAppKit

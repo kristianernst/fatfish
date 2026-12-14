@@ -78,6 +78,21 @@ expect_ok "swift-urlsession-in-updater" "$tmp/swift-updater"
 printf 'let url = "http://example.com"\n' >>"$tmp/swift-updater/native/FatfishApp/Sources/FatfishAppKit/ReleaseUpdater.swift"
 expect_fail "swift-updater-plain-http" "$tmp/swift-updater"
 
+cp -R "$tmp/clean" "$tmp/interview"
+interview="$tmp/interview/native/FatfishApp/Interview"
+mkdir -p "$interview"
+printf '%s\n' 'let session = URLSession.shared' 'let host = "https://api.openai.com/v1"' >"$interview/OpenAITransport.swift"
+printf '%s\n' 'let url = "http://127.0.0.1:\(port)/auth/callback"' >"$interview/SignIn.swift"
+expect_ok "interview-fixed-origins" "$tmp/interview"
+for line in 'import FatfishCore' 'import ScreenCaptureKit' 'let q = SecItemCopyMatching' \
+    'let c = URLSession.shared' 'let c = socket(0,0,0)' 'let path = "hot.db"'; do
+  printf '%s\n' "$line" >"$interview/Other.swift"
+  expect_fail "interview isolation ($line)" "$tmp/interview"
+done
+rm "$interview/Other.swift"
+printf '%s\n' 'let host = "https://api.openai.com.evil.example/v1"' >>"$interview/OpenAITransport.swift"
+expect_fail "interview-rejects-other-hosts" "$tmp/interview"
+
 # Swallowed serde_json::to_value serialization error fails.
 cp -R "$tmp/clean" "$tmp/swallow-json"
 printf 'let _ = serde_json::to_value(x).unwrap_or(Value::Null);\n' >>"$tmp/swallow-json/src/lib.rs"
