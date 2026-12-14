@@ -9,12 +9,13 @@ import os
 
 @testable import FatfishAppKit
 
-/// One-time per-process Vision engine warmup (`dispatch_once`-synchronized via `static let`).
+/// Share a single model load. Awaiting it releases the test workers while a cold machine compiles
+/// the model. Blocking inside a static initializer would also block every other test using it.
 /// Prevents parallel test contention on `VNCRImageReaderDetector` and tolerates macOS's one-time
 /// per-binary `ANECompiler` cache build on a fresh machine or after an Xcode update (~200 ms once
 /// cached). Every actual test assertion still enforces the production 400 ms timeout where relevant.
 enum VisionTestWarmup {
-    private static let warmed: Bool = {
+    private static let warmup = Task {
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
             let ctx = CGContext(
                 data: nil,
@@ -27,13 +28,13 @@ enum VisionTestWarmup {
             ),
             let img = ctx.makeImage()
         else { return false }
-        let res = VisionOCR.recognize(cgImage: img, timeout: .seconds(120))
+        let res = await VisionOCR.recognizeAsync(cgImage: img, timeout: .seconds(120))
         return res.status == .ok
-    }()
+    }
 
     @discardableResult
-    static func ensureWarmed() -> Bool {
-        warmed
+    static func ensureWarmed() async -> Bool {
+        await warmup.value
     }
 }
 
@@ -189,8 +190,8 @@ enum VisionTestWarmup {
         #expect(StrippedPNGEncoder.png(bitmap) == nil)
     }
 
-    @Test func redactedBitmapOpaqueMaskHidesTextFromVisionOCR() throws {
-        VisionTestWarmup.ensureWarmed()
+    @Test func redactedBitmapOpaqueMaskHidesTextFromVisionOCR() async throws {
+        await VisionTestWarmup.ensureWarmed()
         let image = try Self.renderTextFixture(
             width: 800,
             height: 300,
@@ -221,8 +222,8 @@ enum VisionTestWarmup {
         #expect(req.automaticallyDetectsLanguage == false)
     }
 
-    @Test func visionOCRRecognizes1568x1045FixtureAndMeetsLatencyBudget() throws {
-        VisionTestWarmup.ensureWarmed()
+    @Test func visionOCRRecognizes1568x1045FixtureAndMeetsLatencyBudget() async throws {
+        await VisionTestWarmup.ensureWarmed()
         let fixture = try Self.renderTextFixture(
             width: 1568,
             height: 1045,
@@ -464,8 +465,8 @@ enum VisionTestWarmup {
         #expect(solid.withUnsafeBufferPointer { TiledDhash.fromRGBA($0, width: 64, height: 47) } == nil)
     }
 
-    @Test func ocrStdinPipeHandlesValidOversizedPixelCappedAndMalformedInputs() throws {
-        VisionTestWarmup.ensureWarmed()
+    @Test func ocrStdinPipeHandlesValidOversizedPixelCappedAndMalformedInputs() async throws {
+        await VisionTestWarmup.ensureWarmed()
         func runPipe(_ payload: Data) throws -> (exitCode: Int32, rawOut: String, parsed: OCRResult) {
             let inPipe = Pipe()
             let outPipe = Pipe()
@@ -536,8 +537,8 @@ enum VisionTestWarmup {
         #expect(oversizedRun.parsed == OCRResult(v: 1, engine: "vn-text/3", status: .tooLarge, lines: []))
     }
 
-    @Test func transparentPNGCompositesOntoWhiteForOCR() throws {
-        VisionTestWarmup.ensureWarmed()
+    @Test func transparentPNGCompositesOntoWhiteForOCR() async throws {
+        await VisionTestWarmup.ensureWarmed()
         // Draw dark text onto a fully transparent RGBA canvas (alpha = 0 background).
         let width = 880
         let height = 220

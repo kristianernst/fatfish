@@ -259,7 +259,7 @@ private func makeTinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
     }
 
     /// One-shot runs execute off the serial rpc executor, so a slow run cannot block rpc.
-    @Test func slowOneShotRunDoesNotBlockRPC() async throws {
+    @Test @MainActor func slowOneShotRunDoesNotBlockRPC() async throws {
         let script = #"""
             if [ "$1" = rpc ]; then
               while IFS= read -r line; do
@@ -268,7 +268,13 @@ private func makeTinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
               done
               exit 0
             fi
-            sleep 0.35
+            : > "$0.started"
+            waited=0
+            while [ ! -f "$0.release" ] && [ "$waited" -lt 400 ]; do
+              sleep 0.01
+              waited=$((waited + 1))
+            done
+            [ -f "$0.release" ] || exit 1
             printf 'ok\n'
             """#
         let fake = try FakeFatfish(script)
@@ -277,12 +283,14 @@ private func makeTinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
         defer { transport.shutdown() }
         _ = try await transport.rpc(line(1), id: 1)
 
-        let clock = ContinuousClock()
+        // Require an actual overlap. Time the app's round trip on the main actor so a busy
+        // cooperative pool can't add a worker scheduling delay to an already completed RPC.
         async let slow: Data = transport.run(["show"], stdin: nil)
-        try await Task.sleep(for: .milliseconds(30))
-        let waited = try await clock.measure {
-            _ = try await transport.rpc(line(2), id: 2)
-        }
+        try #require(await waitForFile(at: fake.executable.appendingPathExtension("started")))
+        let start = ContinuousClock.now
+        _ = try await transport.rpc(line(2), id: 2)
+        let waited = ContinuousClock.now - start
+        try Data().write(to: fake.executable.appendingPathExtension("release"))
         #expect(try await slow == Data("ok\n".utf8))
         #expect(waited < .milliseconds(150))
     }

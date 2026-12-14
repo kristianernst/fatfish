@@ -96,22 +96,30 @@ enum WorkJournal {
 }
 
 @Suite(.serialized) struct WorkSuggestionBenchmarkTests {
-    /// Runs `body` `runs` times after one warm-up and returns the sorted wall times in milliseconds.
-    private func measure(runs: Int, _ body: () -> Void) -> [Double] {
-        body()
-        let clock = ContinuousClock()
-        return (0..<runs).map { _ in
-            let elapsed = clock.measure(body)
-            return Double(elapsed.components.seconds) * 1_000 + Double(elapsed.components.attoseconds) / 1e15
-        }.sorted()
+    /// Keep a full series off the cooperative pool so other suites can run their time-sensitive work.
+    private func measure(
+        runs: Int, _ body: @escaping @Sendable () -> [WorkSuggestion]
+    ) async -> (expected: [WorkSuggestion], same: Bool, samples: [Double]) {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let expected = body() // Warm-up
+                let clock = ContinuousClock()
+                var same = true
+                let samples = (0..<runs).map { _ in
+                    let elapsed = clock.measure {
+                        if body() != expected { same = false }
+                    }
+                    return Double(elapsed.components.seconds) * 1_000 + Double(elapsed.components.attoseconds) / 1e15
+                }.sorted()
+                continuation.resume(returning: (expected, same, samples))
+            }
+        }
     }
 
-    @Test func twoHundredBusyMomentsStayWithinBudget() {
+    @Test func twoHundredBusyMomentsStayWithinBudget() async {
         let journal = WorkJournal.journal(moments: 200, itemsPerMoment: 8, seed: 42)
-        let expected = WorkSuggestion.suggestions(from: journal, now: WorkFixture.now)
-        var same = true
-        let samples = measure(runs: 9) {
-            same = same && WorkSuggestion.suggestions(from: journal, now: WorkFixture.now) == expected
+        let (expected, same, samples) = await measure(runs: 9) {
+            WorkSuggestion.suggestions(from: journal, now: WorkFixture.now)
         }
         let median = samples[samples.count / 2]
         print(String(format: "WorkSuggestion benchmark: 200 moments x 8 items, %d runs: median %.1f ms, min %.1f ms, max %.1f ms",
@@ -122,11 +130,13 @@ enum WorkJournal {
         #expect(expected.count == WorkSuggestion.maxSuggestions)
     }
 
-    @Test func oversizedMomentsAreReadOnlyUpToTheBound() {
+    @Test func oversizedMomentsAreReadOnlyUpToTheBound() async {
         // Forty items is the most read from one moment; sixty per moment exercises the cut.
         let journal = WorkJournal.journal(moments: 260, itemsPerMoment: 60, seed: 9)
-        var result: [WorkSuggestion] = []
-        let samples = measure(runs: 5) { result = WorkSuggestion.suggestions(from: journal, now: WorkFixture.now) }
+        let (result, same, samples) = await measure(runs: 5) {
+            WorkSuggestion.suggestions(from: journal, now: WorkFixture.now)
+        }
+        #expect(same)
         let median = samples[samples.count / 2]
         print(String(format: "WorkSuggestion benchmark: 260 moments x 60 items (bounded to 200 x 40, 1600 items): median %.1f ms, max %.1f ms",
             median, samples[samples.count - 1]))
