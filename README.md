@@ -65,7 +65,9 @@ npx skills add kristianernst/fatfish --skill onboard
 
 ### Show an agent how a task works
 
-Start `/onboard` from your agent or click the **blue orb** in the Mac app (⌃⌥⌘O). Both open a local draft with recording off. Type an answer and choose **Review answers** for a text-only interview. To demonstrate, share one window or choose apps in the system picker. Narration is optional. A soft blue glow marks active capture. Use the floating orb to add a note, pause, or choose **Done**.
+Start `/onboard` from your agent or choose **Explain a task** in the Mac app (⌃⌥⌘O). Both open a local draft with recording off. Type an answer and choose **Review answers** for a text-only interview. To demonstrate, share one window or choose apps in the system picker. Narration is optional.
+
+Use the floating blue orb to add a note, pause, or choose **Done**. A soft blue glow marks active capture and fades during privacy holds. If you lock your Mac, switch users or put the display to sleep, choose **Resume** when you're ready to continue. If macOS ends the share, Fatfish opens the review instead.
 
 Step through the before and after pictures, inspect the click location, and compare what changed with what you said. Choose **Clarify this step** to explain why it matters or what should happen. A question can point to a specific picture. Notes written in the orb stay separate from interview answers. Removing a picture keeps your words. You can edit or leave out an answer separately.
 
