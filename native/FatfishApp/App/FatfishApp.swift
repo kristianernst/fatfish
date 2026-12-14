@@ -334,8 +334,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func explainTask() {
-        Task { await model.explainTask() }
-        showTimeline()
+        // Pick the front app before activating our own window. A direct
+        // hotkey launch should construct only the interview.
+        Task {
+            await model.explainTask()
+            showTimeline()
+        }
     }
 
     /// Resolves the display holding the shared window (in CG top-left points), falling back to main/first.

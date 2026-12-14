@@ -45,6 +45,9 @@ struct TimelineWindowView: View {
                 Text(model.pendingForgetTarget?.confirmationMessage ?? "")
             }
             .toolbar { toolbar }
+            .onChange(of: model.showsInterview) { _, visible in
+                if !visible { Task { await model.refreshDeferredTimeline() } }
+            }
             .sheet(item: $model.sheet) { sheet in
                 Group {
                     switch sheet {
@@ -87,18 +90,21 @@ struct TimelineWindowView: View {
     private var content: some View {
         @Bindable var model = model
         let showsSetup = model.showsFirstRunSetup
-        let showsOnboard = !showsSetup && model.isShowingOnboard && model.onboard.isOpen
+        let showsOnboard = model.showsInterview
         return ZStack {
             if showsSetup {
                 FirstRunSetupView().transition(.opacity)
             } else {
-                // Preserve the timeline's place while answering questions.
-                TimelineContent(searchActive: searchFocused)
-                    .overlay(alignment: .bottom) { PermissionToastHost() }
-                    .opacity(showsOnboard ? 0 : 1)
-                    .disabled(showsOnboard)
-                    .accessibilityHidden(showsOnboard)
-                    .allowsHitTesting(!showsOnboard)
+                // Preserve an existing timeline's position, but skip a hidden
+                // timeline entirely when launching straight into an interview.
+                if !showsOnboard || !model.sections.isEmpty {
+                    TimelineContent(searchActive: searchFocused)
+                        .overlay(alignment: .bottom) { PermissionToastHost() }
+                        .opacity(showsOnboard ? 0 : 1)
+                        .disabled(showsOnboard)
+                        .accessibilityHidden(showsOnboard)
+                        .allowsHitTesting(!showsOnboard)
+                }
                 if showsOnboard || model.onboard.sessionGeneration > 0 {
                     // Reuse the scroll host, with no draft contents, between
                     // interviews. Keep the first timeline launch lightweight.

@@ -242,6 +242,41 @@ import Testing
         #expect(spawns == ["rpc"])
     }
 
+    @Test func interviewReleasesLargeImagesWithoutDowngradingExportsOrDroppingThumbnails() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appending(path: "fatfish-cache-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: dir) }
+        let cache = MediaCache(viewsDirectory: dir)
+        let item = Self.sampleItem(id: "sample")
+        let thumb = try Self.writeViewPNG(named: "thumb.png", in: dir)
+        await cache.ensurePicture(for: item) { () async throws(FatfishError) in thumb }
+        let thumbnail = try #require(cache.pictures[item.id])
+        let small = try Self.writeViewPNG(named: "lightbox.png", in: dir)
+        let preview = await cache.loadFullPicture(for: item) { () async throws(FatfishError) in small }
+        #expect(preview != nil)
+        let large = try Self.writeViewPNG(named: "export.png", in: dir)
+        let export = await cache.loadFullPicture(for: item, maxPixelSize: 4096) { () async throws(FatfishError) in large }
+        #expect(export != nil && export !== preview)
+        #expect(!fm.fileExists(atPath: large.path))
+        let stillCached = await cache.loadFullPicture(for: item) { () async throws(FatfishError) in throw .usage }
+        #expect(stillCached === preview)
+
+        let other = Self.sampleItem(id: "in-flight")
+        let pending = try Self.writeViewPNG(named: "pending.png", in: dir)
+        let result = await cache.loadFullPicture(for: other) { () async throws(FatfishError) in
+            cache.clearLightboxPictures()
+            return pending
+        }
+        #expect(result != nil)
+        #expect(!fm.fileExists(atPath: pending.path))
+        #expect(cache.pictures[item.id] === thumbnail)
+        for missed in [item, other] {
+            let image = await cache.loadFullPicture(for: missed) { () async throws(FatfishError) in throw .busy }
+            #expect(image == nil)
+        }
+    }
+
     @Test func loadFullPictureEnforcesLRUUnlinksViewsAndStaysCancelSafe() async throws {
         let fm = FileManager.default
         let viewsDir = fm.temporaryDirectory.appending(path: "fatfish-full-pic-\(UUID().uuidString)")

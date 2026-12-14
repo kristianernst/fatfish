@@ -146,8 +146,19 @@ final class AppModel {
     /// `/onboard`: the task being explained, if one is.
     let onboard: OnboardModel
     let media = MediaCache()
+    var showsInterview: Bool { isShowingOnboard && onboard.isOpen && !showsFirstRunSetup }
+    @ObservationIgnored private var deferredTimelineRefresh = false
     /// The window shows `/onboard` where the timeline was. Capture carries on either way.
-    var isShowingOnboard = false
+    var isShowingOnboard = false {
+        didSet {
+            guard isShowingOnboard && !oldValue else { return }
+            // Keep the selected moment and its scroll position, but release
+            // enlarged images before allocating any walkthrough frames.
+            if lightboxItem != nil { closeLightbox() }
+            if inspected != nil { inspect(nil) }
+            media.clearLightboxPictures()
+        }
+    }
     @ObservationIgnored private let client: FatfishClient
     @ObservationIgnored private let transport: FatfishTransport?
     @ObservationIgnored private let updater: ReleaseUpdater
@@ -603,10 +614,19 @@ final class AppModel {
         reconcileAutoCaptureMonitor()
     }
 
+    /// Refreshes missed while the interview was on screen collapse into
+    /// one read when returning to the timeline.
+    func refreshDeferredTimeline() async {
+        guard deferredTimelineRefresh, !showsInterview, isWindowOpen || isSynthetic else { return }
+        await refreshTimeline()
+    }
+
     /// Reads the timeline matching the current `(query, scope)` with a monotonic generation guard
     /// so stale completions or cancelled tasks never overwrite newer results.
     func refreshTimeline() async {
         refreshGeneration += 1
+        deferredTimelineRefresh = showsInterview
+        guard !deferredTimelineRefresh else { return }
         let generation = refreshGeneration
         let activeQuery = query
         let activeScope = scope
@@ -614,6 +634,10 @@ final class AppModel {
         do {
             let fetched = try await (words.isEmpty ? client.moments(in: activeScope) : client.search(activeQuery, in: activeScope))
             guard !Task.isCancelled, generation == refreshGeneration, query == activeQuery, scope == activeScope else { return }
+            guard !showsInterview else {
+                deferredTimelineRefresh = true
+                return
+            }
             timelineError = nil
             sections = MomentDaySection.sections(of: fetched, calendar: clock.calendar)
             if !selectedMomentIDs.isEmpty {
@@ -777,6 +801,7 @@ final class AppModel {
     /// The window closed: release everything read from the journal and cached bitmaps.
     func windowClosed() {
         isWindowOpen = false
+        deferredTimelineRefresh = false
         refreshGeneration += 1
         timelineError = nil
         selection = nil
@@ -918,9 +943,6 @@ final class AppModel {
         guard item.hasImage else { return nil }
         if isSynthetic {
             return Self.renderSyntheticPicture(for: item)
-        }
-        if lightboxItem?.id == item.id, let existing = lightboxPicture {
-            return existing
         }
         return await media.loadFullPicture(for: item, maxPixelSize: 4096) { () async throws(FatfishError) in
             try await client.image(of: item.id)

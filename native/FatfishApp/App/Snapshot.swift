@@ -281,7 +281,33 @@ enum Snapshot {
         guard await rehearseOrbNote() else { print("onboard: preserving a note from the orb failed"); return 1 }
         guard await rehearseRecovery() else { print("onboard: preserving a changed question failed"); return 1 }
         guard await rehearseExpiredInterview() else { print("onboard: recovering text after expiration failed"); return 1 }
+        guard await rehearseTimelineSwitch() else { print("onboard: switching between interview and timeline failed"); return 1 }
         return 0
+    }
+
+    private static func rehearseTimelineSwitch() async -> Bool {
+        let model = AppModel(options: LaunchOptions(arguments: ["--synthetic"], environment: [:]))
+        guard model.isSynthetic else { return false }
+        defer { model.closeOnboard(); model.shutdown() }
+        await model.refreshStatus()
+        await model.explainTask()
+        await model.refreshTimeline()
+        guard model.showsInterview, model.sections.isEmpty else { return false }
+        model.isShowingOnboard = false
+        await model.refreshDeferredTimeline()
+        guard let selection = model.selection, let picture = model.moments.flatMap(\.items).first(where: \.hasImage) else {
+            return false
+        }
+        model.openLightbox(for: picture)
+        guard model.lightboxItem != nil else { return false }
+        await model.explainTask()
+        guard model.lightboxItem == nil, model.lightboxPicture == nil, model.selection == selection else { return false }
+        model.scope = .pictures
+        await model.refreshTimeline()
+        model.isShowingOnboard = false
+        await model.refreshDeferredTimeline()
+        return model.moments.contains { $0.items.contains { $0.id == picture.id } }
+            && model.moments.allSatisfy { $0.items.contains(where: \.hasImage) }
     }
 
     private static func rehearseOrbNote() async -> Bool {
