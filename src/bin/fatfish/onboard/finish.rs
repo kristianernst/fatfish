@@ -306,6 +306,55 @@ pub(super) fn finish(
     Ok(0)
 }
 
+/// A separate path for the native app. The writer displays its own exact
+/// preview, then rechecks the same selection and brief under lock. A caller
+/// can request this dialog but cannot acknowledge it through stdin.
+fn require_desktop_review(
+    slug: &str,
+    markdown: Option<&str>,
+    details: &str,
+) -> Result<(), CmdFail> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CString, c_char};
+        unsafe extern "C" {
+            fn fatfish_review_draft(
+                slug: *const c_char,
+                markdown: *const c_char,
+                details: *const c_char,
+            ) -> i32;
+        }
+        let invalid = |_| CmdFail::rejected("invalid_brief", "Invalid confirmation text.");
+        let name = CString::new(slug).map_err(invalid)?;
+        let brief = markdown.map(CString::new).transpose().map_err(invalid)?;
+        let text = CString::new(details).map_err(invalid)?;
+        // SAFETY: all three strings live through this synchronous call on the
+        // CLI main thread. A null markdown pointer requests a discard.
+        let approved = unsafe {
+            fatfish_review_draft(
+                name.as_ptr(),
+                brief.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                text.as_ptr(),
+            )
+        };
+        if approved == 1 {
+            return Ok(());
+        }
+        Err(CmdFail::rejected(
+            "confirmation_declined",
+            "Action cancelled.",
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (slug, markdown, details);
+        Err(CmdFail::rejected(
+            "tty_required",
+            "Use an interactive terminal.",
+        ))
+    }
+}
+
 pub(super) fn confirm(
     args: &SubArgs,
     paths: &Paths,
@@ -317,8 +366,17 @@ pub(super) fn confirm(
     let slug = require_slug(args)?;
     let target_frames = parse_keep_frames(args)?;
     let hold_24h = parse_hold_24h(args)?;
-    super::require_human_tty("Confirmation")?;
     let expected = args.one("--expect-sha256");
+    let desktop = args.has("--desktop");
+    if desktop {
+        if !args.json || args.one("--session-id").is_none() || expected.is_none() {
+            return Err(CmdFail::usage(
+                "Desktop save requires a session ID and reviewed digest.",
+            ));
+        }
+    } else {
+        super::require_human_tty("Confirmation")?;
+    }
     if let Some(hash) = expected
         && (hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()))
     {
@@ -349,12 +407,20 @@ pub(super) fn confirm(
     } else {
         "Remove the draft after saving."
     };
-    let preview = Zeroizing::new(format!(
-        "\nBrief to save\n\n{}\n\nAlso save {} selected pictures with their screen text and scene references.\nDraft notes and the spoken transcript stay out of the journal. {retention}\n\n",
-        terminal_text(&reviewed.draft_brief_md),
+    let summary = format!(
+        "Also save {} selected pictures with their screen text and scene references.\nDraft notes and the spoken transcript stay out of the journal. {retention}",
         frames.len()
-    ));
-    require_human_confirm("commit", slug, &preview)?;
+    );
+    let display = Zeroizing::new(terminal_text(&reviewed.draft_brief_md));
+    if desktop {
+        require_desktop_review(slug, Some(&display), &summary)?;
+    } else {
+        let preview = Zeroizing::new(format!(
+            "\nBrief to save\n\n{}\n\n{summary}\n\n",
+            display.as_str()
+        ));
+        require_human_confirm("commit", slug, &preview)?;
+    }
     let store = super::open_store(args, root, key, slug, false)?;
     let (_guard, meta) = idle_draft(&store)?;
     if meta.session_uuid != reviewed.session_uuid
@@ -411,8 +477,28 @@ pub(super) fn confirm(
 
 pub(super) fn discard(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
-    require_human_confirm("discard", slug, "")?;
+    if args.has("--desktop") {
+        if !args.json || args.one("--session-id").is_none() {
+            return Err(CmdFail::usage("Desktop discard requires a session ID."));
+        }
+        let store = super::open_store(args, root, key, slug, false)?;
+        let (_guard, _) = idle_draft(&store)?;
+        drop(_guard);
+        drop(store);
+        require_desktop_review(
+            slug,
+            None,
+            "Delete the draft, its answers and all its pictures. Your journal will stay unchanged. This cannot be undone.",
+        )?;
+    } else {
+        require_human_confirm("discard", slug, "")?;
+    }
     let store = super::open_store(args, root, key, slug, false)?;
+    let _guard = if args.has("--desktop") {
+        Some(idle_draft(&store)?.0)
+    } else {
+        None
+    };
     let uuid = store.session_uuid().to_owned();
     drop(store);
     let report = shred_hot_session(root, &uuid).map_err(|e| CmdFail::blocked("internal", e))?;

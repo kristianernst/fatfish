@@ -1766,3 +1766,915 @@ fn written_interview_replaces_redacts_and_invalidates_the_old_proposal() {
         assert_ne!(run("finish", &[], "").0, 0);
     }
 }
+
+#[test]
+fn committed_task_handoff_link_persists_after_hot_shred_across_cli_and_mcp() {
+    let home = CliHome::new("committed-handoff");
+    assert_eq!(home.run(&["init", "--json"], "").0, 0);
+    assert_eq!(home.run(&["source", "enable", "notes"], "").0, 0);
+
+    let (code, out, err) = home.run(
+        &[
+            "onboard",
+            "start",
+            "--slug",
+            "handoff-pay",
+            "--mode",
+            "walkthrough",
+            "--repo",
+            home.0.to_str().unwrap(),
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let started = last_json_line(&out);
+    let id = started["session_uuid"].as_str().unwrap().to_owned();
+    let link = started["app_link"].as_str().unwrap().to_owned();
+    assert_eq!(link, format!("fatfish://onboard/handoff-pay/{id}"));
+
+    let (code, out) = home.run_in_tty(
+        &[
+            "session",
+            "start",
+            "--duration",
+            "15m",
+            "--allow-apps",
+            "Cursor",
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{out}");
+
+    // Frame 1 will be omitted; frames 2 & 3 will be pinned and committed; frame 4 is tainted.
+    let stream = [
+        json!({"type":"frame","ts_ms":1000,"trigger":"visual","app":"Cursor","window_title":"omitted.rs","png_b64":synthetic_png_b64(11),"force_keep":true,"ocr_text":"OMITTED_FRAME_TEXT"}),
+        json!({"type":"frame","ts_ms":2000,"trigger":"click","app":"Cursor","window_title":"Checkout Spec — Design Review","png_b64":synthetic_png_b64(22),"force_keep":true,"ocr_text":"Apple Pay order check"}),
+        json!({"type":"transcript_word","start_ms":2100,"end_ms":2400,"word":"RAW_TRANSCRIPT_PHRASE_NEVER_RESURRECT","confidence":0.95}),
+        json!({"type":"frame","ts_ms":3000,"trigger":"click","app":"Cursor","window_title":"Checkout Spec — Design Review","png_b64":synthetic_png_b64(33),"force_keep":true,"ocr_text":"Wallet confirmation step"}),
+        json!({"type":"frame","ts_ms":12000,"trigger":"visual","app":"Cursor","window_title":"secret.rs","png_b64":synthetic_png_b64(44),"force_keep":true,"ocr_text":"TAINTED_FRAME_NEVER_RESURRECT"}),
+        json!({"type":"taint","ts_ms":12000,"window_ms":500,"reason":"secure_field"}),
+        json!({"type":"stop","ts_ms":13000}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let (code, _, err) = home.run(
+        &[
+            "onboard",
+            "record",
+            "--slug",
+            "handoff-pay",
+            "--session-id",
+            &id,
+            "--holdback-ms",
+            "0",
+            "--json",
+        ],
+        &stream,
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let run = |cmd, flags: &[&str], input| {
+        let mut args = vec![
+            "onboard",
+            cmd,
+            "--slug",
+            "handoff-pay",
+            "--session-id",
+            &id,
+            "--json",
+        ];
+        args.extend_from_slice(flags);
+        home.run(&args, input)
+    };
+
+    // Add and withdraw an answer, add a hidden scene note, omit frame 1, pin frames 2 and 3.
+    let ans_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    assert_eq!(
+        run(
+            "answer",
+            &["--answer-id", ans_id, "--section", "goal", "--stdin"],
+            "WITHDRAWN_ANSWER_PHRASE"
+        )
+        .0,
+        0
+    );
+    assert_eq!(run("answer", &["--answer-id", ans_id, "--remove"], "").0, 0);
+    assert_eq!(
+        run(
+            "note",
+            &["--scene", "1", "--stdin"],
+            "HIDDEN_SCENE_NOTE_NEVER_RESURRECT"
+        )
+        .0,
+        0
+    );
+    assert_eq!(run("omit", &["--frame", "1"], "").0, 0);
+    assert_eq!(run("pin", &["--frame", "2"], "").0, 0);
+    assert_eq!(run("pin", &["--frame", "3"], "").0, 0);
+
+    let brief_md = "\
+## Goal
+Keep Apple Pay ahead of card entry for alice@example.com in /Users/alice/dev/pay.
+
+## Why
+Reduce checkout drop-off on Safari.
+
+## Decisions
+Pin checkout spec frames [f-0002] and [f-0003] and preserve wallet hierarchy.
+
+## Constraints
+Do not alter card tokenization or payment webhooks.
+
+## Open questions
+Confirm fallback spacing on narrow viewports.
+
+## Anchors
+- repo:payments-web
+- file:src/checkout/wallet.tsx
+- app:Cursor
+- host:checkout.internal.test
+";
+    assert_eq!(run("brief", &["--stdin"], brief_md).0, 0);
+    let fin = run("finish", &[], "");
+    assert_eq!(fin.0, 0, "{fin:?}");
+    let digest = last_json_line(&fin.1)["brief_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Non-approved draft (`ready_for_confirm`) MUST keep draft review behavior, never `committed`.
+    let draft_review = last_json_line(&home.run(&["onboard", "review", &link, "--json"], "").1);
+    assert_eq!(draft_review["status"], "ready_for_confirm");
+    assert!(draft_review["proposal"].is_string());
+    assert!(draft_review.get("brief").is_none());
+    // Neither piping "yes" nor editing a previously displayed brief is
+    // authority to show or accept a native dialog for a different version.
+    let mismatched = run(
+        "confirm",
+        &["--desktop", "--expect-sha256", &"0".repeat(64)],
+        "yes\n",
+    );
+    assert_ne!(mismatched.0, 0);
+    assert!(mismatched.1.contains("brief_changed"), "{mismatched:?}");
+    let unbound = run("confirm", &["--desktop"], "yes\n");
+    assert_ne!(unbound.0, 0);
+    let resume = || home.run(&["onboard", "resume", &link, "--json"], "");
+    assert_ne!(resume().0, 0, "a proposal is not an approved task");
+    let saved = || {
+        let (code, out, err) = home.run(&["onboard", "saved", "--json"], "");
+        assert_eq!(code, 0, "{out} {err}");
+        last_json_line(&out)["tasks"].clone()
+    };
+    assert_eq!(saved(), json!([]));
+
+    // Confirm via interactive PTY -> atomic cold commit + immediate hot crypto-shred!
+    let (code, conf_out) = home.run_in_tty(
+        &[
+            "onboard",
+            "confirm",
+            "--slug",
+            "handoff-pay",
+            "--session-id",
+            &id,
+            "--expect-sha256",
+            &digest,
+            "--json",
+        ],
+        "yes\n",
+    );
+    assert_eq!(code, 0, "{conf_out}");
+    let conf = last_json_line(&conf_out);
+    assert_eq!(conf["receipt"]["hot_shredded"], true);
+    let brief_id = conf["receipt"]["brief_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let entries = saved();
+    assert_eq!(entries[0]["app_link"], link);
+    let (rc, payload, err) = resume();
+    assert_eq!(rc, 0, "{payload} {err}");
+    let packet = last_json_line(&payload);
+    assert_eq!(packet["app_link"], link);
+    assert_eq!(packet["status"], "committed");
+    let text = packet["context"].as_str().unwrap();
+    assert!(text.contains("Keep Apple Pay") && text.contains("[f-0002]"));
+    assert!(text.len() <= 4_800);
+    for rejected in [
+        "alice@example.com",
+        "/Users/alice/",
+        "iVBORw0KGgo",
+        "WITHDRAWN",
+    ] {
+        assert!(!text.contains(rejected), "{text}");
+    }
+    assert!(
+        entries[0]["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("Keep Apple Pay")
+    );
+    assert!(!entries.to_string().contains("payment webhooks"));
+    assert!(!entries.to_string().contains("WITHDRAWN"));
+    let sibling_dir = home.0.join("fatfish-onboard").join(&id);
+    assert!(
+        !sibling_dir.exists(),
+        "hot session directory must be shredded after commit"
+    );
+
+    // 1. CLI `onboard review LINK --json` resolves durable committed handoff after hot purge.
+    let (code, rev_json_out, err) = home.run(&["onboard", "review", &link, "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    let rev = last_json_line(&rev_json_out);
+    assert_eq!(rev["v"], 1);
+    assert_eq!(rev["ok"], true);
+    assert_eq!(rev["status"], "committed");
+    assert_eq!(rev["slug"], "handoff-pay");
+    assert_eq!(rev["session_uuid"], id);
+    assert_eq!(rev["app_link"], link);
+    assert_eq!(rev["mode"], "walkthrough");
+    assert_eq!(rev["brief_item_id"], brief_id);
+    assert_eq!(rev["brief"], brief_md.trim());
+    assert!(rev["committed_at"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(rev["bounded"], false);
+    let anchors: Vec<&str> = rev["anchors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(anchors.contains(&"repo:payments-web"), "{anchors:?}");
+    assert!(
+        anchors.contains(&"file:src/checkout/wallet.tsx"),
+        "{anchors:?}"
+    );
+    assert!(
+        anchors.contains(&"host:checkout.internal.test"),
+        "{anchors:?}"
+    );
+    let frame_refs = rev["frame_refs"].as_array().unwrap();
+    let seqs: Vec<i64> = frame_refs
+        .iter()
+        .map(|f| f["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![2, 3], "{frame_refs:?}");
+    assert_eq!(frame_refs[0]["ref"], "f-0002");
+    assert_eq!(frame_refs[1]["ref"], "f-0003");
+    for forbidden in [
+        "OMITTED_FRAME_TEXT",
+        "RAW_TRANSCRIPT_PHRASE_NEVER_RESURRECT",
+        "TAINTED_FRAME_NEVER_RESURRECT",
+        "WITHDRAWN_ANSWER_PHRASE",
+        "HIDDEN_SCENE_NOTE_NEVER_RESURRECT",
+    ] {
+        assert!(!rev_json_out.contains(forbidden), "leaked {forbidden}");
+    }
+
+    // Explicit `--slug` + `--session-id` matches `review LINK --json` identically.
+    let by_flags = last_json_line(&run("review", &[], "").1);
+    assert_eq!(by_flags, rev);
+
+    // 2. CLI `onboard review LINK` human output (TTY) is clean text-first resumption Markdown.
+    let (code, human_out) = home.run_in_tty(&["onboard", "review", &link], "");
+    assert_eq!(code, 0, "{human_out}");
+    assert!(
+        human_out.contains("# Task Handoff: handoff-pay"),
+        "{human_out}"
+    );
+    assert!(human_out.contains("Status: committed"), "{human_out}");
+    assert!(
+        human_out.contains("Keep Apple Pay ahead of card entry"),
+        "{human_out}"
+    );
+    assert!(human_out.contains("[f-0002]"), "{human_out}");
+    assert!(human_out.contains("[f-0003]"), "{human_out}");
+    assert!(human_out.contains("frame_seq=<N>"), "{human_out}");
+    for forbidden in [
+        "RAW_TRANSCRIPT_PHRASE_NEVER_RESURRECT",
+        "HIDDEN_SCENE_NOTE_NEVER_RESURRECT",
+        "WITHDRAWN_ANSWER_PHRASE",
+        "TAINTED_FRAME_NEVER_RESURRECT",
+    ] {
+        assert!(!human_out.contains(forbidden), "leaked {forbidden}");
+    }
+
+    // 3. Slug-only `review --slug` (without `--session-id`), wrong slug, and wrong UUID MUST fail.
+    assert_eq!(
+        home.run(
+            &["onboard", "review", "--slug", "handoff-pay", "--json"],
+            ""
+        )
+        .0,
+        1
+    );
+    assert_eq!(
+        home.run(
+            &[
+                "onboard",
+                "review",
+                &format!("fatfish://onboard/wrong-slug/{id}"),
+                "--json"
+            ],
+            ""
+        )
+        .0,
+        1
+    );
+    assert_eq!(
+        home.run(
+            &[
+                "onboard",
+                "review",
+                "fatfish://onboard/handoff-pay/12345678-0000-4000-8000-000000000099",
+                "--json"
+            ],
+            ""
+        )
+        .0,
+        1
+    );
+
+    // 4. CLI `onboard preview` serves exact retained cold frames in memory with zero disk export.
+    let preview2 = run("preview", &["--frame", "2"], "");
+    assert_eq!(preview2.0, 0, "{preview2:?}");
+    let p2 = last_json_line(&preview2.1);
+    assert_eq!(p2["status"], "committed");
+    assert_eq!(p2["session_uuid"], id);
+    assert_eq!(p2["seq"], 2);
+    assert_eq!(p2["png"], synthetic_png_b64(22));
+    assert_eq!(run("preview", &["--frame", "1"], "").0, 1);
+    assert_eq!(run("preview", &["--frame", "4"], "").0, 1);
+    assert!(
+        !home
+            .0
+            .join("fatfish-onboard")
+            .join("views")
+            .join(&id)
+            .exists()
+    );
+
+    // 5. MCP `resources/read`, `get_item(link)`, and `get_item(link, frame_seq, with_image=true)`.
+    let mcp_reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":link}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_item","arguments":{"link":link}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_item","arguments":{"link":link,"frame_seq":2,"with_image":true}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_item","arguments":{"link":link,"frame_seq":1,"with_image":true}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_item","arguments":{"link":link,"with_image":true}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":format!("fatfish://onboard/wrong/{id}")}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_item","arguments":{"link":format!("fatfish://onboard/handoff-pay/12345678-0000-4000-8000-000000000099")}}}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let (code, mcp_out, err) = home.run(&["mcp"], &format!("{mcp_reqs}\n"));
+    assert_eq!(code, 0, "{err}");
+    let replies: Vec<Value> = mcp_out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 7);
+
+    let res_text = replies[0]["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap();
+    let item_text = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(res_text, item_text);
+    assert!(res_text.contains("[EMAIL_1]"), "{res_text}");
+    assert!(res_text.contains("~/dev/pay"), "{res_text}");
+    assert!(!res_text.contains("alice@example.com"), "{res_text}");
+    assert!(!res_text.contains("/Users/alice/dev/pay"), "{res_text}");
+    // Both frames share identical window titles; neither may be dropped by egress dedup!
+    assert!(res_text.contains("[f-0002]"), "{res_text}");
+    assert!(res_text.contains("[f-0003]"), "{res_text}");
+    assert!(res_text.contains("repo:payments-web"), "{res_text}");
+    assert!(!replies[0].to_string().contains("image/png"));
+    assert!(!replies[1].to_string().contains("image/png"));
+    for forbidden in [
+        "OMITTED_FRAME_TEXT",
+        "RAW_TRANSCRIPT_PHRASE_NEVER_RESURRECT",
+        "TAINTED_FRAME_NEVER_RESURRECT",
+        "WITHDRAWN_ANSWER_PHRASE",
+        "HIDDEN_SCENE_NOTE_NEVER_RESURRECT",
+    ] {
+        assert!(!res_text.contains(forbidden), "MCP leaked {forbidden}");
+    }
+
+    // Single retained image returned inline in memory with zero plaintext view file exported.
+    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(replies[2]["result"]["content"][1]["type"], "image");
+    assert_eq!(replies[2]["result"]["content"][1]["mimeType"], "image/png");
+    assert_eq!(
+        replies[2]["result"]["content"][1]["data"],
+        synthetic_png_b64(22)
+    );
+    assert!(
+        !home
+            .0
+            .join("fatfish-onboard")
+            .join("views")
+            .join(&id)
+            .exists(),
+        "MCP single-frame read must never export plaintext view PNGs"
+    );
+
+    // Omitted seq 1 never substitutes; with_image without frame_seq, wrong slug, and wrong UUID fail.
+    assert_eq!(replies[3]["result"]["isError"], true);
+    assert!(!replies[3].to_string().contains("image/png"));
+    assert_eq!(replies[4]["result"]["isError"], true);
+    assert!(replies[5].get("error").is_some());
+    assert_eq!(replies[6]["result"]["isError"], true);
+
+    // 6. Forgetting one frame observation removes only that frame and never substitutes another seq.
+    let (code, recent_out, err) = home.run(&["recent", "--limit", "20", "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    let frame2_obs_id = recent_out
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|it| it["ref"] == "onboard:handoff-pay:f2")
+        .expect("frame 2 observation present")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        home.run(&["forget", "--id", &frame2_obs_id, "--json"], "")
+            .0,
+        0
+    );
+    let after_f2 = last_json_line(&home.run(&["onboard", "review", &link, "--json"], "").1);
+    let seqs_after: Vec<i64> = after_f2["frame_refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs_after, vec![3]);
+    assert_eq!(run("preview", &["--frame", "2"], "").0, 1);
+    assert_eq!(run("preview", &["--frame", "3"], "").0, 0);
+    let mcp_f2 = home.run(
+        &["mcp"],
+        &format!(
+            "{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"get_item","arguments":{"link":link,"frame_seq":2,"with_image":true}}}),
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_item","arguments":{"link":link,"frame_seq":3,"with_image":true}}}),
+        ),
+    );
+    let f2_replies: Vec<Value> = mcp_f2
+        .1
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(f2_replies[0]["result"]["isError"], true);
+    assert_eq!(f2_replies[1]["result"]["isError"], false);
+    assert_eq!(
+        f2_replies[1]["result"]["content"][1]["data"],
+        synthetic_png_b64(33)
+    );
+
+    // 7. Coexistence: a new stopped draft sharing the same slug resolves independently,
+    // and discarding it never resurrects it or disturbs the committed link.
+    let (code, draft_start, err) = home.run(
+        &[
+            "onboard",
+            "start",
+            "--slug",
+            "handoff-pay",
+            "--mode",
+            "interview",
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let draft_json = last_json_line(&draft_start);
+    let draft_id = draft_json["session_uuid"].as_str().unwrap().to_owned();
+    let draft_link = draft_json["app_link"].as_str().unwrap().to_owned();
+    assert_ne!(draft_id, id);
+    assert_eq!(
+        home.run(
+            &[
+                "onboard",
+                "stop",
+                "--slug",
+                "handoff-pay",
+                "--session-id",
+                &draft_id,
+                "--if-waiting",
+                "--json"
+            ],
+            ""
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        last_json_line(
+            &home
+                .run(&["onboard", "review", &draft_link, "--json"], "")
+                .1
+        )["status"],
+        "stopped"
+    );
+    assert_eq!(
+        last_json_line(&home.run(&["onboard", "review", &link, "--json"], "").1)["status"],
+        "committed"
+    );
+    let (code, disc_out) = home.run_in_tty(
+        &[
+            "onboard",
+            "discard",
+            "--slug",
+            "handoff-pay",
+            "--session-id",
+            &draft_id,
+            "--json",
+        ],
+        "yes\n",
+    );
+    assert_eq!(code, 0, "{disc_out}");
+    assert_eq!(
+        home.run(&["onboard", "review", &draft_link, "--json"], "")
+            .0,
+        1
+    );
+    assert_eq!(
+        last_json_line(&home.run(&["onboard", "review", &link, "--json"], "").1)["status"],
+        "committed"
+    );
+
+    // 8. Forgetting the brief removes the committed link everywhere, and committing a new
+    // session under the same slug NEVER resolves the old link.
+    assert_eq!(home.run(&["forget", "--id", &brief_id, "--json"], "").0, 0);
+    assert_eq!(saved(), json!([]));
+    assert_ne!(
+        resume().0,
+        0,
+        "a forgotten link must also disappear from resume"
+    );
+    assert_eq!(home.run(&["onboard", "review", &link, "--json"], "").0, 1);
+    assert_eq!(run("preview", &["--frame", "3"], "").0, 1);
+    let after_forget = home.run(
+        &["mcp"],
+        &format!(
+            "{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":20,"method":"resources/read","params":{"uri":link}}),
+            json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"get_item","arguments":{"link":link,"frame_seq":3,"with_image":true}}}),
+        ),
+    );
+    let af_replies: Vec<Value> = after_forget
+        .1
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(af_replies[0].get("error").is_some());
+    assert_eq!(af_replies[1]["result"]["isError"], true);
+
+    // Commit a fresh session reusing slug `handoff-pay` with a new UUID.
+    let (code, v2_start, err) = home.run(
+        &[
+            "onboard",
+            "start",
+            "--slug",
+            "handoff-pay",
+            "--mode",
+            "interview",
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let v2 = last_json_line(&v2_start);
+    let id_v2 = v2["session_uuid"].as_str().unwrap().to_owned();
+    let link_v2 = v2["app_link"].as_str().unwrap().to_owned();
+    assert_eq!(
+        home.run(
+            &[
+                "onboard",
+                "stop",
+                "--slug",
+                "handoff-pay",
+                "--session-id",
+                &id_v2,
+                "--if-waiting",
+                "--json"
+            ],
+            ""
+        )
+        .0,
+        0
+    );
+    let brief_v2 = "\
+## Goal
+Second session brief under reused slug.
+
+## Why
+Ensure exact UUID resolution.
+
+## Decisions
+Only link_v2 should resolve.
+
+## Constraints
+Old UUID must never resolve v2.
+
+## Open questions
+None.
+
+## Anchors
+- repo:payments-v2
+";
+    assert_eq!(
+        home.run(
+            &[
+                "onboard",
+                "brief",
+                "--slug",
+                "handoff-pay",
+                "--session-id",
+                &id_v2,
+                "--stdin",
+                "--json"
+            ],
+            brief_v2
+        )
+        .0,
+        0
+    );
+    let (code, v2_conf) = home.run_in_tty(
+        &[
+            "onboard",
+            "confirm",
+            "--slug",
+            "handoff-pay",
+            "--session-id",
+            &id_v2,
+            "--json",
+        ],
+        "yes\n",
+    );
+    assert_eq!(code, 0, "{v2_conf}");
+
+    // Old link STILL fails (never resolves newest by slug); new link resolves cleanly!
+    assert_eq!(home.run(&["onboard", "review", &link, "--json"], "").0, 1);
+    let old_mcp = home.run(
+        &["mcp"],
+        &format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":30,"method":"resources/read","params":{"uri":link}})
+        ),
+    );
+    assert!(last_json_line(&old_mcp.1).get("error").is_some());
+
+    let new_rev = last_json_line(&home.run(&["onboard", "review", &link_v2, "--json"], "").1);
+    assert_eq!(new_rev["status"], "committed");
+    assert_eq!(new_rev["session_uuid"], id_v2);
+    assert_eq!(new_rev["brief"], brief_v2.trim());
+    assert_eq!(new_rev["frame_refs"], json!([]));
+}
+
+#[test]
+fn cold_committed_handoff_takes_precedence_over_held_hot_store_and_forget_does_not_resurrect() {
+    let home = CliHome::new("hold-precedence");
+    assert_eq!(home.run(&["init", "--json"], "").0, 0);
+    assert_eq!(home.run(&["source", "enable", "notes"], "").0, 0);
+
+    let (code, out, err) = home.run(
+        &[
+            "onboard",
+            "start",
+            "--slug",
+            "hold-precedence",
+            "--mode",
+            "walkthrough",
+            "--repo",
+            home.0.to_str().unwrap(),
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let started = last_json_line(&out);
+    let id = started["session_uuid"].as_str().unwrap().to_owned();
+    let link = started["app_link"].as_str().unwrap().to_owned();
+
+    let (code, out) = home.run_in_tty(&["session", "start", "--duration", "15m", "--json"], "");
+    assert_eq!(code, 0, "{out}");
+
+    // Record 10 distinct frames so CELF with `--keep-frames 8` drops 2 frames that remain in held hot.db.
+    let mut lines: Vec<String> = Vec::new();
+    for i in 1..=10u8 {
+        lines.push(
+            json!({
+                "type": "frame",
+                "ts_ms": i64::from(i) * 2_000,
+                "trigger": "visual",
+                "app": "Cursor",
+                "window_title": format!("step-{i}.rs"),
+                "png_b64": synthetic_png_b64(i * 23),
+                "force_keep": true,
+                "user_pinned": i == 1,
+            })
+            .to_string(),
+        );
+    }
+    lines.push(
+        json!({"type":"transcript_word","start_ms":2100,"end_ms":2400,"word":"HELD_HOT_TRANSCRIPT_ONLY","confidence":0.95})
+            .to_string(),
+    );
+    lines.push(json!({"type":"stop","ts_ms":25_000}).to_string());
+    let (code, _, err) = home.run(
+        &[
+            "onboard",
+            "record",
+            "--slug",
+            "hold-precedence",
+            "--session-id",
+            &id,
+            "--holdback-ms",
+            "0",
+            "--json",
+        ],
+        &lines.join("\n"),
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let run = |cmd, flags: &[&str], input| {
+        let mut args = vec![
+            "onboard",
+            cmd,
+            "--slug",
+            "hold-precedence",
+            "--session-id",
+            &id,
+            "--json",
+        ];
+        args.extend_from_slice(flags);
+        home.run(&args, input)
+    };
+
+    assert_eq!(
+        run("say", &["--role", "human", "--stdin"], "HELD_HOT_TURN_ONLY").0,
+        0
+    );
+    assert_eq!(
+        run(
+            "note",
+            &["--scene", "1", "--stdin"],
+            "HELD_HOT_SCENE_NOTE_ONLY"
+        )
+        .0,
+        0
+    );
+
+    let brief_md = "\
+## Goal
+Confirm cold committed handoff overrides held 24h hot evidence.
+
+## Why
+Held raw hot data must never shadow the approved cold brief.
+
+## Decisions
+Read cold journal first for every link lookup and single-frame fetch.
+
+## Constraints
+Never serve hot-only dropped frames or resurrect after forget.
+
+## Open questions
+None.
+
+## Anchors
+- repo:hold-precedence
+";
+    assert_eq!(run("brief", &["--stdin"], brief_md).0, 0);
+    assert_eq!(
+        run("finish", &["--keep-frames", "8", "--hold", "24h"], "").0,
+        0
+    );
+
+    let (code, conf_out) = home.run_in_tty(
+        &[
+            "onboard",
+            "confirm",
+            "--slug",
+            "hold-precedence",
+            "--session-id",
+            &id,
+            "--keep-frames",
+            "8",
+            "--hold",
+            "24h",
+            "--json",
+        ],
+        "yes\n",
+    );
+    assert_eq!(code, 0, "{conf_out}");
+    let conf = last_json_line(&conf_out);
+    assert_eq!(conf["receipt"]["hot_shredded"], false);
+    let brief_id = conf["receipt"]["brief_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let hot_db = home.0.join("fatfish-onboard").join(&id).join("hot.db");
+    assert!(hot_db.exists(), "hot.db must remain held for 24h");
+
+    let selected: Vec<i64> = conf["receipt"]["compaction"]["selected_seqs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+    let dropped_seq = (1..=10i64)
+        .find(|seq| !selected.contains(seq))
+        .expect("CELF with --keep-frames 8 over 10 frames must drop at least 1 frame");
+    assert!(selected.contains(&1), "pinned frame 1 must survive");
+
+    // Cold committed data wins across CLI review, poll, preview, and MCP even while hot.db exists.
+    let (code, rev_out, err) = home.run(&["onboard", "review", &link, "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    let rev = last_json_line(&rev_out);
+    assert_eq!(rev["status"], "committed");
+    assert_eq!(rev["brief"], brief_md.trim());
+    let rev_seqs: Vec<i64> = rev["frame_refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(rev_seqs, selected);
+    assert!(!rev_seqs.contains(&dropped_seq));
+    for forbidden in [
+        "HELD_HOT_TRANSCRIPT_ONLY",
+        "HELD_HOT_TURN_ONLY",
+        "HELD_HOT_SCENE_NOTE_ONLY",
+    ] {
+        assert!(!rev_out.contains(forbidden), "leaked {forbidden}");
+    }
+
+    let poll = last_json_line(&run("poll", &["--turns-only"], "").1);
+    assert_eq!(poll["status"], "committed");
+    assert_eq!(poll["turns"], json!([]));
+
+    // Hot-only dropped frame MUST NOT be served from held hot.db.
+    assert_eq!(
+        run("preview", &["--frame", &dropped_seq.to_string()], "").0,
+        1
+    );
+    assert_eq!(run("preview", &["--frame", "1"], "").0, 0);
+
+    let mcp_held = home.run(
+        &["mcp"],
+        &format!(
+            "{}\n{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":link}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_item","arguments":{"link":link,"frame_seq":dropped_seq,"with_image":true}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_item","arguments":{"link":link,"frame_seq":1,"with_image":true}}}),
+        ),
+    );
+    assert_eq!(mcp_held.0, 0, "{mcp_held:?}");
+    let held_replies: Vec<Value> = mcp_held
+        .1
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let held_text = held_replies[0]["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap();
+    for forbidden in [
+        "HELD_HOT_TRANSCRIPT_ONLY",
+        "HELD_HOT_TURN_ONLY",
+        "HELD_HOT_SCENE_NOTE_ONLY",
+    ] {
+        assert!(!held_text.contains(forbidden), "MCP leaked {forbidden}");
+    }
+    assert_eq!(held_replies[1]["result"]["isError"], true);
+    assert!(!held_replies[1].to_string().contains("image/png"));
+    assert_eq!(held_replies[2]["result"]["isError"], false);
+    assert_eq!(held_replies[2]["result"]["content"][1]["type"], "image");
+
+    // Forgetting the committed brief while hot.db is STILL held MUST NEVER resurrect held evidence.
+    assert_eq!(home.run(&["forget", "--id", &brief_id, "--json"], "").0, 0);
+    assert!(hot_db.exists(), "hot.db still on disk under 24h hold");
+    assert_eq!(home.run(&["onboard", "review", &link, "--json"], "").0, 1);
+    assert_eq!(run("preview", &["--frame", "1"], "").0, 1);
+    assert_eq!(run("poll", &["--turns-only"], "").0, 1);
+
+    let mcp_after = home.run(
+        &["mcp"],
+        &format!(
+            "{}\n{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":link}}),
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_item","arguments":{"link":link}}}),
+            json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_item","arguments":{"link":link,"frame_seq":1,"with_image":true}}}),
+        ),
+    );
+    let after_replies: Vec<Value> = mcp_after
+        .1
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(after_replies[0].get("error").is_some());
+    assert_eq!(after_replies[1]["result"]["isError"], true);
+    assert_eq!(after_replies[2]["result"]["isError"], true);
+}

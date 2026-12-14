@@ -55,6 +55,15 @@ fn main() {
         Ok("macos") => {
             println!("cargo:rerun-if-changed=native/onboard_consent.c");
             build.file("native/onboard_consent.c");
+            println!("cargo:rerun-if-changed=native/onboard_review.m");
+            if !clippy_check() {
+                cc::Build::new()
+                    .file("native/onboard_review.m")
+                    .flag("-fobjc-arc")
+                    .flag("-fblocks")
+                    .compile("fatfish_review");
+            }
+            println!("cargo:rustc-link-lib=framework=AppKit");
             build.define("SQLCIPHER_CRYPTO_CC", None);
             println!("cargo:rustc-link-lib=framework=Security");
             println!("cargo:rustc-link-lib=framework=CoreFoundation");

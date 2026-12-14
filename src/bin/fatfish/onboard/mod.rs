@@ -218,7 +218,9 @@ impl SubArgs {
         if out.has("--if-waiting") && out.subcommand.as_deref() != Some("stop") {
             return Err(CmdFail::usage("--if-waiting requires onboard stop"));
         }
-        if out.subcommand.as_deref() == Some("review") && !out.positionals.is_empty() {
+        if matches!(out.subcommand.as_deref(), Some("review" | "resume"))
+            && !out.positionals.is_empty()
+        {
             if out.positionals.len() != 1 || out.has("--slug") || out.has("--session-id") {
                 return Err(CmdFail::usage(
                     "Use one walkthrough link or --slug and --session-id",
@@ -443,10 +445,16 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
     let sub = args.subcommand.as_deref().ok_or_else(|| {
         CmdFail::usage("Usage: fatfish onboard <subcommand>. See fatfish onboard --help")
     })?;
+    if sub == "saved" {
+        return inspect::saved(args);
+    }
+    if sub == "resume" {
+        return inspect::resume(args);
+    }
     let root = onboard_root(paths).map_err(|e| CmdFail::blocked("internal", e))?;
     let clock = Rc::new(MonotonicClock::default());
 
-    // `show` reads committed sessions from journal.db without needing hot.db.
+    // Show reads committed sessions from journal.db without needing hot.db.
     if sub == "show" {
         return inspect::show(args, paths, &root, clock, wait);
     }

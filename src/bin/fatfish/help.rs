@@ -779,18 +779,24 @@ Subcommands
   omit        Remove one frame after stopping
   pin         Pin a frame for 100% survival
   finish      Preview compaction (or --confirm)
-  confirm     Commit to journal and shred (TTY only)
-  discard     Crypto-shred hot session (TTY only)
+  confirm     Review and save (Terminal or Mac dialog)
+  discard     Review and discard the temporary session
+  saved       List recent saved tasks and exact links
+  resume LINK Read a compact, sanitized saved task
   show SLUG   Show a committed brief and keyframes
 
 Walkthrough links
-  fatfish onboard review <app_link> --json
+  fatfish onboard review <app_link> [--json]
+  Works on stopped drafts and on saved tasks while
+  the approved brief is in the local journal.
   Other draft commands take --slug S --session-id UUID
   poll --turns-only   Read questions and answers
   say --stdin --section SECTION [--frame SEQ]
   preview --frame SEQ --json   Read one retained PNG
   finish --json       Preview and get confirm_command
-  confirm --expect-sha256 HASH    Verify brief in TTY
+  confirm --expect-sha256 HASH    Verify exact brief
+  --desktop   Ask the person in a Mac dialog with
+              --session-id and a hash for confirm
 
 Sections
   goal, why, done_when, do_not_touch, open_questions
