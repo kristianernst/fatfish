@@ -3,6 +3,24 @@ import Foundation
 import Testing
 
 @Suite struct ReleaseUpdateTests {
+    @Test func installedAlphaCanUpdateToStableWithoutOfferingAlphasToStableUsers() throws {
+        let old = try #require(AppVersion(parsing: "0.3.5"))
+        let alpha = try #require(AppVersion(parsing: "0.4.0", prerelease: "alpha.1"))
+        let later = try #require(AppVersion(parsing: "0.4.0", prerelease: "alpha.10"))
+        let stable = try #require(AppVersion(parsing: "0.4.0"))
+        #expect(alpha.description == "0.4.0-alpha.1")
+        #expect(alpha.tag == "v0.4.0-alpha.1")
+        #expect([stable, later, old, alpha].sorted() == [old, alpha, later, stable])
+        #expect(ReleaseUpdate.available(latest: old, current: alpha) == nil)
+        #expect(ReleaseUpdate.available(latest: alpha, current: old) == nil)
+        #expect(ReleaseUpdate.available(latest: later, current: alpha) == nil)
+        #expect(ReleaseUpdate.available(latest: stable, current: alpha)?.tag == "v0.4.0")
+        #expect(ReleaseUpdate.parseVersion(fromRedirectLocation: "/kristianernst/fatfish/releases/tag/\(alpha.tag)") == nil)
+        for invalid in ["alpha", "alpha.0", "alpha.01", "alpha.+1", "alpha.-1", "alpha.1/other", "beta.1"] {
+            #expect(AppVersion(parsing: "0.4.0", prerelease: invalid) == nil)
+        }
+    }
+
     @Test func appVersionParsesStrictStableSemver() {
         #expect(AppVersion(parsing: "0.2.0") == AppVersion(major: 0, minor: 2, patch: 0))
         #expect(AppVersion(parsing: "v0.2.1") == AppVersion(major: 0, minor: 2, patch: 1))

@@ -567,7 +567,7 @@ enum OnboardBenchmark {
             arch: currentArch(),
             logicalCPUs: ProcessInfo.processInfo.activeProcessorCount,
             physicalMemoryGB: round2(Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0),
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0",
+            appVersion: AppVersion.installed.description,
             buildConfiguration: currentBuildConfiguration(),
             syntheticMode: true
         )

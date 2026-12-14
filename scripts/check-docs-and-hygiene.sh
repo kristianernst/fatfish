@@ -253,8 +253,19 @@ else:
         proj_txt = open(proj_path, "r", encoding="utf-8", errors="replace").read()
         m = re.search(r'^\s*MARKETING_VERSION\s*:\s*["\']?([^\s"\'#]+)["\']?', proj_txt, re.M)
         mver = m.group(1) if m else None
-        if mver != root_ver:
-            errors.append(f"  {proj_path}: MARKETING_VERSION {mver!r} != Cargo.toml {root_ver!r}")
+        # macOS keeps a numeric marketing version. Only a separate, explicit
+        # alpha field may extend it, and the complete version must match Cargo.
+        markers = re.findall(r'^\s*FatfishPrerelease\s*:[ \t]*([^\n#]*)', proj_txt, re.M)
+        if not mver or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", mver):
+            errors.append(f"  {proj_path}: expected a numeric MARKETING_VERSION, found {mver!r}")
+        version = mver
+        if markers:
+            channel = markers[0].strip().strip("\"'")
+            if len(markers) != 1 or not re.fullmatch(r"alpha\.[1-9][0-9]*", channel):
+                errors.append(f"  {proj_path}: invalid FatfishPrerelease {markers!r}")
+            version = f"{mver}-{channel}"
+        if version != root_ver:
+            errors.append(f"  {proj_path}: app version {version!r} != Cargo.toml {root_ver!r}")
 
     for manifest in (
         "plugins/fatfish/.claude-plugin/plugin.json",

@@ -125,6 +125,18 @@ printf 'let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? 
   >"$tmp/ver-sentinel/native/FatfishApp/App/AppModel.swift"
 expect_ok "version-sync-appmodel-zero-sentinel" "$tmp/ver-sentinel"
 
+cp -R "$tmp/ver-ok" "$tmp/ver-alpha"
+for f in Cargo.toml walker/Cargo.toml plugins/fatfish/.claude-plugin/plugin.json plugins/fatfish/.codex-plugin/plugin.json; do
+  sed 's/0\.2\.4/0.2.4-alpha.1/g' "$tmp/ver-ok/$f" >"$tmp/ver-alpha/$f"
+done
+printf 'let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"\n' \
+  >"$tmp/ver-alpha/native/FatfishApp/App/AppModel.swift"
+expect_fail "missing-app-alpha" "$tmp/ver-alpha"
+printf '    FatfishPrerelease: "alpha.1"\n' >>"$tmp/ver-alpha/native/FatfishApp/project.yml"
+expect_ok "version-alpha" "$tmp/ver-alpha"
+printf '    FatfishPrerelease: "alpha.2"\n' >>"$tmp/ver-alpha/native/FatfishApp/project.yml"
+expect_fail "double-app-alpha" "$tmp/ver-alpha"
+
 cp -R "$tmp/ver-ok" "$tmp/ver-drift-walker"
 printf '[package]\nname = "fatfish-walker"\nversion = "0.2.3"\n' >"$tmp/ver-drift-walker/walker/Cargo.toml"
 expect_fail "version-drift-walker" "$tmp/ver-drift-walker"

@@ -11,8 +11,8 @@ settings:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
-    MARKETING_VERSION: "0.3.5"
-    CURRENT_PROJECT_VERSION: "20"
+    MARKETING_VERSION: "0.4.0"
+    CURRENT_PROJECT_VERSION: "21"
 packages:
   FatfishApp:
     path: .
@@ -50,6 +50,7 @@ targets:
         CFBundleIconFile: AppIcon
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        FatfishPrerelease: "alpha.1"
         CFBundleURLTypes:
           - CFBundleTypeRole: Viewer
             CFBundleURLName: org.fatfish.link

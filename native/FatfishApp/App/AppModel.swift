@@ -308,8 +308,7 @@ final class AppModel {
                 expectedSigningAuthority: options.synthetic ? nil : PermissionProbe.signingAuthority
             )
         )
-        let rawVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
-        currentAppVersion = AppVersion(parsing: rawVersion) ?? AppVersion(major: 0, minor: 0, patch: 0)!
+        currentAppVersion = AppVersion.installed
         if options.synthetic {
             let synthetic = SyntheticOnboardBackend()
             transport = nil

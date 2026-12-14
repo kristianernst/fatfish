@@ -26,6 +26,12 @@ This verifies the release SHA-256 and installs `fatfish` to `~/.local/bin`, plus
 
 > Prefer building from source? Run `sh scripts/install.sh` and `sh scripts/build-app.sh`.
 
+The steps below describe the **0.4.0 alpha**. The default installer and Mac update checks follow stable releases. To try the [alpha](https://github.com/kristianernst/fatfish/releases/tag/v0.4.0-alpha.1), select it explicitly. This replaces the installed Fatfish binaries.
+
+```sh
+curl -fsSL https://github.com/kristianernst/fatfish/releases/download/v0.4.0-alpha.1/install-release.sh | FATFISH_VERSION=v0.4.0-alpha.1 sh
+```
+
 ### 2. Set up your encrypted journal
 
 - **macOS (`fatfish.app`):** Open `~/Applications/fatfish.app` for the 3-step Liquid Glass setup:
