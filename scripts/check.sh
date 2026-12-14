@@ -97,7 +97,7 @@ if [ "$(uname -s)" = Darwin ]; then
   # or SwiftPM's .build directory:
   # - scripts lane: offline self-tests using mktemp dirs only
   # - swift-app lane: build-app.sh (target/native/) + QA/snapshots
-  # - swift-test lane: starts once `cargo build --bin fatfish` snapshots an immutable copy
+  # - swift-test lane: compile tests in parallel, run after the build lanes
   # - rust lane (foreground): owns all Cargo commands sequentially
   (
     trap - EXIT INT TERM
@@ -125,8 +125,7 @@ if [ "$(uname -s)" = Darwin ]; then
     chmod 0755 "$check_tmp/bin/fatfish"
     (
       trap - EXIT INT TERM
-      run_stage "swift-test" env FATFISH_TEST_BIN="$check_tmp/bin/fatfish" \
-        swift test --package-path native/FatfishApp
+      run_stage "swift-build-tests" swift build --package-path native/FatfishApp --build-tests
     ) >"$check_tmp/swift-test.log" 2>&1 &
     swift_test_pid=$!
     lane_pids="$lane_pids $swift_test_pid"
@@ -162,6 +161,14 @@ if [ "$(uname -s)" = Darwin ]; then
     wait "$swift_test_pid" || swift_test_ec=$?
   fi
   lane_pids=""
+
+  # Vision latency is measured against the production timeout. Running that
+  # measurement during Xcode and Rust builds measures compiler contention.
+  # Keep the entire test suite and its normal in-suite parallelism intact.
+  if [ -n "$swift_test_pid" ] && [ "$swift_test_ec" -eq 0 ]; then
+    run_stage "swift-test" env FATFISH_TEST_BIN="$check_tmp/bin/fatfish" \
+      swift test --package-path native/FatfishApp >>"$check_tmp/swift-test.log" 2>&1 || swift_test_ec=$?
+  fi
 
   printf '\n--- lane: scripts (exit %s) ---\n' "$scripts_ec"
   cat "$check_tmp/scripts.log"
