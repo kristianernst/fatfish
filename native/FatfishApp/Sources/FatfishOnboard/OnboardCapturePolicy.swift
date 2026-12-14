@@ -341,6 +341,122 @@ public struct OnboardFrameSignature: Equatable, Hashable, Sendable {
         return OnboardFrameSignature(dhash: dhash, lumaCells: cells)
     }
 
+    /// Computes the exact same `4x4` `TiledDhash` + `8x8` luma signature directly from a locked
+    /// CoreVideo `kCVPixelFormatType_32BGRA` buffer (handling arbitrary `bytesPerRow` padding) with
+    /// zero intermediate image or `RedactedBitmap` allocations.
+    public static func fromBGRA(
+        _ bgra: UnsafeRawBufferPointer,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int
+    ) -> OnboardFrameSignature? {
+        guard width > 0, height > 0 else { return nil }
+        let (minRowBytes, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        guard !rowOverflow, bytesPerRow >= minRowBytes else { return nil }
+        let (priorRowsBytes, priorOverflow) = (height - 1).multipliedReportingOverflow(by: bytesPerRow)
+        guard !priorOverflow else { return nil }
+        let (requiredBytes, totalOverflow) = priorRowsBytes.addingReportingOverflow(minRowBytes)
+        guard !totalOverflow, bgra.count >= requiredBytes,
+            let rawBase = bgra.baseAddress
+        else { return nil }
+        let base = rawBase.assumingMemoryBound(to: UInt8.self)
+
+        // 4x4 tiled 9x8 dHash matching TiledDhash.fromRGBA bit-for-bit (BGRA byte order: B, G, R, A).
+        let tileGrid = TiledDhash.tileGrid
+        let sampleRows = 8
+        let sampleCols = 9
+        let maxCellSamples = 6
+        var hashes = [UInt64](repeating: 0, count: TiledDhash.tileCount)
+        for ty in 0..<tileGrid {
+            let tileY0 = (ty * height) / tileGrid
+            let tileY1 = min(max(((ty + 1) * height) / tileGrid, tileY0 + 1), height)
+            let tileH = tileY1 - tileY0
+            for tx in 0..<tileGrid {
+                let tileX0 = (tx * width) / tileGrid
+                let tileX1 = min(max(((tx + 1) * width) / tileGrid, tileX0 + 1), width)
+                let tileW = tileX1 - tileX0
+
+                var hash: UInt64 = 0
+                var bit: UInt32 = 0
+                for r in 0..<sampleRows {
+                    let y0 = tileY0 + (r * tileH) / sampleRows
+                    let y1 = min(max(tileY0 + ((r + 1) * tileH) / sampleRows, y0 + 1), height)
+                    let stepY = max((y1 - y0) / maxCellSamples, 1)
+
+                    var prevMean: UInt32 = 0
+                    for c in 0..<sampleCols {
+                        let x0 = tileX0 + (c * tileW) / sampleCols
+                        let x1 = min(max(tileX0 + ((c + 1) * tileW) / sampleCols, x0 + 1), width)
+                        let stepX = max((x1 - x0) / maxCellSamples, 1)
+
+                        var sum: UInt32 = 0
+                        var count: UInt32 = 0
+                        var y = y0
+                        while y < y1 {
+                            let rowOff = y * bytesPerRow
+                            var x = x0
+                            while x < x1 {
+                                let off = rowOff + x * 4
+                                let luma =
+                                    (77 &* UInt32(base[off + 2])
+                                        &+ 150 &* UInt32(base[off + 1])
+                                        &+ 29 &* UInt32(base[off])) >> 8
+                                sum &+= luma
+                                count &+= 1
+                                x += stepX
+                            }
+                            y += stepY
+                        }
+                        let mean = sum / max(count, 1)
+                        if c > 0 {
+                            if prevMean > mean {
+                                hash |= UInt64(1) &<< bit
+                            }
+                            bit &+= 1
+                        }
+                        prevMean = mean
+                    }
+                }
+                hashes[ty * tileGrid + tx] = hash
+            }
+        }
+        guard let dhash = TiledDhash(tiles: hashes) else { return nil }
+
+        // 8x8 mean Rec.601 luma grid matching fromRGBA bit-for-bit.
+        var cells = [UInt8](repeating: 0, count: lumaCellCount)
+        let maxSamplesPerAxis = 8
+        for cy in 0..<lumaGrid {
+            let y0 = (cy * height) / lumaGrid
+            let y1 = min(max(((cy + 1) * height) / lumaGrid, y0 + 1), height)
+            let stepY = max((y1 - y0) / maxSamplesPerAxis, 1)
+            for cx in 0..<lumaGrid {
+                let x0 = (cx * width) / lumaGrid
+                let x1 = min(max(((cx + 1) * width) / lumaGrid, x0 + 1), width)
+                let stepX = max((x1 - x0) / maxSamplesPerAxis, 1)
+                var sum: UInt32 = 0
+                var count: UInt32 = 0
+                var y = y0
+                while y < y1 {
+                    let rowOff = y * bytesPerRow
+                    var x = x0
+                    while x < x1 {
+                        let off = rowOff + x * 4
+                        let luma =
+                            (77 &* UInt32(base[off + 2])
+                                &+ 150 &* UInt32(base[off + 1])
+                                &+ 29 &* UInt32(base[off])) >> 8
+                        sum &+= luma
+                        count &+= 1
+                        x += stepX
+                    }
+                    y += stepY
+                }
+                cells[cy * lumaGrid + cx] = UInt8(truncatingIfNeeded: sum / max(count, 1))
+            }
+        }
+        return OnboardFrameSignature(dhash: dhash, lumaCells: cells)
+    }
+
     /// True when two frames are visually indistinguishable (suppressing cursor-twitch and
     /// blinking-caret noise before PNG compression while letting real UI edits pass through).
     public func isVirtuallyIdentical(to other: OnboardFrameSignature) -> Bool {
@@ -396,6 +512,180 @@ public struct OnboardVisualChangeFilter: Sendable {
         }
         lastSignature = signature
         return true
+    }
+}
+
+/// Coalesces `SCStream.updateConfiguration` resize and idle/pause throttling updates so rapid
+/// window resizes or pause/resume toggles never thrash ScreenCaptureKit or get stuck stale.
+package struct OnboardStreamConfigPolicy: Equatable, Sendable {
+    package struct Update: Equatable, Sendable {
+        package let width: Int
+        package let height: Int
+        package let throttled: Bool
+
+        package init(width: Int, height: Int, throttled: Bool) {
+            self.width = width
+            self.height = height
+            self.throttled = throttled
+        }
+    }
+
+    package static let resizeCooldownMs: Int64 = 300
+    package static let failureBackoffMs: Int64 = 1_000
+
+    package private(set) var appliedWidth: Int = 0
+    package private(set) var appliedHeight: Int = 0
+    package private(set) var desiredWidth: Int = 0
+    package private(set) var desiredHeight: Int = 0
+    package private(set) var appliedThrottled = false
+    package private(set) var desiredThrottled = false
+    package private(set) var isUpdating = false
+    private var lastResizeAttemptMs: Int64?
+    private var nextAllowedAfterFailureMs: Int64?
+
+    package init() {}
+
+    package mutating func reset(width: Int = 0, height: Int = 0) {
+        appliedWidth = max(0, width)
+        appliedHeight = max(0, height)
+        desiredWidth = appliedWidth
+        desiredHeight = appliedHeight
+        appliedThrottled = false
+        desiredThrottled = false
+        isUpdating = false
+        lastResizeAttemptMs = nil
+        nextAllowedAfterFailureMs = nil
+    }
+
+    package mutating func requestResize(
+        screenRect: CGRect,
+        scaleFactor: Double,
+        nowMs: Int64
+    ) -> Update? {
+        guard appliedWidth > 0, appliedHeight > 0 else { return nil }
+        let reference = (desiredWidth > 0 && desiredHeight > 0) ? (desiredWidth, desiredHeight) : (appliedWidth, appliedHeight)
+        if let target = OnboardFrameGeometry.updatedStreamSize(
+            current: reference,
+            screenRect: screenRect,
+            scaleFactor: scaleFactor
+        ) {
+            desiredWidth = target.width
+            desiredHeight = target.height
+        }
+        return nextUpdate(nowMs: nowMs, prioritizeThrottleChange: false)
+    }
+
+    package mutating func requestThrottle(_ throttled: Bool, nowMs: Int64) -> Update? {
+        desiredThrottled = throttled
+        return nextUpdate(nowMs: nowMs, prioritizeThrottleChange: true)
+    }
+
+    package mutating func completeUpdate(
+        _ completed: Update,
+        succeeded: Bool,
+        nowMs: Int64
+    ) -> Update? {
+        isUpdating = false
+        if succeeded {
+            appliedWidth = completed.width
+            appliedHeight = completed.height
+            appliedThrottled = completed.throttled
+            nextAllowedAfterFailureMs = nil
+        } else {
+            nextAllowedAfterFailureMs = nowMs + Self.failureBackoffMs
+            return nil
+        }
+        return nextUpdate(nowMs: nowMs, prioritizeThrottleChange: desiredThrottled != appliedThrottled)
+    }
+
+    private mutating func nextUpdate(nowMs: Int64, prioritizeThrottleChange: Bool) -> Update? {
+        guard !isUpdating, appliedWidth > 0, appliedHeight > 0 else { return nil }
+        let sizeChanged = desiredWidth > 0 && desiredHeight > 0
+            && (desiredWidth != appliedWidth || desiredHeight != appliedHeight)
+        let throttleChanged = desiredThrottled != appliedThrottled
+        guard sizeChanged || throttleChanged else { return nil }
+        if !prioritizeThrottleChange, let retryAfter = nextAllowedAfterFailureMs, nowMs < retryAfter {
+            return nil
+        }
+        if !throttleChanged {
+            if let last = lastResizeAttemptMs, nowMs - last < Self.resizeCooldownMs {
+                return nil
+            }
+            lastResizeAttemptMs = nowMs
+        } else if sizeChanged {
+            lastResizeAttemptMs = nowMs
+        }
+        isUpdating = true
+        return Update(
+            width: desiredWidth > 0 ? desiredWidth : appliedWidth,
+            height: desiredHeight > 0 ? desiredHeight : appliedHeight,
+            throttled: desiredThrottled
+        )
+    }
+}
+
+/// Deterministic state machine for `SCContentSharingPicker` lifecycle so duplicate callbacks,
+/// cancel-during-startCapture, and post-stop callbacks can never orphan a live stream or emit
+/// spurious `onEnd` events.
+package struct OnboardPickerLifecycle: Equatable, Sendable {
+    package enum Phase: Equatable, Sendable {
+        case idle
+        case presenting
+        case startingStream
+    }
+
+    package enum UpdateAction: Equatable, Sendable {
+        case startStream
+        case ignore
+        case teardownActiveStream
+    }
+
+    package enum CancelAction: Equatable, Sendable {
+        case finishCancelled(stopInFlightStream: Bool)
+        case ignore
+    }
+
+    package private(set) var phase: Phase = .idle
+
+    package init() {}
+
+    package mutating func beginPresenting() -> Bool {
+        guard phase == .idle else { return false }
+        phase = .presenting
+        return true
+    }
+
+    package mutating func receivePickerUpdate(hasActiveStream: Bool) -> UpdateAction {
+        switch phase {
+        case .presenting:
+            phase = .startingStream
+            return .startStream
+        case .startingStream:
+            return .ignore
+        case .idle:
+            return hasActiveStream ? .teardownActiveStream : .ignore
+        }
+    }
+
+    package mutating func receivePickerCancelOrFailure() -> CancelAction {
+        switch phase {
+        case .presenting:
+            phase = .idle
+            return .finishCancelled(stopInFlightStream: false)
+        case .startingStream:
+            phase = .idle
+            return .finishCancelled(stopInFlightStream: true)
+        case .idle:
+            return .ignore
+        }
+    }
+
+    package mutating func finishStartAttempt() {
+        phase = .idle
+    }
+
+    package mutating func reset() {
+        phase = .idle
     }
 }
 
@@ -492,7 +782,9 @@ public struct OnboardInteractionCoordinator: Sendable {
     public static let earlyChangeMinDelayMs: Int64 = 180
     public static let beforeClickFreshnessMs: Int64 = 3_000
     public static let reviewMatchWindowMs: Int64 = 3_500
+    public static let maxPendingClickAgeMs: Int64 = 2_500
     public static let nonClickOCRCooldownMs: Int64 = 1_200
+    public static let visualFrameMinIntervalMs: Int64 = 500
     public static let maxQueuedOCRJobs = 2
 
     public struct PreClickRecord: Equatable, Sendable {
@@ -645,9 +937,12 @@ public struct OnboardInteractionCoordinator: Sendable {
     private var lastOCRFrameTsMs: Int64?
     private var lastOCRApp: String?
     private var lastOCRBundle: String?
+    private var lastOCRWindowTitle: String?
     private var lastOCRSignature: OnboardFrameSignature?
     private var lastNonClickOCRAtMs: Int64?
     private var lastKeyframeApp: String?
+    private var lastKeyframeWindowTitle: String?
+    private var lastVisualEmitAtMs: Int64?
     private var emittedBeforeForPendingClick = false
 
     public init() {}
@@ -669,11 +964,20 @@ public struct OnboardInteractionCoordinator: Sendable {
         var remaining: Int64?
         if let click = pendingClick {
             let elapsed = nowMs - click.tsMs
-            if elapsed >= Self.postClickSettleMs {
+            if elapsed > Self.maxPendingClickAgeMs {
+                pendingClick = nil
+                emittedBeforeForPendingClick = false
+                if let candTs = click.candidateTsMs, candTs - click.tsMs <= Self.maxPendingClickAgeMs {
+                    lastKeyframeApp = click.app
+                    lastKeyframeWindowTitle = click.windowTitle
+                    settle = .promoteHeldCandidate(click)
+                }
+            } else if elapsed >= Self.postClickSettleMs {
                 if click.candidateTsMs != nil {
                     pendingClick = nil
                     emittedBeforeForPendingClick = false
                     lastKeyframeApp = click.app
+                    lastKeyframeWindowTitle = click.windowTitle
                     settle = .promoteHeldCandidate(click)
                 } else {
                     settle = .requestStillFrame
@@ -703,19 +1007,36 @@ public struct OnboardInteractionCoordinator: Sendable {
         lastOCRFrameTsMs = nil
         lastOCRApp = nil
         lastOCRBundle = nil
+        lastOCRWindowTitle = nil
         lastOCRSignature = nil
+        lastVisualEmitAtMs = nil
     }
 
     /// Focus switched to a shared window: triggers a fresh initial capture if the screen is still.
-    public mutating func noteSharedFocusChanged(app: String, bundle: String) -> Bool {
-        if lastKeyframeApp != app {
+    public mutating func noteSharedFocusChanged(app: String, bundle: String, windowTitle: String = "") -> Bool {
+        if lastKeyframeApp != app || (!windowTitle.isEmpty && lastKeyframeWindowTitle != windowTitle) {
             needsInitialFrame = true
         }
-        // If focus changed to a different app while a dwell was pending, clear stale dwell.
-        if let dwell = pendingDwell, dwell.bundle != bundle || dwell.app != app {
+        // If focus changed to a different app or window while a dwell was pending, clear stale dwell.
+        if let dwell = pendingDwell,
+            dwell.bundle != bundle || dwell.app != app
+                || (!windowTitle.isEmpty && !dwell.windowTitle.isEmpty && dwell.windowTitle != windowTitle)
+        {
             pendingDwell = nil
         }
         return needsInitialFrame
+    }
+
+    /// Expires a pending click whose settle/still window outlived `maxPendingClickAgeMs` without
+    /// receiving a post-click candidate (e.g. failed still capture or clicks-only mode).
+    @discardableResult
+    public mutating func expirePendingClickIfNeeded(nowMs: Int64) -> Bool {
+        guard let click = pendingClick, click.candidateTsMs == nil,
+            nowMs - click.tsMs > Self.maxPendingClickAgeMs
+        else { return false }
+        pendingClick = nil
+        emittedBeforeForPendingClick = false
+        return true
     }
 
     /// Records a verified in-scope user click and decides whether to flush a prior click's held
@@ -741,6 +1062,7 @@ public struct OnboardInteractionCoordinator: Sendable {
                 lastOCRFrameTsMs = candTs
                 lastOCRApp = app
                 lastOCRBundle = bundle
+                lastOCRWindowTitle = preClick?.windowTitle ?? prior.windowTitle
                 lastOCRSignature = preClick?.signature
             }
         }
@@ -760,6 +1082,7 @@ public struct OnboardInteractionCoordinator: Sendable {
             lastOCRFrameTsMs = beforePlan.tsMs
             lastOCRApp = beforePlan.app
             lastOCRBundle = beforePlan.bundle
+            lastOCRWindowTitle = beforePlan.windowTitle
             lastOCRSignature = preClick?.signature
         }
 
@@ -792,6 +1115,7 @@ public struct OnboardInteractionCoordinator: Sendable {
         bundle: String,
         windowTitle: String
     ) {
+        _ = expirePendingClickIfNeeded(nowMs: tsMs)
         guard pendingClick == nil else { return }
         pendingDwell = PendingDwell(
             tsMs: tsMs,
@@ -830,62 +1154,77 @@ public struct OnboardInteractionCoordinator: Sendable {
 
         // 1. Active pending click?
         if var click = pendingClick {
-            // Never let a frame stamped BEFORE the click steal the post-click trigger!
-            if tsMs < click.tsMs {
-                preClick = record
-                let lateBefore: BeforeClickPlan?
-                if !emittedBeforeForPendingClick {
-                    lateBefore = makeBeforeClickPlanIfNeeded(
-                        clickTsMs: click.tsMs,
-                        screenPoint: click.screenPoint,
-                        fallbackFramePoint: click.framePoint,
-                        app: click.app,
-                        bundle: click.bundle,
-                        windowTitle: click.windowTitle
-                    )
-                    if lateBefore != nil { emittedBeforeForPendingClick = true }
-                } else {
-                    lateBefore = nil
-                }
-                return .preClickOnly(emitBeforeClick: lateBefore)
-            }
-
-            // Frame is at or after the click timestamp (`tsMs >= click.tsMs`).
-            needsInitialFrame = false
-            let changed: Bool = if let preSig = click.preClickSignature, let sig = signature {
-                sig.differsSignificantly(from: preSig)
-            } else {
-                true
-            }
-            let elapsed = tsMs - click.tsMs
-
-            // Emit immediately if this is the settle still-snapshot OR enough settle time has passed.
-            if isStillSnapshot || elapsed >= Self.postClickSettleMs || (changed && elapsed >= Self.earlyChangeMinDelayMs) {
-                preClick = record
+            if tsMs - click.tsMs > Self.maxPendingClickAgeMs {
+                // Expired click (e.g. failed still snapshot): never mislabel a much later frame as after_click.
                 pendingClick = nil
                 emittedBeforeForPendingClick = false
-                let pt = geometry?.framePoint(forScreenPoint: click.screenPoint) ?? click.framePoint
-                lastKeyframeApp = app
-                return .emit(
-                    trigger: "after_click",
-                    cursorX: pt?.x,
-                    cursorY: pt?.y,
-                    isKeyframe: true,
-                    needsOCR: true,
-                    addToFilmstrip: true
-                )
-            }
+            } else {
+                // Never let a frame stamped BEFORE the click steal the post-click trigger!
+                if tsMs < click.tsMs {
+                    preClick = record
+                    let lateBefore: BeforeClickPlan?
+                    if !emittedBeforeForPendingClick {
+                        lateBefore = makeBeforeClickPlanIfNeeded(
+                            clickTsMs: click.tsMs,
+                            screenPoint: click.screenPoint,
+                            fallbackFramePoint: click.framePoint,
+                            app: click.app,
+                            bundle: click.bundle,
+                            windowTitle: click.windowTitle
+                        )
+                        if let lateBefore {
+                            emittedBeforeForPendingClick = true
+                            lastOCRFrameTsMs = lateBefore.tsMs
+                            lastOCRApp = lateBefore.app
+                            lastOCRBundle = lateBefore.bundle
+                            lastOCRWindowTitle = lateBefore.windowTitle
+                            lastOCRSignature = signature
+                        }
+                    } else {
+                        lateBefore = nil
+                    }
+                    return .preClickOnly(emitBeforeClick: lateBefore)
+                }
 
-            // Otherwise hold this post-click frame as the latest candidate while waiting for the
-            // short settle window to finish (preferring a changed frame over an unchanged one).
-            if changed || !click.candidateChanged {
-                preClick = record
-                click.candidateTsMs = tsMs
-                click.candidateChanged = changed
-                pendingClick = click
-                return .holdPostClickCandidate(changed: changed)
+                // Frame is at or after the click timestamp (`tsMs >= click.tsMs`).
+                needsInitialFrame = false
+                let changed: Bool = if let preSig = click.preClickSignature, let sig = signature {
+                    sig.differsSignificantly(from: preSig)
+                } else {
+                    true
+                }
+                let elapsed = tsMs - click.tsMs
+
+                // Emit immediately if this is the settle still-snapshot OR enough settle time has passed.
+                if isStillSnapshot || elapsed >= Self.postClickSettleMs || (changed && elapsed >= Self.earlyChangeMinDelayMs) {
+                    preClick = record
+                    pendingClick = nil
+                    emittedBeforeForPendingClick = false
+                    let pt = geometry?.framePoint(forScreenPoint: click.screenPoint) ?? click.framePoint
+                    lastKeyframeApp = app
+                    lastKeyframeWindowTitle = windowTitle
+                    lastVisualEmitAtMs = tsMs
+                    return .emit(
+                        trigger: "after_click",
+                        cursorX: pt?.x,
+                        cursorY: pt?.y,
+                        isKeyframe: true,
+                        needsOCR: true,
+                        addToFilmstrip: true
+                    )
+                }
+
+                // Otherwise hold this post-click frame as the latest candidate while waiting for the
+                // short settle window to finish (preferring a changed frame over an unchanged one).
+                if changed || !click.candidateChanged {
+                    preClick = record
+                    click.candidateTsMs = tsMs
+                    click.candidateChanged = changed
+                    pendingClick = click
+                    return .holdPostClickCandidate(changed: changed)
+                }
+                return .drop
             }
-            return .drop
         }
 
         // 2. Normal frame (no pending click): refresh pre-click cache.
@@ -899,6 +1238,8 @@ public struct OnboardInteractionCoordinator: Sendable {
             let pt = geometry?.framePoint(forScreenPoint: dwell.screenPoint) ?? dwell.framePoint
             let needsOCR = canRunNonClickOCR(nowMs: tsMs)
             lastKeyframeApp = app
+            lastKeyframeWindowTitle = windowTitle
+            lastVisualEmitAtMs = tsMs
             return .emit(
                 trigger: "dwell",
                 cursorX: pt?.x,
@@ -914,6 +1255,8 @@ public struct OnboardInteractionCoordinator: Sendable {
         if wasInitial || appChanged {
             let needsOCR = wasInitial || canRunNonClickOCR(nowMs: tsMs)
             if !app.isEmpty { lastKeyframeApp = app }
+            if !windowTitle.isEmpty { lastKeyframeWindowTitle = windowTitle }
+            lastVisualEmitAtMs = tsMs
             return .emit(
                 trigger: "visual",
                 cursorX: nil,
@@ -924,7 +1267,11 @@ public struct OnboardInteractionCoordinator: Sendable {
             )
         }
 
-        // 5. Regular visual frame (no OCR).
+        // 5. Regular visual frame (no OCR): pace steady-state animations while keeping pre-click fresh.
+        if let lastVisual = lastVisualEmitAtMs, tsMs >= lastVisual, tsMs - lastVisual < Self.visualFrameMinIntervalMs {
+            return .preClickOnly(emitBeforeClick: nil)
+        }
+        lastVisualEmitAtMs = tsMs
         return .emit(
             trigger: "visual",
             cursorX: nil,
@@ -944,6 +1291,7 @@ public struct OnboardInteractionCoordinator: Sendable {
             pendingClick = nil
             emittedBeforeForPendingClick = false
             lastKeyframeApp = click.app
+            lastKeyframeWindowTitle = click.windowTitle
             return .promoteHeldCandidate(click)
         }
         return .requestStillFrame
@@ -957,6 +1305,7 @@ public struct OnboardInteractionCoordinator: Sendable {
         emittedBeforeForPendingClick = false
         guard isGateOpen, !isGatePending, let held, held.candidateTsMs != nil else { return .none }
         lastKeyframeApp = held.app
+        lastKeyframeWindowTitle = held.windowTitle
         return .promoteHeldCandidate(held)
     }
 
@@ -965,12 +1314,14 @@ public struct OnboardInteractionCoordinator: Sendable {
         tsMs: Int64,
         app: String,
         bundle: String,
+        windowTitle: String = "",
         signature: OnboardFrameSignature?,
         isClickRelated: Bool
     ) {
         lastOCRFrameTsMs = tsMs
         lastOCRApp = app
         lastOCRBundle = bundle
+        lastOCRWindowTitle = windowTitle
         lastOCRSignature = signature
         if !isClickRelated {
             lastNonClickOCRAtMs = tsMs
@@ -983,6 +1334,7 @@ public struct OnboardInteractionCoordinator: Sendable {
             lastOCRFrameTsMs = nil
             lastOCRApp = nil
             lastOCRBundle = nil
+            lastOCRWindowTitle = nil
             lastOCRSignature = nil
         }
     }
@@ -999,9 +1351,12 @@ public struct OnboardInteractionCoordinator: Sendable {
         lastOCRFrameTsMs = nil
         lastOCRApp = nil
         lastOCRBundle = nil
+        lastOCRWindowTitle = nil
         lastOCRSignature = nil
         lastNonClickOCRAtMs = nil
         lastKeyframeApp = nil
+        lastKeyframeWindowTitle = nil
+        lastVisualEmitAtMs = nil
         emittedBeforeForPendingClick = false
     }
 
@@ -1021,7 +1376,8 @@ public struct OnboardInteractionCoordinator: Sendable {
         guard let pre = preClick,
             pre.tsMs > lastHardGateClosedAtMs,
             pre.app == app,
-            bundle.isEmpty || pre.bundle.isEmpty || pre.bundle == bundle
+            bundle.isEmpty || pre.bundle.isEmpty || pre.bundle == bundle,
+            pre.windowTitle.isEmpty || windowTitle.isEmpty || pre.windowTitle == windowTitle
         else { return nil }
 
         // If we already emitted an OCR'd frame for this app within `beforeClickFreshnessMs` and
@@ -1030,7 +1386,8 @@ public struct OnboardInteractionCoordinator: Sendable {
             lastTs < clickTsMs,
             clickTsMs - lastTs <= Self.beforeClickFreshnessMs,
             lastOCRApp == app,
-            bundle.isEmpty || lastOCRBundle == bundle
+            bundle.isEmpty || lastOCRBundle == bundle,
+            windowTitle.isEmpty || (lastOCRWindowTitle ?? "").isEmpty || lastOCRWindowTitle == windowTitle
         {
             let unchanged: Bool = if let preSig = pre.signature, let ocrSig = lastOCRSignature {
                 preSig.isVirtuallyIdentical(to: ocrSig)

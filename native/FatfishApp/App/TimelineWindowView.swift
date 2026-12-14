@@ -50,6 +50,7 @@ struct TimelineWindowView: View {
                     switch sheet {
                     case .settings: SettingsSheetView()
                     case .note: QuickNoteView()
+                    case .savedTasks: SavedTasksSheet()
                     }
                 }
                 // Every sheet stands on Liquid Glass: vibrancy under a calm veil, solid when reduced.
@@ -76,8 +77,13 @@ struct TimelineWindowView: View {
             )
     }
 
-    /// First-run setup or `/onboard` takes the timeline's place when active. `.searchable` is scoped
-    /// strictly to the timeline so Setup and Onboard do not present an unrelated toolbar search box.
+    /// Keep a single search host for the lifetime of the window. Recreating
+    /// .searchable on every return from an interview retains a TextKit
+    /// editor per visit. Hide its toolbar item and clear focus while away.
+    private var hidesSearch: Bool {
+        model.showsFirstRunSetup || (model.isShowingOnboard && model.onboard.isOpen)
+    }
+
     private var content: some View {
         @Bindable var model = model
         let showsSetup = model.showsFirstRunSetup
@@ -85,37 +91,48 @@ struct TimelineWindowView: View {
         return ZStack {
             if showsSetup {
                 FirstRunSetupView().transition(.opacity)
-            } else if showsOnboard {
-                OnboardView().transition(.opacity)
             } else {
+                // Preserve the timeline's place while answering questions.
                 TimelineContent(searchActive: searchFocused)
                     .overlay(alignment: .bottom) { PermissionToastHost() }
-                    .searchable(text: $model.query, placement: .toolbar, prompt: "Search")
-                    .searchFocused($searchFocused)
-                    .transition(.opacity)
+                    .opacity(showsOnboard ? 0 : 1)
+                    .disabled(showsOnboard)
+                    .accessibilityHidden(showsOnboard)
+                    .allowsHitTesting(!showsOnboard)
+                if showsOnboard || model.onboard.sessionGeneration > 0 {
+                    // Reuse the scroll host, with no draft contents, between
+                    // interviews. Keep the first timeline launch lightweight.
+                    OnboardView(presented: showsOnboard)
+                        .opacity(showsOnboard ? 1 : 0)
+                        .disabled(!showsOnboard)
+                        .accessibilityHidden(!showsOnboard)
+                        .allowsHitTesting(showsOnboard)
+                }
             }
         }
+        // Restrict the window-wide crossfade to setup. Interview text
+        // editors can be released immediately, even in an occluded window.
         .animation(Motion.reduced, value: showsSetup)
-        .animation(Motion.reduced, value: showsOnboard)
+        .searchable(text: $model.query, placement: .toolbar, prompt: "Search")
+        .searchFocused($searchFocused)
+        .onChange(of: hidesSearch) { if hidesSearch { searchFocused = false } }
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         @Bindable var model = model
-        if !model.showsFirstRunSetup && !(model.isShowingOnboard && model.onboard.isOpen) {
-            ToolbarItem(placement: .navigation) {
-                ScopeBar(selection: $model.scope)
-            }
-            .sharedBackgroundVisibility(.hidden)
+        ToolbarItem(placement: .navigation) {
+            ScopeBar(selection: $model.scope)
         }
+        .sharedBackgroundVisibility(.hidden)
+        .hidden(hidesSearch)
         if !model.showsFirstRunSetup, let sentence = model.sourceAttention {
             ToolbarItem(placement: .navigation) {
                 AttentionLabel(sentence: sentence) { model.openSettings(.sources) }
             }
         }
         ToolbarSpacer(.flexible)
-        if !model.showsFirstRunSetup && !(model.isShowingOnboard && model.onboard.isOpen) {
-            DefaultToolbarItem(kind: .search, placement: .automatic)
-        }
+        DefaultToolbarItem(kind: .search, placement: .automatic)
+            .hidden(hidesSearch)
         ToolbarItemGroup(placement: .automatic) {
             if !model.showsFirstRunSetup, let update = model.updateState.availableUpdate {
                 ToolbarIconButton(
@@ -150,6 +167,10 @@ struct TimelineWindowView: View {
                 .buttonStyle(.plain)
                 .help("Explain a task · /onboard (\(model.onboardShortcut.displayLabel))")
                 .accessibilityLabel("Explain a task")
+                .contextMenu {
+                    Button("Explain a task…") { Task { await model.explainTask() } }
+                    Button("Saved tasks…") { model.openSavedTasks() }
+                }
                 .disabled(model.isNotInitialized)
             }
             ToolbarIconButton(
@@ -300,17 +321,18 @@ struct TimelineContent: View {
         .focused($hasKeyboard)
         .focusEffectDisabled()
         .onKeyPress(phases: .down, action: press)
-        .onAppear { hasKeyboard = true }
-        .onChange(of: searchActive) { if !searchActive { hasKeyboard = true } }
+        .onAppear { hasKeyboard = !model.isShowingOnboard }
+        .onChange(of: model.isShowingOnboard) { hasKeyboard = !model.isShowingOnboard }
+        .onChange(of: searchActive) { if !searchActive && !model.isShowingOnboard { hasKeyboard = true } }
         .onChange(of: model.selection) {
             pane = .timeline
             if model.lightboxItem != nil { model.closeLightbox() }
             if model.inspected != nil { model.inspect(nil) }
         }
         // A closed sheet or overlay hands the keyboard back, so the arrows work without a click.
-        .onChange(of: model.sheet) { _, sheet in if sheet == nil { hasKeyboard = true } }
-        .onChange(of: model.inspected) { _, item in if item == nil { hasKeyboard = true } }
-        .onChange(of: model.lightboxItem) { _, item in if item == nil { hasKeyboard = true } }
+        .onChange(of: model.sheet) { _, sheet in if sheet == nil && !model.isShowingOnboard { hasKeyboard = true } }
+        .onChange(of: model.inspected) { _, item in if item == nil && !model.isShowingOnboard { hasKeyboard = true } }
+        .onChange(of: model.lightboxItem) { _, item in if item == nil && !model.isShowingOnboard { hasKeyboard = true } }
     }
 
     private func press(_ press: KeyPress) -> KeyPress.Result {

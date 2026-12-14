@@ -42,12 +42,13 @@ struct DreamyOrb: View {
             }
         }
         .onChange(of: phase) { old, _ in
+            guard !isSnapshot, !stillImage, !reduceMotion else { return }
             change = (blend(toward: old, at: .now), .now)
             blending = true
             pausedSettled = false
         }
         .task(id: phase) {
-            if !reduceMotion {
+            if !isSnapshot, !stillImage, !reduceMotion {
                 try? await Task.sleep(for: .milliseconds(550))
             }
             guard !Task.isCancelled else { return }

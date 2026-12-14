@@ -1,4 +1,5 @@
 import FatfishCore
+import InterviewProtocol
 import SwiftUI
 
 // The `/onboard` plates Snapshot.swift writes, over the made-up walkthrough. Like every plate
@@ -12,6 +13,30 @@ struct OnboardInAppPlate: View {
             OnboardView(selection: "s2")
         }
         .frame(width: Metric.window.width, height: Metric.window.height)
+    }
+}
+
+/// Both approval states use invented account data. Never load a profile or
+/// launch the helper while rendering the interface.
+struct InterviewAssistantPlate: View {
+    @Environment(AppModel.self) private var model
+    let connected: Bool
+
+    var body: some View {
+        InterviewAssistantSheet(onboard: model.onboard, preview: preview())
+            .background { WindowBackdrop(surface: .sheet) }
+    }
+
+    private func preview() -> InterviewAssistant {
+        let assistant = InterviewAssistant(onboard: model.onboard)
+        if connected {
+            let profile = InterviewAccount(id: UUID(), name: "Personal", state: .connected)
+            assistant.accounts = [profile]
+            assistant.selected = profile.id
+            assistant.models = [InterviewModel(id: "fixture", name: "Example model")]
+            assistant.model = "fixture"
+        }
+        return assistant
     }
 }
 

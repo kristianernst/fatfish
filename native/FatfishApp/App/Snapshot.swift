@@ -202,6 +202,8 @@ enum Snapshot {
                 await onboard.stopAndReview()
             },
             RenderCase(name: "onboard-review-dark", scheme: .dark, expectedSize: Metric.window, view: AnyView(OnboardInAppPlate())),
+            RenderCase(name: "onboard-sign-in-dark", scheme: .dark, view: AnyView(InterviewAssistantPlate(connected: false))),
+            RenderCase(name: "onboard-approval-light", scheme: .light, view: AnyView(InterviewAssistantPlate(connected: true))),
             RenderCase(name: "onboard-review-small", scheme: .light, expectedSize: Metric.minWindow, view: AnyView(
                 VStack(spacing: 0) { ToolbarStandIn(); OnboardView() }
                     .frame(width: Metric.minWindow.width, height: Metric.minWindow.height)
@@ -241,6 +243,25 @@ enum Snapshot {
             print("onboard: the made-up brief was not committed")
             return 1
         }
+        // The exact same link now leads to a read-only task, even after the
+        // temporary walkthrough has gone away. Neither copy action starts capture.
+        guard let current, let savedURL = URL(string: current.string) else { return 1 }
+        await model.openFatfishURL(savedURL)
+        guard model.sheet == .savedTasks, model.selectedSavedTask == current, !onboard.isOpen,
+              onboard.recorder == nil, onboard.screen == nil, !onboard.isMicOn,
+              await model.copySavedTask(current, brief: false) == .copied("Copied link"),
+              case .copied = await model.copySavedTask(current, brief: true),
+              let saved = try? await onboard.client.bound(to: current).savedTask() else {
+            print("onboard: reopening or copying a saved task failed")
+            return 1
+        }
+        let savedPlate = SavedTasksSheet(preview: saved)
+            .background { WindowBackdrop(surface: .sheet) }
+        guard await render(cases: [
+            RenderCase(name: "onboard-saved-light", scheme: .light, view: AnyView(savedPlate)),
+        ], model: model, to: directory) == 0 else { return 1 }
+        model.sheet = nil
+        model.selectedSavedTask = nil
         // Agent-first opens the same draft with every capture gate closed.
         guard let session = try? await onboard.client.start(mode: .interview),
             let link = OnboardLink(slug: session.slug, sessionID: session.sessionUuid),
@@ -257,10 +278,9 @@ enum Snapshot {
         guard onboard.flow.capture == .stopped, onboard.review?.steps.isEmpty == true,
             onboard.review?.turns.count == 1, onboard.recorder == nil, onboard.screen == nil, !onboard.isMicOn else { return 1 }
         model.closeOnboard()
-        guard await rehearseOrbNote(), await rehearseRecovery(), await rehearseExpiredInterview() else {
-            print("onboard: preserving a changed prompt, orb note or expired draft failed")
-            return 1
-        }
+        guard await rehearseOrbNote() else { print("onboard: preserving a note from the orb failed"); return 1 }
+        guard await rehearseRecovery() else { print("onboard: preserving a changed question failed"); return 1 }
+        guard await rehearseExpiredInterview() else { print("onboard: recovering text after expiration failed"); return 1 }
         return 0
     }
 
@@ -272,6 +292,19 @@ enum Snapshot {
         guard onboard.flow.isCaptureActive, let first = onboard.brief.evidence.first,
             let last = onboard.brief.evidence.last, first.id != last.id else { return false }
         let state = onboard.workspace
+        state.showsChatGPT = true
+        onboard.togglePause()
+        onboard.togglePause()
+        guard onboard.suppressesAutomaticCapture, onboard.flow.capture == .paused, !onboard.canTogglePause else { return false }
+        state.showsChatGPT = false
+        onboard.managesChatGPT = true
+        let settings = InterviewAssistant(onboard: onboard, managing: true)
+        onboard.togglePause()
+        guard settings.source.text.isEmpty, settings.source.picture == nil, !settings.canAsk,
+              !onboard.canAskChatGPT, onboard.suppressesAutomaticCapture, onboard.flow.capture == .paused else { return false }
+        onboard.managesChatGPT = false
+        onboard.togglePause()
+        guard onboard.flow.isCaptureActive else { return false }
         state.updateOrbNote("Use", prompt: nil, evidence: first.id)
         state.updateOrbNote("Use this layout", prompt: nil, evidence: last.id)
         guard onboard.submit(state.orbNote, respondingTo: state.orbQuestion, evidence: state.orbEvidence) else { return false }
@@ -353,6 +386,18 @@ enum Snapshot {
         let onboard = model.onboard
         guard model.isSynthetic, let link = onboard.draft, let url = URL(string: link.string),
             let step = onboard.review?.steps.first, let sequence = step.afterFrame,
+            let other = onboard.review?.steps.last, other.id != step.id,
+            let otherFrame = other.reference, otherFrame != sequence else { return false }
+        onboard.workspace.selectedStep = other.id
+        let assistant = InterviewAssistant(onboard: onboard)
+        guard assistant.source.stepID == other.id, assistant.source.picture?.sequence == otherFrame,
+            assistant.source.text.contains(other.observation), !assistant.source.text.contains(step.observation),
+            assistant.picture == nil, !assistant.canAsk else { return false }
+        onboard.offerFollowUp("What should be in the brief?", frame: otherFrame)
+        onboard.workspace.selectedStep = step.id
+        guard let followUp = onboard.prompt, followUp.isChatGPTQuestion, followUp.frameSeq == otherFrame else { return false }
+        onboard.skipPrompt(followUp.id)
+        guard
             let before = step.beforeFrame, before != sequence,
             onboard.explain(step, text: "Keep both payment forms", section: .doneWhen),
             let sentence = onboard.brief.sentences.first(where: { $0.text == "Keep both payment forms" }) else { return false }
@@ -368,8 +413,11 @@ enum Snapshot {
             onboard.screen == nil, onboard.recorder == nil, onboard.monitor == nil, !onboard.isMicOn, onboard.shareTarget == nil,
             let restored = onboard.brief.sentences.first, restored.section == .doneWhen,
             restored.text == "Show Apple Pay before card entry" else { return false }
+        onboard.offerFollowUp("What should happen next?", frame: sequence)
+        guard onboard.prompt?.frameSeq == sequence else { return false }
         await onboard.editRetainedFrame(sequence, keep: false)?.value
         guard onboard.review?.timestamp(for: sequence) == nil, onboard.review?.steps.count == 1,
+            !onboard.prompts.contains(where: { $0.isChatGPTQuestion }),
             let binding = onboard.answerBindings[restored.id], binding.frameSeq == nil else { return false }
         onboard.redact(restored.id)
         guard await onboard.flushAnswers(), let cleaned = try? await onboard.client.review(),
@@ -407,8 +455,10 @@ struct ToolbarStandIn: View {
             "gearshape",
         ]
         HStack(spacing: 8) {
-            ScopeBar(selection: .constant(model.scope))
-                .padding(.leading, 72)
+            if !model.isShowingOnboard {
+                ScopeBar(selection: .constant(model.scope))
+                    .padding(.leading, 72)
+            }
             if let sentence = model.sourceAttention { AttentionLabel(sentence: sentence) }
             Spacer()
             HStack(spacing: 6) {
@@ -429,6 +479,7 @@ struct ToolbarStandIn: View {
             .padding(.horizontal, 10)
             .frame(width: 220, height: Metric.controlHeight)
             .glassSurface(style: .subtle)
+            .opacity(model.isShowingOnboard ? 0 : 1)
             HStack(spacing: 0) {
                 ForEach(symbols, id: \.self) { symbol in
                     Image(systemName: symbol)

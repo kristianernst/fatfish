@@ -72,7 +72,7 @@ struct OrbHUD: View {
         .buttonStyle(OrbPressStyle())
         .help(open ? "Hide controls" : "Show controls")
         .accessibilityLabel(open ? "Hide walkthrough controls" : "Show walkthrough controls")
-        .accessibilityValue(onboard.heldForPrivacy ? "Capture paused for privacy" : (onboard.orbPrompt == nil ? "" : "Your agent has a question"))
+        .accessibilityValue(onboard.heldForPrivacy ? "Capture paused for privacy" : (onboard.orbPrompt == nil ? "" : "A question is waiting"))
         .accessibilityHint(open ? "Hides the walkthrough controls" : "Shows the walkthrough controls")
         .contextMenu { menu(onboard) }
     }
@@ -81,12 +81,17 @@ struct OrbHUD: View {
     @ViewBuilder private func menu(_ onboard: OnboardModel) -> some View {
         let paused = onboard.flow.capture == .paused
         Button(paused ? "Resume Capture" : "Pause Capture", systemImage: paused ? "play" : "pause") { onboard.togglePause() }
-            .disabled(onboard.isBusy)
+            .disabled(!onboard.canTogglePause)
         Button(onboard.isMicOn ? "Stop Listening" : "Start Listening", systemImage: onboard.isMicOn ? "mic.slash" : "mic") {
             Task { await onboard.toggleMic() }
         }
-        .disabled(onboard.isBusy || onboard.isStartingMic)
+        .disabled(onboard.isBusy || onboard.isStartingMic || (!onboard.isMicOn && onboard.hasChatGPTPanel))
         Button(onboard.surface == .sheet ? "Hide Brief" : "Show Brief", systemImage: "text.alignleft", action: toggleBrief)
+        Button("Ask ChatGPT…", systemImage: "bubble.left") {
+            openApp()
+            onboard.workspace.showsChatGPT = true
+        }
+        .disabled(!onboard.canAskChatGPT)
         Section {
             Button("Copy Link", systemImage: "link", action: model.copyWalkthroughLink)
                 .disabled(onboard.draft == nil || onboard.isBusy)
@@ -236,11 +241,11 @@ private struct NoteCapsule: View {
             ) {
                 Task { await onboard.toggleMic() }
             }
-            .disabled(onboard.isStartingMic || onboard.isBusy)
+            .disabled(onboard.isStartingMic || onboard.isBusy || (!onboard.isMicOn && onboard.hasChatGPTPanel))
             OrbIcon(symbol: paused ? "play" : "pause", name: paused ? "Resume capture" : "Pause capture", on: paused) {
                 onboard.togglePause()
             }
-            .disabled(onboard.isBusy)
+            .disabled(!onboard.canTogglePause)
             OrbIcon(
                 symbol: "chevron.down", name: open ? "Hide brief" : "Show brief", on: open, turned: open,
                 attention: !open && (question != nil || onboard.notice?.showsOnDesktop == true), action: toggleBrief)
@@ -264,7 +269,7 @@ private struct NoteCapsule: View {
     }
 
     @ViewBuilder private func field(question: String?, palette: AppPalette) -> some View {
-        let placeholder = question.map { $0.count > 20 ? "Reply to agent…" : $0 } ?? "Add a note…"
+        let placeholder = question.map { $0.count > 20 ? "Type a reply…" : $0 } ?? "Add a note…"
         Group {
             // ImageRenderer cannot draw an AppKit text field, so a plate shows its placeholder.
             if isSnapshot {
@@ -448,11 +453,21 @@ private struct NotesSheet: View {
                     .transition(.opacity)
             }
             if let prompt = onboard.orbPrompt {
+                HStack {
+                    Text(prompt.isChatGPTQuestion ? "ChatGPT asks" : (prompt.turnSeq == nil ? "About this step" : "Your agent asks"))
+                        .font(.sectionLabel).foregroundStyle(quiet)
+                    Spacer()
+                    Button("Skip") { onboard.skipPrompt(prompt.id) }
+                        .buttonStyle(QuietLinkStyle())
+                        .disabled(onboard.isBusy || !onboard.workspace.orbNote.isEmpty)
+                        .accessibilityLabel("Skip this question")
+                }
+                .padding(.bottom, 4)
                 let question = Text(verbatim: prompt.text)
                     .font(.orbBody.weight(.medium))
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityLabel("Your agent asks. \(prompt.text)")
+                    .accessibilityLabel(prompt.text)
                 CappedHeight(cap: 96) {
                     ViewThatFits(in: .vertical) {
                         question
@@ -472,7 +487,7 @@ private struct NotesSheet: View {
                     Label(paused ? "Resume" : "Pause", systemImage: paused ? "play" : "pause")
                         .contentTransition(.symbolEffect(.replace))
                 }
-                .disabled(onboard.isBusy)
+                .disabled(!onboard.canTogglePause)
                 Spacer()
                 Button("Open in fatfish ↗", action: openApp)
             }

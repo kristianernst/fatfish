@@ -7,6 +7,7 @@ import SwiftUI
 struct OnboardBriefColumn: View {
     @Environment(AppModel.self) private var model
     @Environment(\.isSnapshot) private var isSnapshot
+    let presented: Bool
 
     var body: some View {
         Group {
@@ -14,7 +15,10 @@ struct OnboardBriefColumn: View {
                 page.fixedSize(horizontal: false, vertical: true)
             } else {
                 ScrollView {
-                    page.frame(maxWidth: .infinity, alignment: .leading)
+                    if presented {
+                        page.frame(maxWidth: .infinity, alignment: .leading)
+                            .id(model.onboard.sessionGeneration)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }

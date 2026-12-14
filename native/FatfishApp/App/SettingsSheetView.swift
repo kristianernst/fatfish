@@ -272,6 +272,7 @@ struct SourcesGroup: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
+        @Bindable var onboard = model.onboard
         VStack(alignment: .leading, spacing: 10) {
             GroupedCard {
                 CaptureSwitchRow()
@@ -307,7 +308,21 @@ struct SourcesGroup: View {
                 GitBackfillRow(source: model.source(.git))
                 WatchedFoldersRow(source: model.source(.note))
             }
-            GroupedCard { MCPAgentSetupRow() }
+            GroupedCard {
+                MCPAgentSetupRow()
+                SettingRow(
+                    name: "ChatGPT",
+                    detail: "Optional follow-up questions in Explain a task.",
+                    symbol: "bubble.left", compact: true
+                ) {
+                    Button("Manage…") { onboard.managesChatGPT = true }
+                        .buttonStyle(PillButtonStyle(compact: true))
+                        .disabled(!onboard.canManageChatGPT)
+                }
+            }
+            .sheet(isPresented: $onboard.managesChatGPT) {
+                InterviewAssistantSheet(onboard: onboard, managing: true)
+            }
             if !model.captureHotkeyRegistered {
                 GroupedCard {
                     SettingRow(

@@ -73,7 +73,7 @@ struct AppClock {
 @Observable
 final class AppModel {
     enum Sheet: String, Identifiable {
-        case settings, note
+        case settings, note, savedTasks
 
         var id: Self { self }
     }
@@ -165,6 +165,8 @@ final class AppModel {
     var pendingForgetTarget: ForgetMenuTarget?
     private(set) var toast: String?
     var sheet: Sheet?
+    var selectedSavedTask: OnboardLink?
+    private(set) var savedLinkRequests = 0
     var settingsTab = SettingsTab.sources
     private(set) var status: Result<JournalStatus, FatfishError>?
     private(set) var timelineError: FatfishError?
@@ -756,7 +758,7 @@ final class AppModel {
                         return AutoCaptureMonitor.Context(
                             windowSourceOn: self.source(.window).isOn,
                             autoCaptureEnabled: self.autoCaptureEnabled,
-                            onboardRecording: self.onboard.flow.showsHUD || self.onboard.isStartingShare || self.onboard.isStartingMic,
+                            onboardRecording: self.onboard.suppressesAutomaticCapture,
                             pausedUntil: self.autoCapturePausedUntil,
                             userExcludedApps: Set(self.autoCaptureExcludedApps)
                         )
@@ -1097,6 +1099,10 @@ final class AppModel {
     }
 
     func copyCurrentLink() {
+        if sheet == .savedTasks {
+            if selectedSavedTask != nil { savedLinkRequests &+= 1 }
+            return
+        }
         if isShowingOnboard, onboard.isOpen { return copyWalkthroughLink() }
         if let item = lightboxItem {
             copyLink(for: item)
@@ -1130,11 +1136,15 @@ final class AppModel {
                 case "waiting_for_person":
                     let attached = try await client.attach()
                     guard !onboard.isOpen else { return }
-                    onboard.open(recentWork: Array(moments.prefix(8)), attached: attached, priorTurns: state.turns)
+                    onboard.open(recentWork: [], attached: attached, priorTurns: state.turns)
+                    onboard.loadHistory(from: self.client)
                 case "stopped", "ready_for_confirm":
                     let review = try await client.review()
                     guard !onboard.isOpen else { return }
                     onboard.openReview(review, for: link)
+                case "committed":
+                    openSavedTasks(link)
+                    return
                 case "active", "paused", "stopping":
                     showToast("Finish recording before opening this walkthrough.")
                     return
@@ -1514,21 +1524,49 @@ final class AppModel {
 
     // MARK: Explain a task
 
+    func openSavedTasks(_ link: OnboardLink? = nil) {
+        dismissMenu()
+        selectedSavedTask = link
+        sheet = .savedTasks
+    }
+
+    enum SavedCopy: Equatable {
+        case copied(String), unavailable, clipboardError, cancelled
+    }
+
+    /// Resolve again before copying so a forgotten or expired brief cannot
+    /// escape via a stale sheet. A link remains local to this Mac.
+    func copySavedTask(_ link: OnboardLink, brief: Bool) async -> SavedCopy {
+        let task = try? await onboard.client.bound(to: link).savedTask()
+        guard !Task.isCancelled, sheet == .savedTasks, selectedSavedTask == link else { return .cancelled }
+        guard let task else { return .unavailable }
+        let prompt = brief ? AgentHandoffFormatter.sanitizedPrompt(forBrief: "", markdown: task.brief) : nil
+        if !isSynthetic {
+            NSPasteboard.general.clearContents()
+            guard NSPasteboard.general.setString(prompt?.text ?? link.string, forType: .string) else { return .clipboardError }
+        }
+        guard let prompt else { return .copied("Copied link") }
+        return .copied("Copied brief for an agent\(Self.redactionSuffix(prompt))")
+    }
+
     /// ⌃⌥⌘O: opens `/onboard` on what the person was just doing, or shows the one already open.
     func explainTask() async {
         isShowingOnboard = true
         guard !onboard.isOpen, !isOpeningOnboard else { return }
         isOpeningOnboard = true
         defer { isOpeningOnboard = false }
-        let recent = moments.isEmpty ? (try? await client.moments()) ?? [] : moments
-        guard !onboard.isOpen else { return }
-        onboard.open(recentWork: Array(recent.prefix(8)))
+        // The user can type or choose a window right away. A timeline filter
+        // must never narrow the evidence considered for the next task.
+        onboard.open(recentWork: isSynthetic ? Array(moments.prefix(12)) : [])
+        if !isSynthetic { onboard.loadHistory(from: client) }
     }
 
     /// ⌘↩: commits the brief, and goes back to the timeline with it in the journal.
     func commitOnboard() async {
+        let link = onboard.draft
         guard await onboard.commit() else { return }
         isShowingOnboard = false
+        if !isSynthetic, let link { openSavedTasks(link) }
         await refresh()
     }
 
@@ -1552,7 +1590,9 @@ final class AppModel {
     /// When `silent` is true (opt-in auto-capture), never shows the HUD capsule and refreshes quietly.
     @discardableResult
     func capture(silent: Bool = false) async -> CaptureOutcome? {
-        guard !isCapturing else { return nil }
+        // The foreground window may have changed during the monitor's AX
+        // preflight. Recheck before capturing a browser sign-in.
+        guard !isCapturing, !silent || !onboard.suppressesAutomaticCapture else { return nil }
         isCapturing = true
         defer { isCapturing = false }
 

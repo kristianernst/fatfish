@@ -11,6 +11,7 @@ import SwiftUI
 //   --ocr-stdin                           read a PNG from stdin, emit one JSON OCR line, then exit
 //   --synthetic, or FATFISH_SYNTHETIC=1   made-up data; no fatfish, journal, key or window is read
 //   --snapshot-dir <dir>                  write every surface as a PNG over synthetic data, then quit
+//   --synthetic --bench-onboard           measure the interview offscreen without live inputs
 @main
 enum FatfishEntrypoint {
     static func main() {
@@ -18,6 +19,10 @@ enum FatfishEntrypoint {
         // AppDelegate, AppModel, or FatfishTransport ever initialize.
         if CommandLine.arguments.contains("--ocr-stdin") {
             Darwin.exit(OCRCommand.runFromStdin())
+        }
+        if CommandLine.arguments.contains("--bench-onboard"), !LaunchOptions.current.synthetic {
+            FileHandle.standardError.write(Data("bench-onboard requires --synthetic\n".utf8))
+            Darwin.exit(2)
         }
         FatfishApp.main()
     }
@@ -77,6 +82,11 @@ struct FatfishApp: App {
                     ) {
                         delegate.explainTask()
                     }
+                    Button("Saved tasks…") {
+                        delegate.showTimeline()
+                        delegate.model.openSavedTasks()
+                    }
+                    .disabled(delegate.model.isNotInitialized)
                     Divider()
                     Button("Refresh") {
                         Task { await delegate.model.manualRefresh() }
@@ -131,6 +141,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var edgeGlowTeardownTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_: Notification) {
+        if CommandLine.arguments.contains("--bench-onboard") {
+            NSApp.setActivationPolicy(.prohibited)
+            Task { exit(await OnboardBenchmark.run()) }
+            return
+        }
         if let directory = LaunchOptions.current.snapshotDirectory {
             NSApp.setActivationPolicy(.prohibited)
             Task { exit(await Snapshot.write(to: directory)) }
