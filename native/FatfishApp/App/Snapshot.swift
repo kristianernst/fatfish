@@ -166,31 +166,215 @@ enum Snapshot {
                 model.setupStep = .journal
             },
             RenderCase(name: "setup-permissions-light", scheme: .light, view: setup) { model.setupStep = .permissions },
-            RenderCase(name: "onboard-inapp-light", scheme: .light, view: AnyView(OnboardInAppPlate())) {
+            RenderCase(name: "onboard-ready-light", scheme: .light, view: AnyView(OnboardInAppPlate())) {
                 model.setupStep = nil
                 await model.explainTask()
+                _ = await onboard.starting?.value
+            },
+            RenderCase(name: "onboard-inapp-light", scheme: .light, view: AnyView(OnboardInAppPlate())) {
                 await onboard.shareFrontWindow()
                 onboard.surface = .sheet
             },
             RenderCase(name: "onboard-inapp-dark", scheme: .dark, view: AnyView(OnboardInAppPlate())),
             RenderCase(name: "onboard-hud-dark", scheme: .dark, view: AnyView(OnboardHUDPlate())),
+            RenderCase(name: "onboard-hud-question-dark", scheme: .dark, view: AnyView(OnboardHUDPlate())) {
+                onboard.prompts.insert(OnboardPrompt(id: "turn-30", section: .doneWhen,
+                    text: "After you open Payment, what should a customer see if they don’t have a wallet set up? Should checkout offer the card form first, or keep the wallet setup option above it?",
+                    turnSeq: 30), at: 0)
+            },
             // Light shows the orb listening.
-            RenderCase(name: "onboard-hud-light", scheme: .light, view: AnyView(OnboardHUDPlate())) { await onboard.toggleMic() },
+            RenderCase(name: "onboard-hud-light", scheme: .light, view: AnyView(OnboardHUDPlate())) {
+                onboard.skipPrompt("turn-30")
+                await onboard.toggleMic()
+            },
+            RenderCase(name: "onboard-hud-private-light", scheme: .light, view: AnyView(OnboardHUDPlate())) {
+                onboard.gateNotice = .privacyHold
+                onboard.notice = onboard.gateNotice
+            },
             RenderCase(name: "onboard-hud-paused-dark", scheme: .dark, view: AnyView(OnboardHUDPlate())) {
+                onboard.gateNotice = nil
+                onboard.notice = nil
                 await onboard.toggleMic()
                 onboard.togglePause()
             },
             RenderCase(name: "onboard-edge-states-dark", scheme: .dark, view: AnyView(OnboardEdgeStatesPlate())),
+            RenderCase(name: "onboard-review-light", scheme: .light, view: AnyView(OnboardInAppPlate())) {
+                await onboard.stopAndReview()
+            },
+            RenderCase(name: "onboard-review-dark", scheme: .dark, expectedSize: Metric.window, view: AnyView(OnboardInAppPlate())),
+            RenderCase(name: "onboard-review-small", scheme: .light, expectedSize: Metric.minWindow, view: AnyView(
+                VStack(spacing: 0) { ToolbarStandIn(); OnboardView() }
+                    .frame(width: Metric.minWindow.width, height: Metric.minWindow.height)
+            )),
+            RenderCase(name: "onboard-question-dark", scheme: .dark, view: AnyView(OnboardInAppPlate())) {
+                onboard.prompts.insert(OnboardPrompt(id: "turn-32", section: .doneWhen,
+                    text: "When you open Payment here, should the wallet appear above the card form on every screen size?",
+                    turnSeq: 32, frameSeq: onboard.review?.steps.first?.afterFrame), at: 0)
+            },
+            RenderCase(name: "onboard-confirm-light", scheme: .light, view: AnyView(OnboardInAppPlate())) {
+                onboard.skipPrompt("turn-32")
+                if let draft = onboard.draft {
+                    let digest = OnboardClient.briefDigest(onboard.handoffMarkdown)
+                    onboard.notice = .terminalNeeded(command: "fatfish onboard confirm --slug \(draft.slug) --session-id \(draft.sessionID) --expect-sha256 \(digest)")
+                }
+            },
         ]
         let status = await render(cases: plates, model: model, to: directory, failPrefix: "Snapshot failed: ")
         guard status == 0 else { return status }
+        onboard.dismissNotice()
+        guard onboard.review?.steps.count == 2, !onboard.flow.showsHUD else {
+            print("onboard: walkthrough review failed")
+            return 1
+        }
+        // A second URL cannot replace the draft under review.
+        let current = onboard.draft
+        guard let other = URL(string: "fatfish://onboard/other/12345678-0000-4000-8000-000000000033") else { return 1 }
+        await model.openFatfishURL(other)
+        guard onboard.draft == current, onboard.review != nil else { return 1 }
+        guard await rehearseReview(model: model) else {
+            print("onboard: opening, correcting or removing evidence failed")
+            return 1
+        }
         // The made-up walkthrough ends as a real one does: committed, and back at the timeline.
         await model.commitOnboard()
         guard !onboard.isOpen, !model.isShowingOnboard else {
             print("onboard: the made-up brief was not committed")
             return 1
         }
+        // Agent-first opens the same draft with every capture gate closed.
+        guard let session = try? await onboard.client.start(mode: .interview),
+            let link = OnboardLink(slug: session.slug, sessionID: session.sessionUuid),
+            let url = URL(string: link.string) else { return 1 }
+        await model.openFatfishURL(url)
+        guard onboard.draft == link, onboard.flow.capture == .waiting, onboard.recorder == nil,
+            onboard.screen == nil, !onboard.isMicOn, !onboard.flow.showsHUD else { return 1 }
+        guard onboard.submit("Move wallets above card entry"), await onboard.flushAnswers() else { return 1 }
+        model.closeOnboard()
+        await model.openFatfishURL(url)
+        guard onboard.brief.sentences.first?.text == "Move wallets above card entry",
+            onboard.flow.capture == .waiting, onboard.prompt?.section == .why else { return 1 }
+        await onboard.reviewAnswers()
+        guard onboard.flow.capture == .stopped, onboard.review?.steps.isEmpty == true,
+            onboard.review?.turns.count == 1, onboard.recorder == nil, onboard.screen == nil, !onboard.isMicOn else { return 1 }
+        model.closeOnboard()
+        guard await rehearseOrbNote(), await rehearseRecovery(), await rehearseExpiredInterview() else {
+            print("onboard: preserving a changed prompt, orb note or expired draft failed")
+            return 1
+        }
         return 0
+    }
+
+    private static func rehearseOrbNote() async -> Bool {
+        let onboard = OnboardModel(synthetic: SyntheticOnboardBackend())
+        onboard.open(recentWork: [])
+        defer { onboard.close() }
+        await onboard.shareFrontWindow()
+        guard onboard.flow.isCaptureActive, let first = onboard.brief.evidence.first,
+            let last = onboard.brief.evidence.last, first.id != last.id else { return false }
+        let state = onboard.workspace
+        state.updateOrbNote("Use", prompt: nil, evidence: first.id)
+        state.updateOrbNote("Use this layout", prompt: nil, evidence: last.id)
+        guard onboard.submit(state.orbNote, respondingTo: state.orbQuestion, evidence: state.orbEvidence) else { return false }
+        state.updateOrbNote("", prompt: nil)
+        await onboard.stopAndReview()
+        guard let review = onboard.review, let original = review.sequence(at: first.id),
+            review.turns.count == 1, review.turns.first?.answer?.frameSeq == original,
+            review.turns.first?.answer?.briefSection == .notes else { return false }
+        await onboard.editRetainedFrame(original, keep: false)?.value
+        let updated = try? await onboard.client.review()
+        return updated?.turns.count == 1 && updated?.turns.first?.answer?.frameSeq == nil
+            && updated?.turns.first?.text == "Use this layout"
+    }
+
+    private static func rehearseExpiredInterview() async -> Bool {
+        for submitting in [true, false] {
+            let onboard = OnboardModel(synthetic: SyntheticOnboardBackend())
+            onboard.open(recentWork: [])
+            guard let slug = await onboard.starting?.value,
+                onboard.submit("Keep my answers"), await onboard.flushAnswers(), onboard.pollTask == nil,
+                (try? await onboard.client.discard(slug: slug)) != nil else { return false }
+            if submitting {
+                guard onboard.submit("Preserve this correction") else { return false }
+                await onboard.answerTask?.value
+                guard onboard.handoffMarkdown.contains("Preserve this correction") else { return false }
+            } else {
+                await onboard.reviewAnswers()
+            }
+            guard onboard.isLocalCopy, !onboard.isBusy, onboard.draft == nil, onboard.answerQueue.isEmpty,
+                onboard.handoffMarkdown.contains("Keep my answers"), await onboard.flushAnswers() else { return false }
+            onboard.close()
+        }
+        return true
+    }
+
+    private static func rehearseRecovery() async -> Bool {
+        let onboard = OnboardModel(synthetic: SyntheticOnboardBackend())
+        onboard.open(recentWork: [])
+        guard let slug = await onboard.starting?.value else { return false }
+        let state = onboard.workspace
+        state.updateOrbNote("Open the invoice list", prompt: onboard.prompt)
+        guard state.orbQuestion == nil,
+            onboard.submit(state.orbNote, respondingTo: state.orbQuestion),
+            onboard.prompt?.section == .goal, onboard.brief.sentences.first?.section == .notes else { return false }
+        state.updateOrbNote("", prompt: nil)
+        state.updateAnswer("Export unpaid invoices", prompt: onboard.prompt)
+        let question = OnboardPrompt(id: "turn-999", section: .why, text: "Why?", turnSeq: 999)
+        onboard.prompts.insert(question, at: 0)
+        state.submitAnswer(to: onboard)
+        guard onboard.prompt == question, onboard.brief.sentences.first?.section == .goal,
+            onboard.submit("For reconciliation"), await onboard.flushAnswers(),
+            let poll = try? await onboard.client.poll(slug: slug),
+            poll.turns.count == 3, poll.turns.last?.answer?.replyTo == nil else { return false }
+
+        // The last question was already gone when the answer arrived. New
+        // answers still have to reach review, with the original sections intact.
+        await onboard.reviewAnswers()
+        guard onboard.review?.turns.count == 3 else { return false }
+        state.stepNotes["step"] = .init(text: "Unfinished step")
+        guard !(await onboard.commit()) else { return false }
+        state.updateOrbNote("Unfinished note", prompt: nil)
+        onboard.pollTask?.cancel()
+        onboard.pollTask = nil
+        guard (try? await onboard.client.discard(slug: slug)) != nil else { return false }
+        await onboard.poll(generation: onboard.sessionGeneration)
+        guard onboard.isLocalCopy, !onboard.isEnded, onboard.draft == nil, onboard.review == nil,
+            state.answer.contains("Unfinished step"), state.answer.contains("Unfinished note"),
+            onboard.handoffMarkdown.contains("Export unpaid invoices"), onboard.handoffMarkdown.contains("Open the invoice list"),
+            !onboard.handoffMarkdown.contains("Unfinished"), !onboard.handoffMarkdown.contains("checkout-web"),
+            await onboard.flushAnswers(), await onboard.session(generation: onboard.sessionGeneration) == nil,
+            !(await onboard.commit()) else { return false }
+        await onboard.discard()
+        return !onboard.isOpen && !onboard.isLocalCopy
+    }
+
+    /// Exercise the app state machine as well as the pictures. No real device,
+    /// file-backed journal, permission prompt or system clipboard is involved.
+    private static func rehearseReview(model: AppModel) async -> Bool {
+        let onboard = model.onboard
+        guard model.isSynthetic, let link = onboard.draft, let url = URL(string: link.string),
+            let step = onboard.review?.steps.first, let sequence = step.afterFrame,
+            let before = step.beforeFrame, before != sequence,
+            onboard.explain(step, text: "Keep both payment forms", section: .doneWhen),
+            let sentence = onboard.brief.sentences.first(where: { $0.text == "Keep both payment forms" }) else { return false }
+        onboard.edit(sentence.id, text: "Show Apple Pay first")
+        onboard.edit(sentence.id, text: "Show Apple Pay before card entry")
+        guard await onboard.flushAnswers(), let edited = try? await onboard.client.review(),
+            edited.turns.count == 1, edited.turns.first?.answer?.frameSeq == sequence,
+            edited.turns.first?.text == "Show Apple Pay before card entry" else { return false }
+        await onboard.editRetainedFrame(before, keep: true)?.value
+        model.closeOnboard()
+        await model.openFatfishURL(url)
+        guard onboard.draft == link, onboard.pinnedReviewFrames.contains(before), onboard.flow.capture == .stopped,
+            onboard.screen == nil, onboard.recorder == nil, onboard.monitor == nil, !onboard.isMicOn, onboard.shareTarget == nil,
+            let restored = onboard.brief.sentences.first, restored.section == .doneWhen,
+            restored.text == "Show Apple Pay before card entry" else { return false }
+        await onboard.editRetainedFrame(sequence, keep: false)?.value
+        guard onboard.review?.timestamp(for: sequence) == nil, onboard.review?.steps.count == 1,
+            let binding = onboard.answerBindings[restored.id], binding.frameSeq == nil else { return false }
+        onboard.redact(restored.id)
+        guard await onboard.flushAnswers(), let cleaned = try? await onboard.client.review(),
+            cleaned.turns.isEmpty, !onboard.handoffMarkdown.contains("Apple Pay before card entry") else { return false }
+        return onboard.submit("Make the wallet easy to find")
     }
 }
 

@@ -333,6 +333,14 @@ private struct GlassSurface<S: InsettableShape>: ViewModifier {
 }
 
 extension View {
+    /// A hairline on the image itself, so a white screenshot remains legible on a white page.
+    func pictureRim(in shape: some InsettableShape, color: Color, contrast: ColorSchemeContrast) -> some View {
+        overlay {
+            shape.strokeBorder(color, lineWidth: Metric.hairline(contrast: contrast))
+                .allowsHitTesting(false)
+        }
+    }
+
     /// Liquid Glass, or a solid surface with a clear edge when the person reduced transparency or
     /// raised contrast.
     func glassSurface(

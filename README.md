@@ -63,6 +63,18 @@ npx skills add kristianernst/fatfish --skill fatfish
 npx skills add kristianernst/fatfish --skill onboard
 ```
 
+### Show an agent how a task works
+
+Start `/onboard` from your agent or choose **Explain a task** in the Mac app (⌃⌥⌘O). Both open a local draft with recording off. Type an answer and choose **Review answers** for a text-only interview. To demonstrate, share one window or choose apps in the system picker. Narration is optional.
+
+Use the floating blue orb to add a note, pause, or choose **Done**. A soft blue glow marks active capture and fades during privacy holds. If you lock your Mac, switch users or put the display to sleep, choose **Resume** when you're ready to continue. If macOS ends the share, Fatfish opens the review instead.
+
+Step through the before and after pictures, inspect the click location, and compare what changed with what you said. Choose **Clarify this step** to explain why it matters or what should happen. A question can point to a specific picture. Notes written in the orb stay separate from interview answers. Removing a picture keeps your words. You can edit or leave out an answer separately.
+
+Choose **Copy link** in the window or right-click the floating orb and choose **Copy Link**. A local agent can ask questions while you work. Once you stop, it can read `fatfish onboard review "fatfish://onboard/<slug>/<uuid>" --json` or MCP `get_item(link=...)`. The first read returns text. An agent can request a particular retained picture with `get_item(link=..., frame_seq=2, with_image=true)` for a reference like `[f-0002]`. Reopen a stopped link on this Mac to review it with capture off.
+
+**Save brief…** prepares a command for Terminal. Check the brief and the number of pictures before confirming. Fatfish saves the approved brief, selected pictures with their screen text, and references to those pictures. The raw transcript and draft scene notes stay out of the journal. If the brief changes, review it again. Draft links expire when the temporary recording is removed. If that happens while the window is open, you can still copy your local text.
+
 See [plugins/fatfish/skills/fatfish/SKILL.md](plugins/fatfish/skills/fatfish/SKILL.md) and [plugins/fatfish/skills/onboard/SKILL.md](plugins/fatfish/skills/onboard/SKILL.md). Agents never run `init` or toggle sources on their own.
 
 ## Sources

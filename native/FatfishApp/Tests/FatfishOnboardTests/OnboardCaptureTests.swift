@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import CoreMedia
+import FatfishAppKit
 import FatfishCore
 import Foundation
 import ImageIO
@@ -109,6 +110,9 @@ private enum Sources {
     @Test func theMonitorNeverAsksAccessibilityForAValue() {
         let monitor = Sources.file("Sources/FatfishOnboard/OnboardInteractionMonitor.swift")
         #expect(!monitor.contains("kAXValueAttribute") && !monitor.contains("kAXSelectedTextAttribute"))
+        let hit = Sources.file("Sources/FatfishOnboard/OnboardControlScope.swift")
+        #expect(!hit.contains("kAXValueAttribute") && !hit.contains("kAXSelectedTextAttribute"))
+        #expect(!hit.contains("AXUIElementCreateSystemWide") && !hit.contains("kAXDescriptionAttribute"))
     }
 }
 
@@ -215,6 +219,13 @@ private enum Sources {
         let monitor = Sources.file("Sources/FatfishOnboard/OnboardInteractionMonitor.swift")
         #expect(monitor.contains("AXManualAccessibility"))
         #expect(monitor.contains("checkWindowsAttribute(nil"))
+        #expect(monitor.contains("kAXWindowCreatedNotification"))
+        #expect(monitor.contains("kAXSheetCreatedNotification"))
+        #expect(monitor.contains("kAXWindowDeminiaturizedNotification"))
+        #expect(monitor.contains(".commonModes"))
+
+        #expect(Self.source.contains("status == .stopped"))
+        #expect(Self.source.contains("captureStillFrameNow"))
     }
 
     @Test func browserWindowTitleChecksFailClosedOnMissingBlankPrivateAndAuthTitles() {
@@ -294,10 +305,18 @@ private enum Sources {
 
     /// Pixels and nothing else: no text, no time, no camera or location data.
     @Test func thePNGCarriesNoMetadata() throws {
-        let chunks = Self.chunks(try #require(OnboardFrameEncoder.png(Self.image(640, 400))).data)
+        let img = Self.image(640, 400)
+        let chunks = Self.chunks(try #require(OnboardFrameEncoder.png(img)).data)
         #expect(chunks.first == "IHDR" && chunks.last == "IEND" && chunks.contains("IDAT"))
         for chunk in ["tEXt", "zTXt", "iTXt", "tIME", "eXIf", "iCCP"] { #expect(!chunks.contains(chunk), "\(chunk) is metadata") }
         #expect(Set(chunks).isSubset(of: ["IHDR", "PLTE", "tRNS", "IDAT", "IEND"]))
+
+        let bitmap = try #require(RedactedBitmap(img))
+        defer { bitmap.scrub() }
+        let fromBitmap = try #require(OnboardFrameEncoder.png(bitmap))
+        #expect(fromBitmap.width == 640 && fromBitmap.height == 400)
+        let bitmapChunks = Self.chunks(fromBitmap.data)
+        #expect(Set(bitmapChunks).isSubset(of: ["IHDR", "PLTE", "tRNS", "IDAT", "IEND"]))
     }
 
     @Test func strippingKeepsThePixelsAndDropsTheRest() throws {

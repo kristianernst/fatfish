@@ -1,7 +1,6 @@
 import Foundation
 
-/// Where an `/onboard` capture stands. The screen's edge glows on `isCaptureActive` and nothing
-/// else; `phase` is only what the orb shows.
+/// Where an `/onboard` capture stands. The app also checks privacy holds before lighting the edge.
 public struct OnboardFlow: Hashable, Sendable {
     public enum Capture: Hashable, Sendable {
         /// Nothing is shared yet: the default until the person says go.
@@ -62,11 +61,48 @@ public struct OnboardPrompt: Identifiable, Hashable, Sendable {
     /// Where the answer goes in the brief.
     public let section: TaskBrief.Section
     public let text: String
+    public let turnSeq: Int64?
+    public let frameSeq: Int64?
 
-    public init(id: String, section: TaskBrief.Section, text: String) {
+    public init(id: String, section: TaskBrief.Section, text: String, turnSeq: Int64? = nil, frameSeq: Int64? = nil) {
         self.id = id
         self.section = section
         self.text = text
+        self.turnSeq = turnSeq
+        self.frameSeq = frameSeq
+    }
+
+    public init?(from turn: OnboardPoll.Turn) {
+        guard turn.role == "agent", turn.seq > 0 else { return nil }
+        self.init(id: "turn-\(turn.seq)", section: turn.question?.briefSection ?? .openQuestions,
+            text: turn.text, turnSeq: turn.seq, frameSeq: turn.question?.frameSeq)
+    }
+
+    /// Ask about the picture in view without turning captured text into a
+    /// question, implying that a click succeeded, or replacing an agent turn.
+    public func about(_ step: WalkthroughReview.Step) -> Self {
+        guard turnSeq == nil, frameSeq == nil, let frame = step.reference else { return self }
+        let question: String
+        switch section {
+        case .why where step.kind == "click":
+            question = "Why is this click part of the task?"
+        case .doneWhen where step.kind == "click":
+            question = step.visibleStatus == "unchanged"
+                ? "What did you expect to change after this click?"
+                : "What should happen after this click?"
+        case .doneWhen where step.visibleStatus == "diff" || step.visibleStatus == "cleared":
+            question = "What should the agent check on this screen?"
+        default: return self
+        }
+        return Self(id: id, section: section, text: question, frameSeq: frame)
+    }
+
+    /// Only a direct reply settles a structured question. Older free-form
+    /// interviews have no reply IDs, so use their last human turn as a cutoff.
+    public static func unanswered(in turns: [OnboardPoll.Turn]) -> [Self] {
+        let replied = Set(turns.compactMap { $0.role == "human" ? $0.answer?.replyTo : nil })
+        let legacy = turns.last { $0.role == "human" && $0.answer == nil }?.seq ?? 0
+        return turns.filter { ($0.question != nil || $0.seq > legacy) && !replied.contains($0.seq) }.compactMap(Self.init(from:))
     }
 
     /// What `/onboard` asks when no agent is asking: one per section of the brief.
@@ -94,6 +130,8 @@ public enum OnboardNotice: Hashable, Sendable {
     /// Accessibility is off: nothing on screen is shared, since a password field could not be seen coming.
     case accessibilityMissing
     case secretDetected
+    /// A temporary hold on an existing share, distinct from rejecting an answer.
+    case privacyHold
     case notShareable(app: String)
     case paused
     /// The person asked to quit with a draft that was never committed.
@@ -109,6 +147,7 @@ public enum OnboardNotice: Hashable, Sendable {
         case .screenRecordingMissing: "Sharing clicks, not pixels"
         case .accessibilityMissing: "Allow Accessibility to share a window"
         case .secretDetected: CaptureOutcome.looksLikeSecret.sentence
+        case .privacyHold: "Capture paused for privacy"
         case .notShareable: "Not shareable"
         case .paused: "Paused"
         case .draftLostOnQuit: "Quitting drops this draft"
@@ -122,10 +161,11 @@ public enum OnboardNotice: Hashable, Sendable {
         case .textOnly: "The microphone is off for fatfish. Type what you would have said."
         case .screenRecordingMissing: "Screen Recording is off, so fatfish follows what you click and focus without pictures."
         case .accessibilityMissing: "fatfish uses it to look away when a password field has the focus. Until then you can talk or type."
-        case .secretDetected: "Nothing from that moment was kept."
-        case .notShareable(let app): "fatfish never captures \(app)."
+        case .secretDetected: "That content was left out of the brief."
+        case .privacyHold: "Capture resumes automatically when the privacy check passes."
+        case .notShareable(let app): "This window in \(app) can’t be shared."
         case .paused: "Nothing is captured until you resume."
-        case .draftLostOnQuit: "It has not been committed. Commit it, or quit and lose it."
+        case .draftLostOnQuit: "Save the brief first or quit and lose the draft in this window."
         case .terminalNeeded(let command): command
         case .failed: nil
         }
@@ -182,8 +222,7 @@ public enum ShareGate: Hashable, Sendable {
     public var notice: OnboardNotice? {
         switch self {
         case .open: nil
-        case .blocked(.secureField, _): .secretDetected
-        case .blocked(_, let app): .notShareable(app: app)
+        case .blocked: .privacyHold
         }
     }
 }

@@ -241,6 +241,7 @@ pub(super) fn start(
             "v": 1,
             "ok": true,
             "session_uuid": uuid,
+            "app_link": format!("fatfish://onboard/{slug}/{uuid}"),
             "slug": slug,
             "mode": mode,
             "status": "waiting_for_person",
@@ -256,6 +257,45 @@ pub(super) fn start(
     Ok(0)
 }
 
+pub(super) fn attach(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
+    let slug = require_slug(args)?;
+    if args.one("--session-id").is_none() {
+        return Err(CmdFail::usage("attach requires --session-id"));
+    }
+    let store = super::open_store(args, root, key, slug, true)?;
+    let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
+    if meta.status != "waiting_for_person" {
+        return Err(CmdFail::rejected(
+            "not_waiting",
+            "This walkthrough is no longer waiting",
+        ));
+    }
+    let guess: serde_json::Value = serde_json::from_str(&meta.initial_guess_json)
+        .map_err(|_| CmdFail::blocked("internal", "Invalid task context"))?;
+    emit_json(
+        &json!({"v":1, "ok":true, "slug":slug, "session_uuid":meta.session_uuid,
+        "status":meta.status, "mode":meta.mode, "initial_guess":guess}),
+    )?;
+    Ok(0)
+}
+
+#[cfg(target_os = "macos")]
+fn approve_walkthrough(slug: &str) -> bool {
+    unsafe extern "C" {
+        fn fatfish_allow_walkthrough(slug: *const std::ffi::c_char) -> i32;
+    }
+    let Ok(name) = std::ffi::CString::new(slug) else {
+        return false;
+    };
+    // SAFETY: name is a valid NUL-terminated string for this synchronous call.
+    unsafe { fatfish_allow_walkthrough(name.as_ptr()) == 1 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn approve_walkthrough(_: &str) -> bool {
+    false
+}
+
 pub(super) fn record(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
     let holdback_ms = match args.one("--holdback-ms") {
@@ -266,9 +306,62 @@ pub(super) fn record(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, 
             .ok_or_else(|| CmdFail::usage("--holdback-ms must be an integer >= 0"))?,
         None => DEFAULT_HOLDBACK_MS,
     };
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
-    let mut recorder = PipeRecorder::new(&store, holdback_ms).with_session_root(root.to_path_buf());
+    let store = super::open_store(args, root, key, slug, false)?;
+    let mut recorder = PipeRecorder::new(&store, holdback_ms);
+    if args.has("--desktop") {
+        // Only this pipe receives the grant. No reusable global capture session is created.
+        if args.one("--session-id").is_none() || !args.json || args.has("--holdback-ms") {
+            return Err(CmdFail::usage(
+                "Desktop recording requires --session-id and --json",
+            ));
+        }
+        if store
+            .meta()
+            .map_err(|e| CmdFail::blocked("internal", e))?
+            .status
+            != "waiting_for_person"
+        {
+            return Err(CmdFail::rejected(
+                "not_waiting",
+                "This walkthrough has already started or ended",
+            ));
+        }
+        let status = status_session(root, None).map_err(|e| CmdFail::blocked("internal", e))?;
+        let remaining = if status.active {
+            if status.paused {
+                return Err(CmdFail::rejected("session_not_active", "Capture is paused"));
+            }
+            recorder = recorder.with_session_root(root.to_path_buf());
+            status.remaining_secs
+        } else {
+            if !approve_walkthrough(slug) {
+                return Err(CmdFail::rejected(
+                    "confirmation_declined",
+                    "Walkthrough cancelled",
+                ));
+            }
+            // Do not ignore a newly imposed allow-list or pause while the dialog was up.
+            if status_session(root, None)
+                .map_err(|e| CmdFail::blocked("internal", e))?
+                .active
+            {
+                return Err(CmdFail::rejected(
+                    "session_changed",
+                    "Capture settings changed. Share again.",
+                ));
+            }
+            DEFAULT_SESSION_DURATION_SECS
+        };
+        let terminal_session = recorder.begin_desktop(remaining).map_err(CmdFail::store)?;
+        if let Err(e) = emit_json(
+            &json!({"v":1,"ok":true,"session_uuid":store.session_uuid(),"remaining_secs":remaining,"terminal_session":terminal_session}),
+        ) {
+            let _ = store.set_stopped(now_wall_ms());
+            return Err(e);
+        }
+    } else {
+        recorder = recorder.with_session_root(root.to_path_buf());
+    }
     let stats = recorder
         .run_stream(BufReader::new(io::stdin().lock()))
         .map_err(|e| {
@@ -278,7 +371,7 @@ pub(super) fn record(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, 
                     "No active bounded capture session. Start one in a human TTY with `fatfish session start`.",
                 )
             } else {
-                CmdFail::blocked("internal", e)
+                CmdFail::store(e)
             }
         })?;
     if args.json {

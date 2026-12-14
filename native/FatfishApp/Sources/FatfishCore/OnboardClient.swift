@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Outcome of sending one line to `fatfish onboard record`.
@@ -31,9 +32,88 @@ public enum OnboardMode: String, Hashable, Sendable {
 /// as `OnboardNotice.terminalNeeded`.
 public actor OnboardClient {
     private let backend: any FatfishBackend
+    private let draft: OnboardLink?
 
-    public init(backend: any FatfishBackend) {
+    public init(backend: any FatfishBackend, draft: OnboardLink? = nil) {
         self.backend = backend
+        self.draft = draft
+    }
+
+    public nonisolated func bound(to draft: OnboardLink) -> OnboardClient {
+        OnboardClient(backend: backend, draft: draft)
+    }
+
+    public func attach() async throws(FatfishError) -> OnboardStart {
+        guard let draft else { throw .usage }
+        let start: OnboardStart = try await run(["onboard", "attach", "--slug", draft.slug], slug: draft.slug)
+        guard start.slug == draft.slug, start.sessionUuid == draft.sessionID else { throw .unreadable }
+        return start
+    }
+
+    public func review() async throws(FatfishError) -> WalkthroughReview {
+        guard let draft else { throw .usage }
+        let result: WalkthroughReview = try await run(["onboard", "review", "--slug", draft.slug], slug: draft.slug)
+        guard result.sessionUuid == draft.sessionID, result.slug == draft.slug,
+            result.status == "stopped" || result.status == "ready_for_confirm" else { throw .unreadable }
+        return result
+    }
+
+    public func endInterview() async throws(FatfishError) {
+        struct Reply: Decodable {
+            let slug: String
+            let status: String
+        }
+        guard let draft else { throw .usage }
+        let reply: Reply = try await run(["onboard", "stop", "--slug", draft.slug, "--if-waiting"], slug: draft.slug)
+        guard reply.slug == draft.slug, reply.status == "stopped" else { throw .unreadable }
+    }
+
+    /// Fetch pixels only for a retained, selected frame. Never export to disk or
+    /// mark a picture as an agent citation merely because the user viewed it.
+    public func preview(_ seq: Int64, at timestamp: Int64) async throws(FatfishError) -> Data {
+        struct Reply: Decodable {
+            let sessionUuid: String
+            let seq: Int64
+            let tsMs: Int64
+            let png: Data
+        }
+        guard let draft, seq > 0 else { throw .usage }
+        let result: Reply = try await run(["onboard", "preview", "--slug", draft.slug, "--frame", String(seq)], slug: draft.slug)
+        guard result.sessionUuid == draft.sessionID, result.seq == seq, result.tsMs == timestamp,
+            result.png.count <= 4 * 1024 * 1024,
+            result.png.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) else { throw .unreadable }
+        return result.png
+    }
+
+    /// Keep a person's answer in sync with what an agent reads from the link.
+    /// Passing nil redacts the prior turn. Freeform text only travels on stdin.
+    public func saveAnswer(_ answer: OnboardAnswer, text: String?) async throws(FatfishError) {
+        struct Reply: Decodable {
+            let sessionUuid: String
+            let answerId: UUID
+            let seq: Int64?
+        }
+        guard let draft else { throw .usage }
+        var args = ["onboard", "answer", "--slug", draft.slug, "--answer-id", answer.id.uuidString.lowercased()]
+        var input: Data?
+        if let text {
+            guard let clean = OnboardWireMessage.clean(text), clean.utf8.count <= TaskBrief.maxBriefBytes,
+                answer.briefSection != nil else { throw .usage }
+            args += ["--section", answer.section, "--stdin"]
+            if let seq = answer.frameSeq { args += ["--frame", String(seq)] }
+            if let seq = answer.replyTo { args += ["--reply-to", String(seq)] }
+            input = Data(clean.utf8)
+        } else {
+            args += ["--remove"]
+        }
+        let result: Reply = try await run(args, slug: draft.slug, stdin: input)
+        guard result.sessionUuid == draft.sessionID, result.answerId == answer.id,
+            (text == nil) == (result.seq == nil) else { throw .unreadable }
+    }
+
+    public func updateFrame(_ seq: Int64, keep: Bool) async throws(FatfishError) {
+        guard let draft else { throw .usage }
+        let _: OnboardBriefSaved = try await run(["onboard", keep ? "pin" : "omit", "--slug", draft.slug, "--frame", String(seq)], slug: draft.slug)
     }
 
     public func start(mode: OnboardMode = .walkthrough) async throws(FatfishError) -> OnboardStart {
@@ -45,7 +125,8 @@ public actor OnboardClient {
     }
 
     public func poll(slug: String, after cursor: Int64 = 0) async throws(FatfishError) -> OnboardPoll {
-        try await run(["onboard", "poll", "--slug", slug, "--after-seq", "\(cursor)"], slug: slug)
+        let options = draft == nil ? [] : ["--turns-only"]
+        return try await run(["onboard", "poll", "--slug", slug, "--after-seq", "\(cursor)"] + options, slug: slug)
     }
 
     /// What the person typed, as their turn. Travels on stdin so freeform text and accidental
@@ -60,8 +141,17 @@ public actor OnboardClient {
         try await run(["onboard", "brief", "--slug", slug, "--stdin"], slug: slug, stdin: Data(String(decoding: markdown.utf8, as: UTF8.self).utf8))
     }
 
-    public func confirm(slug: String) async throws(FatfishError) -> OnboardConfirm {
-        try await run(["onboard", "confirm", "--slug", slug], slug: slug)
+    /// The CLI stores the trimmed UTF-8 bytes. Bind the terminal command to
+    /// those exact bytes even when another agent is editing this same draft.
+    public nonisolated static func briefDigest(_ markdown: String) -> String {
+        let canonical = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        return SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func confirm(slug: String, reviewing markdown: String? = nil) async throws(FatfishError) -> OnboardConfirm {
+        var command = ["onboard", "confirm", "--slug", slug]
+        if let markdown { command += ["--expect-sha256", Self.briefDigest(markdown)] }
+        return try await run(command, slug: slug)
     }
 
     public func discard(slug: String) async throws(FatfishError) -> OnboardDiscard {
@@ -77,6 +167,11 @@ public actor OnboardClient {
 
     private func run<R: Decodable>(_ arguments: [String], slug: String? = nil, stdin: Data? = nil) async throws(FatfishError) -> R {
         if let slug, !Self.isValidSlug(slug) { throw .usage }
-        return try RPCCodec.result(R.self, stdout: try await backend.run(arguments + ["--json"], stdin: stdin))
+        var command = arguments
+        if let draft, let slug {
+            guard slug == draft.slug else { throw .usage }
+            command += ["--session-id", draft.sessionID]
+        }
+        return try RPCCodec.result(R.self, stdout: try await backend.run(command + ["--json"], stdin: stdin))
     }
 }

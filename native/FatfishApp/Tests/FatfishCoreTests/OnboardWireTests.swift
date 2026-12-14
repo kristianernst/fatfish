@@ -161,7 +161,16 @@ private let png = SyntheticOnboardData.pixel
             {"v":1,"ok":true,"session_uuid":"u","slug":"s","status":"active","cursor":9,"frames":[{"seq":3,"ts_ms":1000,"trigger":"click","app":"Cursor","bundle":"","window_title":"good.rs","url":"","cursor_x":null,"cursor_y":null,"dirty_rect_json":"{}","width":800,"height":600,"png_len":1234,"has_crop":false,"ax_diff":"","tainted":false,"user_pinned":true,"agent_cited":false,"deictic_score":0.25,"scene_id":null}],"events":[{"seq":4,"ts_ms":2200,"kind":"click","app":"Terminal","bundle":"","window_title":"","url":"","x":10,"y":10,"detail_json":"{}"}],"transcript_words":[{"seq":5,"start_ms":5100,"end_ms":5300,"word":"hello","confidence":0.92,"pass":2}],"turns":[{"seq":9,"ts_ms":7000,"role":"agent","text":"Keep the legacy path?"}]}
             """#)
         #expect(reply.cursor == 9)
+        #expect(!reply.shouldEndCapture(hasRecorder: true))
         #expect(reply.turns == [.init(seq: 9, role: "agent", text: "Keep the legacy path?")])
+    }
+
+    @Test func externalStopDrainsOnlyTheOwnerBeforeReview() throws {
+        let draining = try decode(OnboardPoll.self, #"{"ok":true,"status":"stopping","cursor":0,"turns":[]}"#)
+        #expect(draining.shouldEndCapture(hasRecorder: true))
+        #expect(!draining.shouldEndCapture(hasRecorder: false))
+        let ready = try decode(OnboardPoll.self, #"{"ok":true,"status":"stopped","cursor":0,"turns":[]}"#)
+        #expect(ready.shouldEndCapture(hasRecorder: false))
     }
 
     @Test func theOneLineReplies() throws {

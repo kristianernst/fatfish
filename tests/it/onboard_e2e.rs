@@ -1,6 +1,9 @@
 //! Full end-to-end synthetic `/onboard` and `session` CLI rehearsal.
 
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::process::{Child, ChildStdout, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::common::{TempHome, run_command, run_interactive_pty};
 use fatfish::onboard::{base64_encode, encode_stripped_png};
@@ -377,6 +380,15 @@ None remaining after walkthrough.
     assert_eq!(code, 0, "{err}");
     let fin: Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(fin["status"], "ready_for_confirm");
+    let expected = fin["brief_sha256"].as_str().unwrap();
+    assert_eq!(expected.len(), 64);
+    assert_eq!(br["brief_sha256"], expected);
+    assert!(
+        fin["confirm_command"]
+            .as_str()
+            .unwrap()
+            .contains(&session_uuid)
+    );
 
     let (code, out, _) = home.run(
         &["onboard", "confirm", "--slug", "auth-walkthrough", "--json"],
@@ -388,12 +400,50 @@ None remaining after walkthrough.
 
     // 6. Confirm via real interactive human PTY prompt -> atomic commit + immediate crypto-shred!
     let (code, out) = home.run_in_tty(
-        &["onboard", "confirm", "--slug", "auth-walkthrough", "--json"],
+        &[
+            "onboard",
+            "confirm",
+            "--slug",
+            "auth-walkthrough",
+            "--session-id",
+            &session_uuid,
+            "--expect-sha256",
+            expected,
+            "--json",
+        ],
         "yes\n",
     );
     assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("Eliminate flaky sleep in auth token refresh tests"),
+        "{out}"
+    );
+    assert!(!out.contains("Replace real clock sleep with ManualClock in refresh.rs."));
     let conf = last_json_line(&out);
     assert_eq!(conf["receipt"]["hot_shredded"], true);
+    let poll = |id| {
+        home.run(
+            &[
+                "onboard",
+                "poll",
+                "--turns-only",
+                "--session-id",
+                id,
+                "--slug",
+                "auth-walkthrough",
+                "--json",
+            ],
+            "",
+        )
+    };
+    assert_eq!(
+        last_json_line(&poll(&session_uuid).1)["status"],
+        "committed"
+    );
+    assert_eq!(
+        last_json_line(&poll("12345678-0000-4000-8000-000000000033").1)["code"],
+        "not_found"
+    );
     let brief_id = conf["receipt"]["brief_item_id"]
         .as_str()
         .unwrap()
@@ -757,6 +807,21 @@ None.
     assert_eq!(code, 0, "{err}");
     let fin: Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(fin["hold_24h"], true);
+    // A delayed second stop must not erase the proposal waiting for the person.
+    let stop = home.run(&["onboard", "stop", "--slug", "hold-test", "--json"], "");
+    assert_eq!(last_json_line(&stop.1)["status"], "ready_for_confirm");
+    let poll = home.run(
+        &[
+            "onboard",
+            "poll",
+            "--slug",
+            "hold-test",
+            "--turns-only",
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(last_json_line(&poll.1)["proposal"], brief_md.trim());
 
     let (code, out) = home.run_in_tty(
         &["onboard", "confirm", "--slug", "hold-test", "--json"],
@@ -983,4 +1048,721 @@ None.
             || ctx_out.contains("[note onboard:ocr-checkout]"),
         "compacted keyframe OCR must be discoverable via fatfish context: {ctx_out}"
     );
+}
+
+#[test]
+fn desktop_walkthrough_attaches_without_recording_and_reviews_retained_interactions() {
+    let home = CliHome::new("desktop");
+    assert_eq!(home.run(&["init", "--json"], "").0, 0);
+    let start = || {
+        let (code, out, err) = home.run(&["onboard", "start", "--slug", "demo", "--json"], "");
+        assert_eq!(code, 0, "{err}");
+        last_json_line(&out)
+    };
+    let first = start();
+    let id = first["session_uuid"].as_str().unwrap();
+    assert_eq!(first["app_link"], format!("fatfish://onboard/demo/{id}"));
+    let other = start();
+    assert_ne!(other["session_uuid"], id);
+    let run = |cmd, flags: &[&str], input| {
+        let mut args = vec![
+            "onboard",
+            cmd,
+            "--slug",
+            "demo",
+            "--session-id",
+            id,
+            "--json",
+        ];
+        args.extend_from_slice(flags);
+        home.run(&args, input)
+    };
+    let attached = last_json_line(&run("attach", &[], "").1);
+    assert_eq!(attached["session_uuid"], id);
+    assert_eq!(attached["initial_guess"], first["initial_guess"]);
+    assert_eq!(attached["status"], "waiting_for_person");
+    assert_eq!(
+        home.run(
+            &[
+                "onboard",
+                "attach",
+                "--slug",
+                "other",
+                "--session-id",
+                id,
+                "--json"
+            ],
+            ""
+        )
+        .0,
+        1
+    );
+    assert_eq!(
+        home.run(
+            &["onboard", "record", "--desktop", "--slug", "demo", "--json"],
+            ""
+        )
+        .0,
+        64
+    );
+    assert_eq!(run("review", &[], "").0, 1);
+    assert_eq!(
+        last_json_line(&run("preview", &["--frame", "1"], "").1)["code"],
+        "review_unavailable"
+    );
+    assert_eq!(
+        run(
+            "say",
+            &["--role", "agent", "--stdin"],
+            "What should change?"
+        )
+        .0,
+        0
+    );
+    let poll = last_json_line(&run("poll", &["--turns-only"], "").1);
+    assert_eq!(poll["turns"][0]["text"], "What should change?");
+    assert!(poll.get("frames").is_none());
+    assert_eq!(poll["status"], "waiting_for_person");
+    assert_eq!(
+        run("record", &[], "").0,
+        1,
+        "opening a draft must not grant capture"
+    );
+    // Run the desktop handshake within an existing synthetic bounded session. No GUI prompts.
+    let (code, out) = home.run_in_tty(
+        &[
+            "session",
+            "start",
+            "--duration",
+            "10m",
+            "--allow-apps",
+            "Design",
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{out}");
+    let stream = [
+        json!({"type":"frame","ts_ms":1000,"trigger":"visual","app":"Design","window_title":"Checkout","png_b64":synthetic_png_b64(1),"force_keep":true,"ocr_text":"Customer checkout\nPay by card"}),
+        json!({"type":"event","ts_ms":1900,"kind":"click","app":"Design","window_title":"Checkout","x":25,"y":30,
+            "detail":{"role":"AXButton","title":"Continue to payment"}}),
+        json!({"type":"frame","ts_ms":2100,"trigger":"click","app":"Design","window_title":"Checkout","png_b64":synthetic_png_b64(2),"force_keep":true,"ocr_text":"Customer checkout\nExpress wallet available"}),
+        json!({"type":"transcript_word","start_ms":2050,"end_ms":2400,"word":"here"}),
+        json!({"type":"event","ts_ms":2500,"kind":"click","app":"Unshared"}),
+        json!({"type":"frame","ts_ms":12000,"trigger":"click","app":"Design","png_b64":synthetic_png_b64(4),"force_keep":true,"ocr_text":"Remove this moment"}),
+        json!({"type":"taint","ts_ms":12000,"window_ms":500,"reason":"secure_field"}),
+        json!({"type":"stop","ts_ms":13000}),
+    ].into_iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
+    let (code, out, err) = run("record", &["--desktop"], &stream);
+    assert_eq!(code, 0, "{out} {err}");
+    let ack: Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+    assert_eq!(ack["session_uuid"], id);
+    assert!(ack["remaining_secs"].as_u64().unwrap() <= 600);
+    assert_eq!(last_json_line(&out)["stats"]["paused_drops"], 1);
+    assert_eq!(run("record", &["--desktop"], "").0, 1);
+    assert_eq!(run("attach", &[], "").0, 1);
+    let (code, out, err) = run("review", &[], "");
+    assert_eq!(code, 0, "{err}");
+    let review = last_json_line(&out);
+    let step = &review["steps"][0];
+    assert_eq!(
+        step["observation"], "Clicked button “Continue to payment” in Design — Checkout",
+        "{out}"
+    );
+    assert_eq!(step["visible"], "Express wallet available", "{out}");
+    assert_eq!(step["spoken"], "here");
+    assert!(step["before_frame"].is_number() && step["after_frame"].is_number());
+    assert_eq!(
+        step["click_point"],
+        json!({
+            "frame_seq": step["before_frame"], "x":25, "y":30, "width":96, "height":64
+        })
+    );
+    assert!(!out.contains("Unshared") && !out.contains("Remove this moment"));
+    let link = first["app_link"].as_str().unwrap();
+    let from_link = home.run(&["onboard", "review", link, "--json"], "");
+    assert_eq!(last_json_line(&from_link.1), review);
+    let note = ["--scene", "1", "--stdin"];
+    assert_eq!(run("note", &note, "Compare checkout methods.\n").0, 0);
+    assert_eq!(
+        last_json_line(&run("notes", &["--scene", "1"], "").1)["notes"][0]["text"],
+        "Compare checkout methods."
+    );
+    assert_eq!(
+        run("note", &["--scene", "1", "--stdin", "extra"], "ambiguous").0,
+        64
+    );
+    let seq = step["after_frame"].to_string();
+    let preview = last_json_line(&run("preview", &["--frame", &seq], "").1);
+    assert_eq!(preview["session_uuid"], id);
+    assert_eq!(preview["seq"], step["after_frame"]);
+    assert_eq!(preview["ts_ms"], 2100);
+    assert_eq!(preview["png"], synthetic_png_b64(2));
+    assert!(preview.get("path").is_none());
+    assert!(
+        last_json_line(&run("frames", &[], "").1)["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|frame| frame["agent_cited"] == false && frame["user_pinned"] == false)
+    );
+    assert_eq!(run("preview", &["--frame", &seq, "--export"], "").0, 64);
+    assert_eq!(run("pin", &["--frame", &seq], "").0, 0);
+    assert_eq!(
+        last_json_line(&run("review", &[], "").1)["pinned_frames"],
+        json!([step["after_frame"]])
+    );
+
+    // A correction must replace the answer in both the live interview and a
+    // fresh link read, without converting observations into confirmed intent.
+    assert_eq!(review["summary"]["retained_frames"], 2);
+    assert_eq!(review["summary"]["frames_with_ocr"], 2);
+    let question = run(
+        "say",
+        &[
+            "--role",
+            "agent",
+            "--section",
+            "done_when",
+            "--frame",
+            &seq,
+            "--stdin",
+        ],
+        "Which option should come first?",
+    );
+    assert_eq!(question.0, 0, "{question:?}");
+    let question_seq = last_json_line(&question.1)["seq"].to_string();
+    let answer = "12345678-4321-4000-8000-012345678901";
+    let flags = [
+        "--answer-id",
+        answer,
+        "--section",
+        "done_when",
+        "--frame",
+        &seq,
+        "--reply-to",
+        &question_seq,
+        "--stdin",
+    ];
+    let first_answer = run("answer", &flags, "Keep the old layout");
+    assert_eq!(first_answer.0, 0, "{first_answer:?}");
+    let after = last_json_line(&first_answer.1)["seq"].to_string();
+    assert_eq!(run("answer", &flags, "Show wallets first").0, 0);
+    let changes = last_json_line(&run("poll", &["--turns-only", "--after-seq", &after], "").1);
+    assert_eq!(changes["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(changes["turns"][0]["answer"]["id"], answer);
+    assert_eq!(changes["turns"][0]["answer"]["section"], "done_when");
+    assert_eq!(
+        changes["turns"][0]["answer"]["frame_seq"],
+        step["after_frame"]
+    );
+    assert_eq!(changes["turns"][0]["text"], "Show wallets first");
+    assert_eq!(
+        changes["turns"][0]["answer"]["reply_to"].to_string(),
+        question_seq
+    );
+    let queued = last_json_line(&run("poll", &["--turns-only"], "").1);
+    assert_eq!(
+        queued["turns"][1]["question"]["frame_seq"],
+        step["after_frame"]
+    );
+    assert_eq!(queued["turns"][1]["question"]["section"], "done_when");
+    assert_eq!(
+        run(
+            "answer",
+            &[
+                "--answer-id",
+                answer,
+                "--section",
+                "goal",
+                "--reply-to",
+                "9999",
+                "--stdin"
+            ],
+            "Invalid reply"
+        )
+        .0,
+        1
+    );
+    let plain = home.run_in_tty(&["onboard", "review", link], "");
+    assert_eq!(plain.0, 0, "{plain:?}");
+    assert!(
+        plain.1.contains("Expected result") && plain.1.contains("Show wallets first"),
+        "{plain:?}"
+    );
+    assert!(!plain.1.contains("Keep the old layout"));
+    assert_ne!(
+        home.run(
+            &[
+                "onboard",
+                "review",
+                &format!("{link}?action=record"),
+                "--json"
+            ],
+            ""
+        )
+        .0,
+        0
+    );
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":link}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_item","arguments":{"link":link}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":link.replace("/demo/","/wrong/")}}),
+    ].iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    let (code, out, err) = home.run(&["mcp"], &format!("{reqs}\n"));
+    assert_eq!(code, 0, "{err}");
+    let replies: Vec<Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 3);
+    for reply in &replies[..2] {
+        assert!(
+            reply.to_string().contains("Express wallet available"),
+            "{reply}"
+        );
+        let text = reply.to_string();
+        assert!(
+            text.contains("Expected result") && text.contains("Show wallets first"),
+            "{text}"
+        );
+        assert!(!text.contains("Remove this moment") && !text.contains("Keep the old layout"));
+    }
+    assert!(replies[2].get("error").is_some());
+    assert!(!out.contains("image/png"));
+    let image_request = |args: Value| {
+        let req = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_item","arguments":args}});
+        let (status, out, err) = home.run(&["mcp"], &format!("{req}\n"));
+        assert_eq!(status, 0, "{err}");
+        last_json_line(&out)["result"].clone()
+    };
+    let text_only = image_request(
+        json!({"link":link,"uri":null,"id":null,"ids":null,"frame_seq":null,"with_image":null}),
+    );
+    assert!(
+        text_only.to_string().contains("Continue to payment"),
+        "{text_only}"
+    );
+    let requested = json!({"link":link,"uri":null,"id":null,"ids":null,"frame_seq":step["after_frame"],"with_image":true});
+    for invalid in [
+        json!({"link":link,"frame_seq":step["after_frame"]}),
+        json!({"link":link,"with_image":true}),
+        json!({"link":link,"with_image":true,"frame_seq":0}),
+        json!({"link":link,"with_image":true,"frame_seq":3}),
+        json!({"link":link,"with_image":true,"frame_seq":1,"id":"another"}),
+        json!({"link":link.replace("/demo/","/wrong/"),"with_image":true,"frame_seq":1}),
+    ] {
+        let result = image_request(invalid);
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(!result.to_string().contains("image/png"));
+    }
+    let picture = image_request(requested.clone());
+    assert_eq!(picture["isError"], false);
+    assert_eq!(picture["content"][1]["type"], "image");
+    assert_eq!(picture["content"][1]["mimeType"], "image/png");
+    assert_eq!(picture["content"][1]["data"], preview["png"]);
+    assert!(
+        !home
+            .0
+            .join("fatfish-onboard")
+            .join("views")
+            .join(id)
+            .exists()
+    );
+    assert_eq!(
+        last_json_line(&run("frames", &[], "").1)["frames"][1]["agent_cited"],
+        false
+    );
+    assert_eq!(run("omit", &["--frame", &seq], "").0, 0);
+    assert_eq!(image_request(requested)["isError"], true);
+    let revised = run("review", &[], "");
+    assert_eq!(revised.0, 0);
+    assert!(!revised.1.contains("Express wallet available"));
+    let revised = last_json_line(&revised.1);
+    assert_eq!(
+        revised["steps"][0]["spoken"], "here",
+        "omitting an image must keep narration that overlaps it"
+    );
+    assert_eq!(revised["turns"][2]["text"], "Show wallets first");
+    assert!(revised["turns"][2]["answer"].get("frame_seq").is_none());
+    assert!(revised["turns"][1]["question"].get("frame_seq").is_none());
+    assert_eq!(revised["pinned_frames"], json!([]));
+    assert_eq!(
+        last_json_line(&run("preview", &["--frame", &seq], "").1)["code"],
+        "not_found"
+    );
+    assert_eq!(
+        last_json_line(&run("answer", &flags, "Must fail").1)["code"],
+        "frame_unavailable"
+    );
+    assert_eq!(run("answer", &["--answer-id", answer, "--remove"], "").0, 0);
+    let withdrawn = last_json_line(
+        &run(
+            "poll",
+            &[
+                "--turns-only",
+                "--after-seq",
+                &changes["cursor"].to_string(),
+            ],
+            "",
+        )
+        .1,
+    );
+    assert_eq!(withdrawn["turns"][0]["role"], "withdrawn");
+    assert_eq!(withdrawn["turns"][0]["text"], "");
+    assert_eq!(withdrawn["turns"][0]["answer"]["id"], answer);
+    let cleaned = run("review", &[], "");
+    assert!(!cleaned.1.contains("Show wallets first"));
+    assert_eq!(
+        last_json_line(&cleaned.1)["turns"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let mcp = home.run(&["mcp"], &format!("{reqs}\n"));
+    assert_eq!(mcp.0, 0);
+    assert!(!mcp.1.contains("Show wallets first") && !mcp.1.contains("Express wallet available"));
+    let other_id = other["session_uuid"].as_str().unwrap();
+    let other_poll = home.run(
+        &[
+            "onboard",
+            "poll",
+            "--slug",
+            "demo",
+            "--session-id",
+            other_id,
+            "--json",
+        ],
+        "",
+    );
+    let other_poll = last_json_line(&other_poll.1);
+    assert_eq!(other_poll["status"], "waiting_for_person");
+    assert!(other_poll["turns"].as_array().unwrap().is_empty());
+}
+
+fn checkout_command(home: &CliHome, id: &str, cmd: &str) -> Value {
+    let args = [
+        "onboard",
+        cmd,
+        "--slug",
+        "checkout",
+        "--session-id",
+        id,
+        "--json",
+    ];
+    last_json_line(&home.run(&args, "").1)
+}
+
+/// A real child in an isolated CLI home. Approve only the synthetic Design app
+/// via the existing PTY fixture so this never invokes the system prompt.
+fn open_desktop_pipe(home: &CliHome) -> (String, Child, BufReader<ChildStdout>) {
+    assert_eq!(home.run(&["init", "--json"], "").0, 0);
+    let (_, out, _) = home.run(&["onboard", "start", "--slug", "checkout", "--json"], "");
+    let start = last_json_line(&out);
+    let id = start["session_uuid"].as_str().unwrap();
+    let (code, out) = home.run_in_tty(
+        &[
+            "session",
+            "start",
+            "--duration",
+            "10m",
+            "--allow-apps",
+            "Design",
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{out}");
+
+    let mut child = home
+        .0
+        .command()
+        .arg("--home")
+        .arg(home.home_dir())
+        .args([
+            "onboard",
+            "record",
+            "--desktop",
+            "--slug",
+            "checkout",
+            "--session-id",
+            id,
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The Mac waits for the grant before it sends its first byte of media.
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut ack = String::new();
+        output.read_line(&mut ack).unwrap();
+        let _ = tx.send((ack, output));
+    });
+    let (ack, output) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(last_json_line(&ack)["session_uuid"], id);
+    (id.to_owned(), child, output)
+}
+
+#[test]
+fn desktop_review_waits_for_privacy_buffer_after_external_stop() {
+    let home = CliHome::new("desktop-drain");
+    let (id, mut child, mut output) = open_desktop_pipe(&home);
+    let run = |cmd| checkout_command(&home, &id, cmd);
+    let stop_typed = home.run(
+        &[
+            "onboard",
+            "stop",
+            "--slug",
+            "checkout",
+            "--session-id",
+            &id,
+            "--if-waiting",
+            "--json",
+        ],
+        "",
+    );
+    assert_eq!(last_json_line(&stop_typed.1)["code"], "not_waiting");
+    assert_eq!(run("poll")["status"], "active");
+    let mut input = child.stdin.take().unwrap();
+    for msg in [
+        json!({"type":"frame","ts_ms":1000,"app":"Design","png_b64":synthetic_png_b64(1),"force_keep":true,"ocr_text":"Payment options"}),
+        json!({"type":"event","ts_ms":1100,"kind":"click","app":"Design"}),
+        json!({"type":"frame","ts_ms":1200,"app":"Design","png_b64":synthetic_png_b64(2),"force_keep":true,"ocr_text":"Card selected"}),
+        json!({"type":"frame","ts_ms":1800,"app":"Design","png_b64":synthetic_png_b64(3),"force_keep":true,"ocr_text":"Remove this frame"}),
+        json!({"type":"pause"}),
+    ] {
+        writeln!(input, "{msg}").unwrap();
+    }
+    // The paused state proves the messages reached the holdback.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while run("poll")["status"] != "paused" {
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(run("record")["code"], "not_waiting");
+    for _ in 0..2 {
+        assert_eq!(run("stop")["status"], "stopping");
+    }
+    assert_eq!(run("poll")["status"], "stopping");
+    assert_eq!(run("review")["code"], "review_unavailable");
+    assert_eq!(run("finish")["code"], "not_stopped");
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":format!("fatfish://onboard/checkout/{id}")}});
+    let mcp = home.run(&["mcp"], &format!("{req}\n"));
+    assert!(last_json_line(&mcp.1).get("error").is_some(), "{mcp:?}");
+
+    // Late privacy signals still win. A queued resume and late click must lose.
+    for msg in [
+        json!({"type":"taint","ts_ms":1800,"window_ms":100,"reason":"secure_field"}),
+        json!({"type":"resume"}),
+        json!({"type":"event","ts_ms":2000,"kind":"click","app":"Design","window_title":"Too late"}),
+        json!({"type":"stop"}),
+    ] {
+        writeln!(input, "{msg}").unwrap();
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let result = last_json_line(&line);
+    assert_eq!(result["stats"]["paused_drops"], 2);
+    assert_eq!(result["stats"]["taint_events"], 1);
+    let review = run("review");
+    assert_eq!(review["ok"], true);
+    assert_eq!(review["steps"][0]["visible"], "Card selected");
+    assert_eq!(review["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(review["frame_refs"], json!([[1000, 1], [1200, 2]]));
+    assert_eq!(run("poll")["status"], "stopped");
+    assert_eq!(run("record")["code"], "not_waiting");
+}
+
+#[test]
+fn desktop_stop_recovers_after_a_recorder_crash() {
+    let home = CliHome::new("desktop-crash");
+    let (id, mut child, _output) = open_desktop_pipe(&home);
+    let run = |cmd| checkout_command(&home, &id, cmd);
+    assert_eq!(run("stop")["status"], "stopping");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(run("finish")["code"], "not_stopped");
+    assert_eq!(run("stop")["status"], "stopped");
+    assert_eq!(run("review")["ok"], true);
+    assert_eq!(run("record")["code"], "not_waiting");
+}
+
+#[test]
+fn written_interview_replaces_redacts_and_invalidates_the_old_proposal() {
+    let home = CliHome::new("answer-revisions");
+    assert_eq!(home.run(&["init", "--json"], "").0, 0);
+    let start = home.run(
+        &[
+            "onboard",
+            "start",
+            "--mode",
+            "interview",
+            "--slug",
+            "typed",
+            "--json",
+        ],
+        "",
+    );
+    let start = last_json_line(&start.1);
+    let id = start["session_uuid"].as_str().unwrap();
+    let run = |cmd, flags: &[&str], input| {
+        let mut args = vec![
+            "onboard",
+            cmd,
+            "--slug",
+            "typed",
+            "--session-id",
+            id,
+            "--json",
+        ];
+        args.extend_from_slice(flags);
+        home.run(&args, input)
+    };
+    let answer = "453b9b08-d706-4fea-925f-b320eb05a210";
+    let args = ["--answer-id", answer, "--section", "goal", "--stdin"];
+    for secret in [
+        "use ghp_ 0123456789abcdefABCDEF",
+        "key\nsk-ant-\napi03-1234567890abcdef",
+    ] {
+        for (command, flags) in [
+            ("answer", &args[..]),
+            ("say", &["--stdin"][..]),
+            ("note", &["--scene", "1", "--stdin"][..]),
+        ] {
+            let refused = run(command, flags, secret);
+            assert_eq!(
+                last_json_line(&refused.1)["code"],
+                "secret_detected",
+                "{refused:?}"
+            );
+        }
+    }
+    assert_eq!(
+        last_json_line(&run("poll", &["--turns-only"], "").1)["turns"],
+        json!([])
+    );
+    assert_eq!(
+        run(
+            "answer",
+            &["--answer-id", "bad", "--section", "goal", "--stdin"],
+            "A"
+        )
+        .0,
+        64
+    );
+    assert_eq!(
+        run(
+            "answer",
+            &["--answer-id", answer, "--section", "private", "--stdin"],
+            "B"
+        )
+        .0,
+        64
+    );
+    assert_eq!(
+        run(
+            "answer",
+            &["--answer-id", answer, "--section", "goal", "--text", "C"],
+            ""
+        )
+        .0,
+        64
+    );
+    assert_eq!(run("answer", &args, "Keep the old layout").0, 0);
+    let original = last_json_line(&run("poll", &[], "").1);
+    assert_eq!(original["turns"][0]["answer"]["id"], answer);
+    assert_eq!(original["status"], "waiting_for_person");
+    assert_eq!(run("stop", &["--if-waiting"], "").0, 0);
+    assert_eq!(run("stop", &["--if-waiting"], "").0, 1);
+    let draft = "## Goal\nKeep the old layout\n\n## Why\nContinuity\n\n## Decisions\nNone.\n\n## Do not touch\nBilling\n\n## Open questions\nNone.\n\n## Anchors\n- repo:checkout\n";
+    let oversized = format!(
+        "{draft}{}tail",
+        " ".repeat(fatfish::onboard::compact::MAX_BRIEF_BYTES)
+    );
+    assert_eq!(
+        last_json_line(&run("brief", &["--stdin"], &oversized).1)["code"],
+        "invalid_brief"
+    );
+    assert_eq!(run("brief", &["--stdin"], draft).0, 0);
+    let proposal = run("finish", &[], "");
+    assert_eq!(proposal.0, 0, "{proposal:?}");
+    let review = last_json_line(&run("review", &[], "").1);
+    assert_eq!(review["status"], "ready_for_confirm");
+    assert!(
+        review["proposal"]
+            .as_str()
+            .unwrap()
+            .contains("Keep the old layout")
+    );
+    assert_eq!(review["steps"], json!([]));
+    let replacement = draft.replace("Keep the old layout", "Preview this change first");
+    assert_eq!(run("brief", &["--stdin"], &replacement).0, 0);
+    let digest = last_json_line(&proposal.1)["brief_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (exit, terminal) = home.run_in_tty(
+        &[
+            "onboard",
+            "confirm",
+            "--slug",
+            "typed",
+            "--expect-sha256",
+            &digest,
+            "--json",
+        ],
+        "yes\n",
+    );
+    assert_eq!(exit, 1, "{terminal}");
+    assert_eq!(last_json_line(&terminal)["code"], "brief_changed");
+    assert!(!terminal.contains("Preview this change first"));
+    let stale = last_json_line(&run("poll", &["--turns-only"], "").1);
+    assert_eq!(stale["status"], "stopped");
+    assert!(stale["proposal"].is_null());
+    assert_eq!(run("brief", &["--stdin"], draft).0, 0);
+    assert_eq!(run("finish", &[], "").0, 0);
+    let refused = run("answer", &args, "sk-ant-api03-SECRETTOKEN1234567890abcdef");
+    assert_eq!(last_json_line(&refused.1)["code"], "secret_detected");
+    assert_eq!(last_json_line(&run("review", &[], "").1), review);
+    assert_eq!(run("answer", &args, "Use the compact layout").0, 0);
+    let delta = last_json_line(
+        &run(
+            "poll",
+            &["--after-seq", &original["cursor"].to_string()],
+            "",
+        )
+        .1,
+    );
+    assert_eq!(delta["turns"][0]["text"], "Use the compact layout");
+    let corrected = run("review", &[], "");
+    assert!(!corrected.1.contains("Keep the old layout"));
+    let corrected = last_json_line(&corrected.1);
+    assert_eq!(corrected["status"], "stopped");
+    assert!(corrected["proposal"].is_null());
+    assert_eq!(corrected["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(run("finish", &[], "").0, 1);
+    let remove = ["--answer-id", answer, "--remove"];
+    assert_eq!(run("answer", &remove, "").0, 0);
+    assert_eq!(run("answer", &remove, "").0, 0);
+    assert_eq!(
+        last_json_line(&run("review", &[], "").1)["turns"],
+        json!([])
+    );
+    for (command, flags) in [
+        ("say", ["--role", "human", "--stdin"]),
+        ("note", ["--scene", "1", "--stdin"]),
+    ] {
+        assert_eq!(run("brief", &["--stdin"], draft).0, 0);
+        assert_eq!(run("finish", &[], "").0, 0);
+        assert_eq!(run(command, &flags, "One more correction").0, 0);
+        let poll = last_json_line(&run("poll", &["--turns-only"], "").1);
+        assert_eq!(poll["status"], "stopped");
+        assert!(poll["proposal"].is_null());
+        assert_ne!(run("finish", &[], "").0, 0);
+    }
 }

@@ -345,7 +345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         orb?.orderFrontRegardless()
     }
 
-    /// The orb and the edge glow are on the desktop from the first share until capture stops.
+    /// Keep the orb available while paused. The edge only glows during capture.
     private func followOnboard() {
         guard model.onboard.flow.showsHUD, let screen = targetScreen() else { return hideOrb() }
         if screenObserver == nil {
@@ -355,7 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated { self?.repositionOnboardPanels() }
             }
         }
-        if model.onboard.flow.isCaptureActive {
+        if model.onboard.showsCaptureGlow {
             edgeGlowTeardownTask?.cancel()
             edgeGlowTeardownTask = nil
             if edgeGlow == nil {
@@ -371,7 +371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Reclaim the full-screen Retina backing IOSurface once the 0.8s fade-out completes during pause.
             edgeGlowTeardownTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(850))
-                guard let self, !Task.isCancelled, !self.model.onboard.flow.isCaptureActive else { return }
+                guard let self, !Task.isCancelled, !self.model.onboard.showsCaptureGlow else { return }
                 self.edgeGlow?.hide()
                 self.edgeGlow = nil
                 self.edgeGlowTeardownTask = nil
@@ -384,10 +384,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             orb = panel
             return
         }
-        guard orb.frame.size != size else { return }
+        let fitted = OnboardHUDPanel.frame(for: size, in: screen.visibleFrame, inset: Metric.orbInset)
+        guard orb.frame != fitted else { return }
         orbShrinkTask?.cancel()
         orbShrinkTask = nil
-        if size.width >= orb.frame.width, size.height >= orb.frame.height {
+        if fitted.width >= orb.frame.width, fitted.height >= orb.frame.height {
             orb.place(size: size, in: screen.visibleFrame, inset: Metric.orbInset)
             orb.orderFrontRegardless()
         } else {

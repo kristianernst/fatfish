@@ -225,16 +225,7 @@ pub fn sweep_expired_sessions(
         let uuid = name_str;
         let should_shred = match HotStore::open(&root, agents_key, uuid, true) {
             Ok(store) => match store.meta() {
-                Ok(meta) => {
-                    if let Some(until) = meta.hold_until_ms {
-                        now_ms >= until
-                    } else if matches!(meta.status.as_str(), "committed" | "discarded" | "expired")
-                    {
-                        true
-                    } else {
-                        now_ms.saturating_sub(meta.created_at_ms) >= ORPHAN_TTL_MS
-                    }
-                }
+                Ok(meta) => meta.expired_at(now_ms),
                 Err(e) => {
                     is_structural_corrupt_err(&e) && is_older_than(&entry.path(), ORPHAN_TTL_MS)
                 }

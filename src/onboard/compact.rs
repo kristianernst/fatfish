@@ -15,8 +15,8 @@ pub use super::celf::{
 };
 use super::detector::FrameSignature;
 use super::hot::{
-    HOLD_24H_MS, HotFrameRow, HotMeta, HotNoteRow, HotSceneRow, HotStore, ShredReport,
-    export_view_png, shred_hot_session,
+    HOLD_24H_MS, HotFrameRow, HotMeta, HotSceneRow, HotStore, ShredReport, export_view_png,
+    shred_hot_session,
 };
 use super::segment;
 use super::{
@@ -104,7 +104,7 @@ struct PreparedCommit {
     meta: HotMeta,
     parsed_brief: ParsedBrief,
     repo_locator: Option<String>,
-    scenes: Vec<(HotSceneRow, String)>,
+    scenes: Vec<SceneReference>,
     frames: Vec<PreparedFrame>,
     anchors: BTreeSet<String>,
     created_rfc3339: String,
@@ -135,7 +135,7 @@ pub fn plan_compaction(
     let mut frames = store.frames(None, 0)?;
     let sigs: BTreeMap<i64, FrameSignature> = store.frame_signatures()?.into_iter().collect();
     let events = store.events(0)?;
-    let words = store.transcript_words(0)?;
+    let words = segment::reconcile_words(&store.transcript_words(0)?);
 
     let existing_scenes = if resegment {
         Vec::new()
@@ -192,7 +192,7 @@ pub fn plan_compaction(
     Ok(PlannedCompaction { seg, frames, plan })
 }
 
-/// Executes deterministic compaction and commits the Task Brief, per-scene notes, surviving
+/// Executes deterministic compaction and commits the Task Brief, scene references, surviving
 /// 1568 px keyframes, anchors, and `sessions`/`session_links` in ONE atomic `journal.db` txn,
 /// then crypto-shreds `hot.db` + `salt.bin` (`< 50 ms`) unless `opts.hold_24h` is set.
 pub fn commit_to_journal(
@@ -201,15 +201,34 @@ pub fn commit_to_journal(
     store: HotStore,
     opts: CommitOptions,
 ) -> Result<CommitReceipt, String> {
+    commit_reviewed_to_journal(engine, onboard_root, store, opts, None)
+}
+
+/// Confirmation previews pin the selection as well as the brief. If a change
+/// during the human prompt affects selection, stop before writing to the journal.
+pub fn commit_reviewed_to_journal(
+    engine: &mut Engine,
+    onboard_root: &Path,
+    store: HotStore,
+    opts: CommitOptions,
+    reviewed_frames: Option<&[i64]>,
+) -> Result<CommitReceipt, String> {
     let meta = store.meta()?;
     validate_slug(&meta.slug)?;
 
     let parsed_brief = validate_task_brief_v1(&meta.draft_brief_md)?;
     let PlannedCompaction { seg, frames, plan } =
         plan_compaction(&store, opts.target_frames, false)?;
-    let notes = store.notes(None)?;
-
-    screen_commit_inputs(&seg.scenes, &notes, &parsed_brief.anchors)?;
+    if reviewed_frames.is_some_and(|expected| expected != plan.selected_seqs) {
+        return Err("brief_changed".into());
+    }
+    if parsed_brief
+        .anchors
+        .iter()
+        .any(|a| contains_secret_anywhere(&[a]))
+    {
+        return Err("secret_detected".into());
+    }
 
     let repo_locator = Path::new(&meta.repo_root)
         .file_name()
@@ -225,8 +244,14 @@ pub fn commit_to_journal(
         &meta.slug,
         repo_locator.as_deref(),
     )?;
-    let (prepared_scenes, scene_bytes) = prepare_scene_notes(&seg.scenes, &notes, &meta.slug)?;
-    let anchors = collect_session_anchors(&parsed_brief.anchors, repo_locator.as_deref(), &frames);
+    let (prepared_scenes, scene_bytes) =
+        scene_references(&seg.scenes, &prepared_frames, &meta.slug)?;
+    let anchors = collect_session_anchors(
+        &parsed_brief.anchors,
+        repo_locator.as_deref(),
+        &frames,
+        &plan,
+    );
     let est_bytes = (parsed_brief.raw_markdown.len() as u64 + 8192)
         .saturating_add(frame_bytes)
         .saturating_add(scene_bytes);
@@ -306,35 +331,6 @@ fn png_ihdr_dims(bytes: &[u8]) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-/// Screens every scene, note, and brief anchor going into cold storage (fail closed).
-fn screen_commit_inputs(
-    scenes: &[HotSceneRow],
-    notes: &[HotNoteRow],
-    anchors: &[String],
-) -> Result<(), String> {
-    for s in scenes {
-        if contains_secret_anywhere(&[&s.title, &s.summary, &s.lead_app]) {
-            return Err("secret_detected".into());
-        }
-    }
-    for n in notes {
-        if contains_secret_anywhere(&[&n.text])
-            || matches!(
-                crate::appshot::ocr::scan_text_for_secrets(&n.text),
-                Err(r) if r.code == "secret_detected"
-            )
-        {
-            return Err("secret_detected".into());
-        }
-    }
-    for a in anchors {
-        if contains_secret_anywhere(&[a]) {
-            return Err("secret_detected".into());
-        }
-    }
-    Ok(())
-}
-
 /// Prepares downscaled 1568 px stripped PNGs and note bodies for surviving keyframes before the txn.
 fn prepare_keyframes(
     store: &HotStore,
@@ -361,7 +357,7 @@ fn prepare_keyframes(
         {
             return Err("excluded_window_refused".into());
         }
-        if contains_secret_anywhere(&[&f.window_title, &f.url, &f.ax_diff, &f.app]) {
+        if super::review::frame_has_secret(f) {
             return Err("secret_detected".into());
         }
         if let Some(ocr) = extract_ocr_text(&f.ax_diff) {
@@ -450,33 +446,50 @@ fn prepare_keyframes(
     Ok((prepared, est_bytes))
 }
 
-fn prepare_scene_notes(
+struct SceneReference {
+    id: i64,
+    title: String,
+    body: String,
+}
+
+/// Hot scene titles and summaries can be built from unconfirmed narration.
+/// Draft notes can quote a withdrawn answer. Only reference selected pictures.
+fn scene_references(
     scenes: &[HotSceneRow],
-    notes: &[HotNoteRow],
+    frames: &[PreparedFrame],
     slug: &str,
-) -> Result<(Vec<(HotSceneRow, String)>, u64), String> {
-    let mut notes_by_scene: BTreeMap<i64, Vec<&HotNoteRow>> = BTreeMap::new();
-    for n in notes {
-        notes_by_scene.entry(n.scene_id).or_default().push(n);
+) -> Result<(Vec<SceneReference>, u64), String> {
+    let mut by_scene: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for frame in frames {
+        if let Some(id) = frame.scene_id {
+            by_scene
+                .entry(id)
+                .or_default()
+                .push(format!("f-{:04}", frame.seq));
+        }
     }
-    let mut prepared = Vec::with_capacity(scenes.len());
+    let mut prepared = Vec::with_capacity(by_scene.len());
     let mut est_bytes = 0u64;
     for s in scenes {
-        let mut body = format!(
-            "Onboard scene {} ({slug}) — {} [{}-{} ms]\nSummary: {}",
-            s.scene_id, s.title, s.start_ms, s.end_ms, s.summary
+        let Some(ids) = by_scene.get(&s.scene_id) else {
+            continue;
+        };
+        let title = format!("Scene {}", s.scene_id);
+        let body = format!(
+            "Onboard {slug} — {title} [{}-{} ms]\n{}",
+            s.start_ms,
+            s.end_ms,
+            ids.join(", ")
         );
-        if let Some(sn) = notes_by_scene.get(&s.scene_id) {
-            body.push_str("\nNotes:");
-            for n in sn {
-                body.push_str(&format!("\n- {}", n.text));
-            }
-        }
         if contains_secret_anywhere(&[&body]) {
             return Err("secret_detected".into());
         }
         est_bytes = est_bytes.saturating_add(body.len() as u64 + 512);
-        prepared.push((s.clone(), body));
+        prepared.push(SceneReference {
+            id: s.scene_id,
+            title,
+            body,
+        });
     }
     Ok((prepared, est_bytes))
 }
@@ -485,13 +498,15 @@ fn collect_session_anchors(
     brief_anchors: &[String],
     repo_locator: Option<&str>,
     frames: &[HotFrameRow],
+    plan: &CompactionPlan,
 ) -> BTreeSet<String> {
     let mut anchors: BTreeSet<String> = brief_anchors.iter().cloned().collect();
     if let Some(repo) = repo_locator {
         anchors.insert(format!("repo:{repo}"));
     }
+    let selected: BTreeSet<_> = plan.selected_seqs.iter().copied().collect();
     for f in frames {
-        if !f.app.is_empty() {
+        if selected.contains(&f.seq) && !f.app.is_empty() {
             anchors.insert(format!("app:{}", f.app.trim()));
         }
     }
@@ -561,13 +576,13 @@ fn write_cold_session_batch(
         )?;
     }
 
-    // 3. Write per-scene summary notes and link via `session_links`.
+    // 3. Link the selected pictures by scene without copying draft prose.
     let mut scenes_committed = 0usize;
-    for (s, body) in &prepared.scenes {
-        let sref = format!("onboard:{}:s{}", meta.slug, s.scene_id);
+    for s in &prepared.scenes {
+        let sref = format!("onboard:{}:s{}", meta.slug, s.id);
         let item_id = store_onboard_note(
             engine,
-            body.clone(),
+            s.body.clone(),
             &sref,
             prepared.repo_locator.as_deref(),
             "scene_store_failed",
@@ -706,6 +721,15 @@ pub struct ExportedFrameView {
     pub relation: String,
     pub caption: String,
     pub path: Option<String>,
+}
+
+/// A shredded draft is not proof of a commit. Match the precise link instead
+/// of inferring success from a different session reusing the slug.
+pub fn was_committed(journal: &Journal, slug: &str, session_id: &str) -> Result<bool, String> {
+    Ok(journal.db().scalar(
+        "SELECT count(*) FROM sessions WHERE workspace_id='agents' AND slug=?1 AND session_id=?2 AND status='committed'",
+        &[Param::Text(slug), Param::Text(session_id)],
+    )? == Cell::Integer(1))
 }
 
 /// Loads a committed `/onboard` session from `journal.db` (read-only), optionally exporting

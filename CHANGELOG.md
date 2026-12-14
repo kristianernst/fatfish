@@ -2,6 +2,14 @@
 
 High-level notes for shipped releases.
 
+## v0.3.5 (2026-12-14)
+
+- Start **Explain a task** from the fish menu or run `/onboard` in your agent. Answer questions by typing, or share a window or selected apps and narrate on your Mac. Recording starts only when you choose to share or turn on the microphone.
+- The floating blue orb lets you add notes, read agent questions, pause and finish. The glow fades during privacy holds. Locking your Mac, switching users or putting the display to sleep pauses the walkthrough until you choose **Resume**.
+- Review clicks alongside before and after pictures, changes to visible text and the words you spoke. Clarify a step or remove a picture without losing your explanation.
+- **Copy link** gives a local agent access through the CLI or MCP. The initial review is text only. An agent can request an individual retained picture by its reference.
+- **Save brief…** asks you to check the brief and picture count in Terminal before saving. Raw narration and draft scene notes stay out of the journal.
+
 ## v0.3.4 (2026-12-13)
 
 - Click the menu bar fish or right-click the Dock icon to switch capture on or off, pause windows for 30 minutes, capture a window, explain a task or open capture settings.

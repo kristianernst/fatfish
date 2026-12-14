@@ -8,6 +8,9 @@ use super::contains_secret_anywhere;
 use super::detector::{FrameSignature, signature_distance};
 use super::hot::{HotEventRow, HotFrameRow, HotSceneRow, HotStore, HotWordRow};
 
+mod reconcile;
+pub use reconcile::reconcile_words;
+
 pub const MIN_SCENE_MS: i64 = 5_000;
 pub const MAX_SCENE_MS: i64 = 90_000;
 const TARGET_MIN_MS: i64 = 20_000;
@@ -74,14 +77,28 @@ pub struct SegmentationResult {
     pub deictic: DeicticAlignment,
 }
 
-/// Groups consecutive words separated by `< UTTERANCE_GAP_MS` (1200 ms) into continuous utterances.
-/// Defensively sorts words by `(start_ms, end_ms, seq)` and computes `end_ms = max(end_ms)`.
+/// Groups consecutive reconciled words separated by `< UTTERANCE_GAP_MS` (1200 ms) into
+/// continuous utterances.
+///
+/// Reconciles overlapping provisional (`pass < 2`) and settled (`pass >= 2`) ASR words, drops
+/// overlapping duplicate emissions while preserving genuine repeats and non-overlapping tails,
+/// and keeps every entry in `word_indices` as a valid index into `words`.
 pub fn group_utterances(words: &[HotWordRow]) -> Vec<Utterance> {
-    if words.is_empty() {
+    let order = reconcile::reconcile_word_indices(words);
+    group_utterances_from_order(words, &order)
+}
+
+/// Review already resolves revisions across the whole recording, then removes
+/// unsafe spans. Re-running reconciliation on the gaps can lose another word.
+pub(super) fn group_reconciled_words(words: &[HotWordRow]) -> Vec<Utterance> {
+    let order: Vec<_> = (0..words.len()).collect();
+    group_utterances_from_order(words, &order)
+}
+
+fn group_utterances_from_order(words: &[HotWordRow], order: &[usize]) -> Vec<Utterance> {
+    if order.is_empty() {
         return Vec::new();
     }
-    let mut order: Vec<usize> = (0..words.len()).collect();
-    order.sort_by_key(|&i| (words[i].start_ms, words[i].end_ms, words[i].seq));
     let mut utterances = Vec::new();
     let mut start_pos = 0usize;
     let mut cur_max_end = words[order[0]].end_ms.max(words[order[0]].start_ms);
@@ -92,7 +109,7 @@ pub fn group_utterances(words: &[HotWordRow]) -> Vec<Utterance> {
             let slice = &order[start_pos..pos];
             let text = slice
                 .iter()
-                .map(|&idx| words[idx].word.as_str())
+                .map(|&idx| words[idx].word.trim())
                 .collect::<Vec<_>>()
                 .join(" ");
             let start_ms = words[slice[0]].start_ms;
@@ -146,6 +163,15 @@ pub fn score_deictic_frames(
     words: &[HotWordRow],
 ) -> DeicticAlignment {
     let utterances = group_utterances(words);
+    score_deictic_frames_with_utterances(frames, events, words, &utterances)
+}
+
+fn score_deictic_frames_with_utterances(
+    frames: &[HotFrameRow],
+    events: &[HotEventRow],
+    words: &[HotWordRow],
+    utterances: &[Utterance],
+) -> DeicticAlignment {
     let mut out = DeicticAlignment::default();
     if frames.is_empty() || utterances.is_empty() {
         return out;
@@ -186,7 +212,7 @@ pub fn score_deictic_frames(
 
     let mut peak_candidates: BTreeMap<i64, f64> = BTreeMap::new();
 
-    for utt in &utterances {
+    for utt in utterances {
         let tokens: Vec<(i64, String)> = utt
             .word_indices
             .iter()
@@ -296,26 +322,26 @@ pub fn segment_timeline(
     events: &[HotEventRow],
     words: &[HotWordRow],
 ) -> SegmentationResult {
-    let utterances = group_utterances(words);
-    let deictic = score_deictic_frames(frames, events, words);
+    let reconciled_order = reconcile::reconcile_word_indices(words);
+    let utterances = group_utterances_from_order(words, &reconciled_order);
+    let deictic = score_deictic_frames_with_utterances(frames, events, words, &utterances);
 
     let mut untainted: Vec<&HotFrameRow> = frames.iter().filter(|f| !f.tainted).collect();
     untainted.sort_by_key(|f| (f.ts_ms, f.seq));
-    let mut sorted_words: Vec<&HotWordRow> = words.iter().collect();
-    sorted_words.sort_by_key(|w| (w.start_ms, w.seq));
+    let sorted_words: Vec<&HotWordRow> = reconciled_order.iter().map(|&i| &words[i]).collect();
 
     // Collect actual activity timestamps so huge empty gaps (> MAX_SCENE_MS, e.g. clock jumps
     // or lid-close sleep) split into separate contiguous runs instead of expanding synthetic
     // empty 60-second scenes across the void.
     let mut activity_ts: Vec<i64> =
-        Vec::with_capacity(untainted.len() + events.len() + words.len().saturating_mul(2));
+        Vec::with_capacity(untainted.len() + events.len() + sorted_words.len().saturating_mul(2));
     for f in &untainted {
         activity_ts.push(f.ts_ms);
     }
     for e in events {
         activity_ts.push(e.ts_ms);
     }
-    for w in words {
+    for w in &sorted_words {
         activity_ts.push(w.start_ms);
         let w_end = w.end_ms.max(w.start_ms);
         if w_end.saturating_sub(w.start_ms) <= MAX_SCENE_MS {
@@ -705,10 +731,10 @@ fn build_scene_title(
         let head = words
             .iter()
             .take(8)
-            .map(|w| w.word.as_str())
+            .map(|w| w.word.trim())
             .collect::<Vec<_>>()
             .join(" ");
-        let collapsed: String = words.iter().take(8).map(|w| w.word.as_str()).collect();
+        let collapsed: String = words.iter().take(8).map(|w| w.word.trim()).collect();
         if !contains_secret_anywhere(&[&head, &collapsed]) {
             return format!("{safe_app} — {head}");
         }
@@ -722,10 +748,10 @@ fn build_scene_summary(frames: &[&HotFrameRow], words: &[&HotWordRow]) -> String
         let joined = words
             .iter()
             .take(40)
-            .map(|w| w.word.as_str())
+            .map(|w| w.word.trim())
             .collect::<Vec<_>>()
             .join(" ");
-        let collapsed: String = words.iter().take(40).map(|w| w.word.as_str()).collect();
+        let collapsed: String = words.iter().take(40).map(|w| w.word.trim()).collect();
         if !contains_secret_anywhere(&[&joined, &collapsed]) {
             parts.push(joined);
         }
@@ -968,5 +994,193 @@ mod tests {
         let res = segment_timeline(&[f_secret, f_clean], &BTreeMap::new(), &[], &[]);
         assert_eq!(res.scenes.len(), 1);
         assert_eq!(res.scenes[0].title, "Code — safe.rs");
+    }
+
+    #[test]
+    fn group_utterances_reconciles_passes_preserves_indices_and_keeps_repeats_and_tail() {
+        let words = vec![
+            HotWordRow {
+                seq: 1,
+                start_ms: 1_000,
+                end_ms: 1_250,
+                word: "apple".to_owned(),
+                confidence: 0.70,
+                pass: 1,
+            },
+            HotWordRow {
+                seq: 2,
+                start_ms: 1_270,
+                end_ms: 1_500,
+                word: "pie".to_owned(),
+                confidence: 0.65,
+                pass: 1,
+            },
+            HotWordRow {
+                seq: 3,
+                start_ms: 1_015,
+                end_ms: 1_265,
+                word: " Apple ".to_owned(),
+                confidence: 0.98,
+                pass: 2,
+            },
+            HotWordRow {
+                seq: 4,
+                start_ms: 1_285,
+                end_ms: 1_520,
+                word: "Pay".to_owned(),
+                confidence: 0.98,
+                pass: 2,
+            },
+            // Immediate unsettled pass-1 tail in the same utterance.
+            HotWordRow {
+                seq: 5,
+                start_ms: 1_560,
+                end_ms: 1_780,
+                word: "now".to_owned(),
+                confidence: 0.85,
+                pass: 1,
+            },
+            // Second utterance after >= 1200 ms pause with a genuine spoken repeat.
+            HotWordRow {
+                seq: 6,
+                start_ms: 3_200,
+                end_ms: 3_330,
+                word: "no".to_owned(),
+                confidence: 0.96,
+                pass: 2,
+            },
+            HotWordRow {
+                seq: 7,
+                start_ms: 3_350,
+                end_ms: 3_480,
+                word: "no".to_owned(),
+                confidence: 0.96,
+                pass: 2,
+            },
+        ];
+
+        let utts = group_utterances(&words);
+        assert_eq!(utts.len(), 2);
+        assert_eq!(utts[0].text, "Apple Pay now");
+        assert_eq!(utts[0].start_ms, 1_015);
+        assert_eq!(utts[0].end_ms, 1_780);
+        // word_indices must index directly into the caller's `words` slice.
+        assert_eq!(utts[0].word_indices, vec![2, 3, 4]);
+        assert_eq!(words[utts[0].word_indices[0]].word.trim(), "Apple");
+        assert_eq!(words[utts[0].word_indices[2]].word.trim(), "now");
+
+        assert_eq!(utts[1].text, "no no");
+        assert_eq!(utts[1].word_indices, vec![5, 6]);
+    }
+
+    #[test]
+    fn segmentation_and_deictic_alignment_use_reconciled_words() {
+        let mut f1 = mk_frame(1, 5_000, "visual");
+        f1.window_title.clear();
+        let mut f2 = mk_frame(2, 20_000, "visual");
+        f2.window_title.clear();
+
+        let words = vec![
+            // Frame 1: pass 1 misheard "right there" / interleaved pass 2 fixes it to "right here".
+            HotWordRow {
+                seq: 1,
+                start_ms: 5_100,
+                end_ms: 5_300,
+                word: "right".to_owned(),
+                confidence: 0.70,
+                pass: 1,
+            },
+            HotWordRow {
+                seq: 2,
+                start_ms: 5_320,
+                end_ms: 5_520,
+                word: "there".to_owned(),
+                confidence: 0.65,
+                pass: 1,
+            },
+            HotWordRow {
+                seq: 3,
+                start_ms: 5_110,
+                end_ms: 5_310,
+                word: "right".to_owned(),
+                confidence: 0.98,
+                pass: 2,
+            },
+            HotWordRow {
+                seq: 4,
+                start_ms: 5_330,
+                end_ms: 5_540,
+                word: "here".to_owned(),
+                confidence: 0.98,
+                pass: 2,
+            },
+            // Frame 2: pass 1 hallucinated deictic cue "right here" that pass 2 corrected to "write hear".
+            HotWordRow {
+                seq: 5,
+                start_ms: 20_100,
+                end_ms: 20_300,
+                word: "right".to_owned(),
+                confidence: 0.60,
+                pass: 1,
+            },
+            HotWordRow {
+                seq: 6,
+                start_ms: 20_320,
+                end_ms: 20_520,
+                word: "here".to_owned(),
+                confidence: 0.60,
+                pass: 1,
+            },
+            HotWordRow {
+                seq: 7,
+                start_ms: 20_110,
+                end_ms: 20_310,
+                word: "write".to_owned(),
+                confidence: 0.97,
+                pass: 2,
+            },
+            HotWordRow {
+                seq: 8,
+                start_ms: 20_330,
+                end_ms: 20_540,
+                word: "hear".to_owned(),
+                confidence: 0.97,
+                pass: 2,
+            },
+        ];
+
+        let res = segment_timeline(&[f1, f2], &BTreeMap::new(), &[], &words);
+        // Frame 1 gets the recovered "right here" mandatory peak; frame 2 does NOT trigger on
+        // the superseded pass-1 hallucination.
+        assert_eq!(res.deictic.deictic_peaks, BTreeSet::from([1]));
+        assert!(
+            !res.deictic.frame_scores.contains_key(&2),
+            "superseded pass-1 deictic cue must not boost frame 2: {:?}",
+            res.deictic.frame_scores
+        );
+
+        let total_scene_words: i64 = res.scenes.iter().map(|s| s.word_count).sum();
+        assert_eq!(
+            total_scene_words, 4,
+            "scene word_count must exclude superseded pass-1 words"
+        );
+        let combined_summary: String = res
+            .scenes
+            .iter()
+            .map(|s| s.summary.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            combined_summary.contains("right here"),
+            "{combined_summary}"
+        );
+        assert!(
+            combined_summary.contains("write hear"),
+            "{combined_summary}"
+        );
+        assert!(
+            !combined_summary.contains("there") && !combined_summary.contains("right right"),
+            "superseded pass-1 words leaked into scene summary: {combined_summary}"
+        );
     }
 }

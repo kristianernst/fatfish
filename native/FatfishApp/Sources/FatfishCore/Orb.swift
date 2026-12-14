@@ -41,11 +41,11 @@ public enum EdgeGlow {
     /// The radius the glow turns every corner of the display with.
     public static let cornerRadius = 16.0
 
-    /// Alpha from the edge inward, `1 / resolution` pt apart, ending at `reach` with 0: a 1.5 pt
-    /// hairline at full strength, then a bloom that halves about every 3.5 pt.
+    /// The blue edge fades over a soft rim and a wider bloom. The sampled
+    /// profile ends at zero so nothing beyond the 20-point band is tinted.
     public static let profile: [Float] = stride(from: 0, through: reach, by: 1 / resolution).map { inset in
-        let line = 1 - smoothstep(1, 2, inset)
-        let bloom = 0.4 * exp(-inset / 5) * (1 - smoothstep(reach - 8, reach, inset))
+        let line = exp(-0.5 * (inset / 1.2) * (inset / 1.2))
+        let bloom = 0.5 * exp(-inset / 6) * (1 - smoothstep(reach - 8, reach, inset))
         return Float(line + (1 - line) * bloom)
     }
 

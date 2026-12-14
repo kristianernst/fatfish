@@ -75,7 +75,7 @@ import Testing
 
 @Suite struct OnboardPromptTests {
     @Test func theOpeningQuestionsCoverTheBriefInOrder() {
-        #expect(OnboardPrompt.opening.map(\.section) == TaskBrief.Section.allCases)
+        #expect(OnboardPrompt.opening.map(\.section) == TaskBrief.Section.interview)
         #expect(Set(OnboardPrompt.opening.map(\.id)).count == 5)
         #expect(OnboardPrompt.opening.allSatisfy { $0.text.hasSuffix("?") })
     }
@@ -83,7 +83,7 @@ import Testing
 
 @Suite struct OnboardNoticeTests {
     static let all: [OnboardNotice] = [
-        .textOnly, .screenRecordingMissing, .accessibilityMissing, .secretDetected, .notShareable(app: "Passwords"), .paused, .draftLostOnQuit,
+        .textOnly, .screenRecordingMissing, .accessibilityMissing, .secretDetected, .privacyHold, .notShareable(app: "Passwords"), .paused, .draftLostOnQuit,
         .terminalNeeded(command: "fatfish onboard confirm --slug s"), .failed("fatfish couldn't do that"),
     ]
 
@@ -94,7 +94,8 @@ import Testing
         }
         #expect(OnboardNotice.secretDetected.title == "Left out: it looked like a secret")
         #expect(OnboardNotice.notShareable(app: "Passwords").title == "Not shareable")
-        #expect(OnboardNotice.notShareable(app: "Passwords").detail == "fatfish never captures Passwords.")
+        #expect(OnboardNotice.notShareable(app: "Passwords").detail == "This window in Passwords can’t be shared.")
+        #expect(OnboardNotice.privacyHold.detail?.contains("resumes automatically") == true)
     }
 
     @Test func onlyAPermissionOrAQuitOffersAnAction() {
@@ -129,7 +130,7 @@ import Testing
     @Test func aFocusedPasswordFieldShutsTheGateInAnyApp() {
         let gate = ShareGate(app: Self.design, windowTitle: "Sign in", secureFieldFocused: true)
         #expect(gate == .blocked(.secureField, app: "Design"))
-        #expect(gate.notice == .secretDetected)
+        #expect(gate.notice == .privacyHold)
     }
 
     @Test(arguments: [
@@ -140,7 +141,7 @@ import Testing
     func anExcludedAppIsNeverShared(name: String, bundle: String) {
         let gate = ShareGate(app: AppIdentity(name: name, bundleID: bundle), windowTitle: "Anything", secureFieldFocused: false)
         #expect(gate == .blocked(.excludedApp, app: name))
-        #expect(gate.notice == .notShareable(app: name))
+        #expect(gate.notice == .privacyHold)
     }
 
     @Test(arguments: ["Private Browsing — example.org", "New Incognito Tab - Google Chrome (Incognito)", "example.org — InPrivate"])
@@ -158,7 +159,7 @@ import Testing
         #expect(ShareGate(app: Self.safari, windowTitle: "", secureFieldFocused: false) == .blocked(.privateWindow, app: "Safari"))
         #expect(ShareGate(app: Self.safari, windowTitle: "   \n\t ", secureFieldFocused: false) == .blocked(.privateWindow, app: "Safari"))
         #expect(ShareGate(app: AppIdentity(name: "Chrome", bundleID: "com.google.Chrome"), windowTitle: "", secureFieldFocused: false) == .blocked(.privateWindow, app: "Chrome"))
-        #expect(ShareGate(app: AppIdentity(name: "Chrome", bundleID: "com.google.Chrome"), windowTitle: nil, secureFieldFocused: false).notice == .notShareable(app: "Chrome"))
+        #expect(ShareGate(app: AppIdentity(name: "Chrome", bundleID: "com.google.Chrome"), windowTitle: nil, secureFieldFocused: false).notice == .privacyHold)
         // Non-browser with blank title stays open.
         #expect(ShareGate(app: Self.design, windowTitle: "", secureFieldFocused: false) == .open)
     }

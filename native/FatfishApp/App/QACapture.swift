@@ -54,6 +54,41 @@ enum QACapture {
             return 1
         }
 
+        // Use the fake recorder for both inputs. Lock, sleep and privacy holds
+        // leave the orb accessible without suggesting the screen is still shared.
+        let walkthrough = setup.onboard
+        guard walkthrough.isSynthetic else { return 1 }
+        walkthrough.open(recentWork: [])
+        await walkthrough.shareFrontWindow()
+        await walkthrough.toggleMic()
+        guard walkthrough.showsCaptureGlow, walkthrough.isMicOn, walkthrough.sharing != nil else {
+            print("QA FAIL: the synthetic walkthrough failed to start")
+            return 1
+        }
+        walkthrough.gateNotice = .privacyHold
+        guard !walkthrough.showsCaptureGlow, walkthrough.heldForPrivacy, walkthrough.flow.showsHUD else {
+            print("QA FAIL: privacy hold did not hide the capture glow")
+            return 1
+        }
+        walkthrough.gateNotice = nil
+        walkthrough.desktopInterrupted()
+        walkthrough.desktopInterrupted()
+        guard walkthrough.flow.capture == .paused, !walkthrough.showsCaptureGlow, walkthrough.flow.showsHUD else {
+            print("QA FAIL: repeated desktop interruptions resumed capture")
+            return 1
+        }
+        walkthrough.togglePause()
+        guard walkthrough.showsCaptureGlow, walkthrough.flow.isListening else {
+            print("QA FAIL: explicit resume did not restore the walkthrough")
+            return 1
+        }
+        await walkthrough.stopAndReview()
+        guard !walkthrough.flow.showsHUD, !walkthrough.showsCaptureGlow, walkthrough.review != nil else {
+            print("QA FAIL: walkthrough did not finish in review")
+            return 1
+        }
+        walkthrough.shutdown()
+
         // 1. Assert live AppKit NSWindow geometry invariants on the real production window builder
         //    (catches the 804x706 shrink bug and the 780pt Settings-taller-than-window overflow bug).
         let (window, sizingOptions) = makeTimelineWindow(model: model)

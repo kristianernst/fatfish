@@ -1,7 +1,7 @@
 //! Hot visual change detector, 2-frame blink-XOR filter, 2.5 s RAM holdback queue,
 //! and 2-slot `Zeroizing` pre-click ring with 512x512 click-crop extraction.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -311,7 +311,12 @@ impl VisualDetector {
         ax_delta: f64,
         force_keep: bool,
     ) -> DetectDecision {
-        let is_blink = if let (Some((t2, p2)), Some((_, p1))) = (&self.prev2, &self.prev1) {
+        let older_than_prev1 = self.prev1.as_ref().is_some_and(|(t1, _)| ts_ms < *t1);
+        let older_than_last_kept = self.last_kept.as_ref().is_some_and(|(tk, _)| ts_ms < *tk);
+
+        let is_blink = if !older_than_prev1
+            && let (Some((t2, p2)), Some((_, p1))) = (&self.prev2, &self.prev1)
+        {
             let dt = ts_ms.saturating_sub(*t2);
             let localized_tiles = self.changed_tile_count(&curr, p1);
             (0..=BLINK_MAX_INTERVAL_MS).contains(&dt)
@@ -324,11 +329,16 @@ impl VisualDetector {
         };
 
         let decision = if force_keep || self.last_kept.is_none() {
-            let rect = self
-                .last_kept
-                .as_ref()
-                .and_then(|(_, ref_sig)| self.changed_tile_rect(ref_sig, &curr, width, height));
-            self.last_kept = Some((ts_ms, curr.clone()));
+            let rect = if older_than_last_kept {
+                None
+            } else {
+                self.last_kept
+                    .as_ref()
+                    .and_then(|(_, ref_sig)| self.changed_tile_rect(ref_sig, &curr, width, height))
+            };
+            if !older_than_last_kept {
+                self.last_kept = Some((ts_ms, curr.clone()));
+            }
             DetectDecision::Keep {
                 reason: if force_keep { "forced" } else { "initial" },
                 dirty_rect: rect,
@@ -339,18 +349,25 @@ impl VisualDetector {
             let (_, ref_sig) = self.last_kept.as_ref().expect("last_kept checked");
             let (keep_reason, rect) = self.compare(ref_sig, &curr, width, height, ax_delta);
             if let Some(reason) = keep_reason {
-                self.last_kept = Some((ts_ms, curr.clone()));
+                if !older_than_last_kept {
+                    self.last_kept = Some((ts_ms, curr.clone()));
+                }
                 DetectDecision::Keep {
                     reason,
-                    dirty_rect: rect,
+                    dirty_rect: if older_than_last_kept { None } else { rect },
                 }
             } else {
                 DetectDecision::DropStatic
             }
         };
 
-        self.prev2 = self.prev1.take();
-        self.prev1 = Some((ts_ms, curr));
+        if !older_than_prev1 {
+            self.prev2 = self.prev1.take();
+            self.prev1 = Some((ts_ms, curr));
+        } else {
+            let mut curr = curr;
+            curr.zeroize();
+        }
         decision
     }
 
@@ -573,7 +590,7 @@ impl PreClickRing {
     }
 }
 
-/// One compressed pre-click frame kept in the recorder's 2-slot `Zeroizing` RAM ring.
+/// One compressed pre-click frame kept in the recorder's bounded `Zeroizing` RAM ring.
 pub(crate) struct PngRingFrame {
     pub ts_ms: i64,
     pub width: u32,
@@ -586,6 +603,21 @@ pub(crate) struct PngRingFrame {
     pub sig: FrameSignature,
 }
 
+impl PngRingFrame {
+    pub(crate) fn take_png(&mut self) -> Zeroizing<Vec<u8>> {
+        std::mem::take(&mut self.png)
+    }
+
+    pub(crate) fn take_metadata(&mut self) -> (String, String, String, String) {
+        (
+            std::mem::take(&mut self.app),
+            std::mem::take(&mut self.bundle),
+            std::mem::take(&mut self.window_title),
+            std::mem::take(&mut self.url),
+        )
+    }
+}
+
 impl Drop for PngRingFrame {
     fn drop(&mut self) {
         self.app.zeroize();
@@ -596,14 +628,15 @@ impl Drop for PngRingFrame {
     }
 }
 
-/// 2-slot `Zeroizing` pre-click ring holding compressed PNG bytes (decoded only on click).
+/// Bounded `Zeroizing` pre-click ring holding compressed PNG bytes for dropped visual frames
+/// (decoded only when promoted on click, and moved without full-res clones).
 #[derive(Default)]
 pub(crate) struct PngPreClickRing {
     slots: VecDeque<PngRingFrame>,
 }
 
 impl PngPreClickRing {
-    pub const CAPACITY: usize = 2;
+    pub const CAPACITY: usize = 4;
 
     pub fn new() -> Self {
         Self {
@@ -611,18 +644,65 @@ impl PngPreClickRing {
         }
     }
 
-    pub fn push(&mut self, frame: PngRingFrame) {
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    /// Inserts a dropped frame, coalescing in-place with an existing slot when `same_interval`
+    /// holds (keeping the freshest timestamp in that interval) so post-click ambient bursts
+    /// cannot evict an earlier pre-click candidate.
+    pub fn push_coalesced<F>(&mut self, frame: PngRingFrame, mut same_interval: F)
+    where
+        F: FnMut(&PngRingFrame, &PngRingFrame) -> bool,
+    {
+        if let Some(pos) = self
+            .slots
+            .iter()
+            .position(|slot| same_interval(slot, &frame))
+        {
+            if frame.ts_ms >= self.slots[pos].ts_ms {
+                self.slots[pos] = frame;
+            }
+            return;
+        }
         if self.slots.len() >= Self::CAPACITY {
-            self.slots.pop_front();
+            if let Some((oldest_idx, _)) =
+                self.slots.iter().enumerate().min_by_key(|(_, s)| s.ts_ms)
+            {
+                self.slots.remove(oldest_idx);
+            } else {
+                self.slots.pop_front();
+            }
         }
         self.slots.push_back(frame);
     }
 
-    pub fn freeze_before_click(&self, click_ts_ms: i64) -> Option<&PngRingFrame> {
-        self.slots
+    /// Removes and returns the newest matching pre-click slot by value (zero PNG clone).
+    pub fn take_before_click<F>(&mut self, mut predicate: F) -> Option<PngRingFrame>
+    where
+        F: FnMut(&PngRingFrame) -> bool,
+    {
+        let (best_idx, _) = self
+            .slots
             .iter()
-            .rev()
-            .find(|slot| slot.ts_ms <= click_ts_ms)
+            .enumerate()
+            .filter(|(_, slot)| predicate(slot))
+            .max_by_key(|(idx, slot)| (slot.ts_ms, *idx))?;
+        self.slots.remove(best_idx)
+    }
+
+    pub fn remove_matching<F>(&mut self, mut predicate: F) -> usize
+    where
+        F: FnMut(&PngRingFrame) -> bool,
+    {
+        let before = self.slots.len();
+        self.slots.retain(|slot| !predicate(slot));
+        before - self.slots.len()
     }
 
     pub fn purge_range(&mut self, t0_ms: i64, t1_ms: i64) -> usize {
@@ -733,6 +813,7 @@ pub struct HoldbackBuffer {
     holdback_ms: i64,
     queue: VecDeque<PendingItem>,
     taint_windows: Vec<(i64, i64)>,
+    omitted_frames: BTreeSet<i64>,
     pub secret_drops: usize,
     pub keystroke_rejects: usize,
     pub taint_drops: usize,
@@ -744,6 +825,7 @@ impl HoldbackBuffer {
             holdback_ms: holdback_ms.max(0),
             queue: VecDeque::new(),
             taint_windows: Vec::new(),
+            omitted_frames: BTreeSet::new(),
             secret_drops: 0,
             keystroke_rejects: 0,
             taint_drops: 0,
@@ -762,15 +844,92 @@ impl HoldbackBuffer {
         self.queue.is_empty()
     }
 
-    fn is_span_tainted(&self, start_ms: i64, end_ms: i64) -> bool {
+    pub(crate) fn is_span_tainted(&self, start_ms: i64, end_ms: i64) -> bool {
         let hi = end_ms.max(start_ms);
         self.taint_windows
             .iter()
             .any(|&(t0, t1)| hi >= t0 && start_ms <= t1)
     }
 
+    pub(crate) fn record_taint_drop(&mut self) {
+        self.taint_drops += 1;
+    }
+
+    /// The live filmstrip addresses pictures by capture time. Removing one
+    /// must also keep a delayed copy out of the ring and the next batch.
+    pub(crate) fn omit_picture(&mut self, ts_ms: i64) {
+        self.omitted_frames.insert(ts_ms);
+        self.queue
+            .retain(|item| !matches!(item, PendingItem::Frame(f) if f.ts_ms == ts_ms));
+    }
+
+    pub(crate) fn excludes_picture(&self, ts_ms: i64) -> bool {
+        self.omitted_frames.contains(&ts_ms) || self.is_span_tainted(ts_ms, ts_ms)
+    }
+
+    /// Removes a recorder-synthesized `before_click` frame still sitting in RAM holdback when a
+    /// delayed explicit `before_click` arrives for the same click. Returns `Some(user_pinned)`
+    /// when a synthetic frame was removed so a pending pin can be transferred.
+    pub(crate) fn remove_synthetic_before_click(
+        &mut self,
+        ts_ms: i64,
+        app: &str,
+        bundle: &str,
+        window_title: &str,
+        url: &str,
+    ) -> Option<bool> {
+        let pos = self.queue.iter().rposition(|item| match item {
+            PendingItem::Frame(f) => {
+                f.ts_ms == ts_ms
+                    && f.trigger == "before_click"
+                    && f.ax_diff.is_empty()
+                    && f.app == app
+                    && f.bundle == bundle
+                    && f.window_title == window_title
+                    && f.url == url
+            }
+            _ => false,
+        })?;
+        match self.queue.remove(pos) {
+            Some(PendingItem::Frame(f)) => Some(f.user_pinned),
+            _ => None,
+        }
+    }
+
+    /// Returns `(start_ms, end_ms)` spans of buffered transcript words overlapping `[lo_ms, hi_ms]`.
+    pub(crate) fn word_spans_in(&self, lo_ms: i64, hi_ms: i64) -> Vec<(i64, i64)> {
+        self.queue
+            .iter()
+            .filter_map(|item| match item {
+                PendingItem::Word(w) => {
+                    let s = w.start_ms;
+                    let e = w.end_ms.max(w.start_ms);
+                    (e >= lo_ms && s <= hi_ms).then_some((s, e))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Drops buffered transcript words overlapping `[t0_ms, t1_ms]` without touching frames/events.
+    pub(crate) fn purge_words_range(&mut self, t0_ms: i64, t1_ms: i64) -> usize {
+        let before = self.queue.len();
+        self.queue.retain(|item| match item {
+            PendingItem::Word(w) => {
+                let s = w.start_ms;
+                let e = w.end_ms.max(w.start_ms);
+                e < t0_ms || s > t1_ms
+            }
+            PendingItem::Frame(_) | PendingItem::Event(_) => true,
+        });
+        let dropped = before - self.queue.len();
+        self.taint_drops += dropped;
+        dropped
+    }
+
     pub fn push_frame(&mut self, frame: PendingFrame) -> Result<bool, &'static str> {
         if contains_secret_anywhere(&[
+            &frame.trigger,
             &frame.window_title,
             &frame.url,
             &frame.ax_diff,
@@ -781,7 +940,7 @@ impl HoldbackBuffer {
             self.secret_drops += 1;
             return Err("secret_detected");
         }
-        if self.is_span_tainted(frame.ts_ms, frame.ts_ms) {
+        if self.excludes_picture(frame.ts_ms) {
             self.taint_drops += 1;
             return Ok(false);
         }
@@ -794,13 +953,17 @@ impl HoldbackBuffer {
             self.keystroke_rejects += 1;
             return Err("keystroke_event_rejected");
         }
-        if contains_secret_anywhere(&[
+        if [
+            &event.kind,
             &event.window_title,
             &event.url,
             &event.detail_json,
             &event.app,
             &event.bundle,
-        ]) {
+        ]
+        .iter()
+        .any(|text| super::contains_sensitive_text(text))
+        {
             self.secret_drops += 1;
             return Err("secret_detected");
         }
@@ -898,3 +1061,6 @@ impl HoldbackBuffer {
         ready
     }
 }
+
+#[cfg(test)]
+mod tests;

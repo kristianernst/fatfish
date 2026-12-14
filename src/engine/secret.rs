@@ -30,7 +30,7 @@ fn looks_secret_scan(text: &str) -> bool {
     let bytes = text.as_bytes();
     // Single-pass byte presence mask lets benign strings (refs, locators, plain prose)
     // skip pattern families whose mandatory trigger bytes are absent.
-    let (
+    let [
         mut has_under,
         mut has_dash,
         mut has_dot,
@@ -39,7 +39,8 @@ fn looks_secret_scan(text: &str) -> bool {
         mut has_colon,
         mut has_eq,
         mut has_at,
-    ) = (false, false, false, false, false, false, false, false);
+        mut has_plus_or_slash,
+    ] = [false; 9];
     for &b in bytes {
         match b {
             b'_' => has_under = true,
@@ -50,6 +51,7 @@ fn looks_secret_scan(text: &str) -> bool {
             b':' => has_colon = true,
             b'=' => has_eq = true,
             b'@' => has_at = true,
+            b'+' | b'/' => has_plus_or_slash = true,
             _ => {}
         }
     }
@@ -151,7 +153,7 @@ fn looks_secret_scan(text: &str) -> bool {
 
     (has_b && bytes.len() >= 26 && has_http_auth_secret(text))
         || (has_colon && has_at && has_url_credentials(text))
-        || has_aws_secret_key(text)
+        || (has_plus_or_slash && has_aws_secret_key(text))
         || ((has_colon || has_eq) && has_kv_secret(text))
 }
 
@@ -807,6 +809,7 @@ mod tests {
             "FAKE Authorization: Basic RkFLRVVTRVI6RkFLRVBBU1NXT1JERkFLRQ==".to_owned(),
             "FAKE password: hunter2hunter2hunter2".to_owned(),
             "FAKE aws secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYFAKEFAKEKEY".to_owned(),
+            "FAKE wJalrXUtnFEMI+K7MDENG+bPxRfiCYFAKEFAKEKEY".to_owned(),
             "FAKE curl -u fakeuser:FAKEPASSWORDfake1234 https://example.invalid".to_owned(),
             ["FAKE google oauth ya29", ".a0FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE"].concat(),
             "FAKE db url postgres://fakeuser:FAKEPASSWORD1234@db.example.invalid:5432/app".to_owned(),

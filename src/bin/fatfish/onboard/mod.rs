@@ -46,6 +46,24 @@ pub(super) struct CmdFail {
 }
 
 impl CmdFail {
+    fn store(error: String) -> Self {
+        // A busy or unreadable database is distinct from a draft that no longer exists.
+        match error.as_str() {
+            "sqlite_query_5" | "sqlite_query_6" | "capture_busy" => {
+                Self::blocked("busy", "Walkthrough is busy. Try again.")
+            }
+            "private_dir_missing"
+            | "private_file_missing"
+            | "session_not_found"
+            | "invalid_session_uuid" => Self::rejected("not_found", error),
+            "not_waiting" => Self::rejected(
+                "not_waiting",
+                "This walkthrough has already started or ended",
+            ),
+            _ => Self::blocked("internal", error),
+        }
+    }
+
     pub(super) fn usage(msg: impl Into<String>) -> Self {
         Self {
             exit: 64,
@@ -96,6 +114,11 @@ const VALUE_FLAGS: &[&str] = &[
     "--home",
     "--wait",
     "--slug",
+    "--session-id",
+    "--expect-sha256",
+    "--answer-id",
+    "--reply-to",
+    "--section",
     "--mode",
     "--hold",
     "--repo",
@@ -169,7 +192,15 @@ impl SubArgs {
                         out.options.push((flag.to_owned(), Some(v.clone())));
                     } else if matches!(
                         flag,
-                        "--crop" | "--export" | "--stdin" | "--confirm" | "--with-images"
+                        "--crop"
+                            | "--export"
+                            | "--stdin"
+                            | "--confirm"
+                            | "--with-images"
+                            | "--desktop"
+                            | "--turns-only"
+                            | "--if-waiting"
+                            | "--remove"
                     ) {
                         out.options.push((flag.to_owned(), None));
                     } else {
@@ -180,6 +211,23 @@ impl SubArgs {
                 word if out.subcommand.is_none() => out.subcommand = Some(word.to_owned()),
                 word => out.positionals.push(word.to_owned()),
             }
+        }
+        if out.has("--remove") && out.subcommand.as_deref() != Some("answer") {
+            return Err(CmdFail::usage("--remove requires onboard answer"));
+        }
+        if out.has("--if-waiting") && out.subcommand.as_deref() != Some("stop") {
+            return Err(CmdFail::usage("--if-waiting requires onboard stop"));
+        }
+        if out.subcommand.as_deref() == Some("review") && !out.positionals.is_empty() {
+            if out.positionals.len() != 1 || out.has("--slug") || out.has("--session-id") {
+                return Err(CmdFail::usage(
+                    "Use one walkthrough link or --slug and --session-id",
+                ));
+            }
+            let (slug, id) = fatfish::onboard::review::parse_link(&out.positionals[0])
+                .map_err(CmdFail::usage)?;
+            out.options.push(("--slug".into(), Some(slug.into())));
+            out.options.push(("--session-id".into(), Some(id.into())));
         }
         Ok(out)
     }
@@ -218,6 +266,7 @@ fn emit_fail(fail: CmdFail, json_out: bool) -> u8 {
             "v": 1,
             "ok": false,
             "code": fail.code,
+            "retryable": fail.code == "busy",
             "error": fail.message,
         });
         let _ = writeln!(io::stdout().lock(), "{line}");
@@ -284,26 +333,44 @@ pub(super) fn require_human_tty(action: &str) -> Result<(), CmdFail> {
     }
 }
 
-pub(super) fn require_human_confirm(action: &str, slug: &str) -> Result<(), CmdFail> {
+pub(super) fn require_human_confirm(
+    action: &str,
+    slug: &str,
+    preview: &str,
+) -> Result<(), CmdFail> {
     require_human_tty("Confirmation")?;
     let mut prompt_line = Zeroizing::new(String::new());
+    let prompt = |out: &mut dyn Write| {
+        write!(
+            out,
+            "{preview}Confirm {action} for onboard:{slug}? [yes/no]: "
+        )
+        .and_then(|_| out.flush())
+        .map_err(|_| {
+            CmdFail::rejected(
+                "confirmation_aborted",
+                "Could not display the confirmation.",
+            )
+        })
+    };
     let read_res = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
     {
         Ok(mut tty) => {
-            let _ = write!(tty, "Confirm {action} for onboard:{slug}? [yes/no]: ");
-            let _ = tty.flush();
+            prompt(&mut tty)?;
             BufReader::new(tty).read_line(&mut prompt_line)
         }
-        Err(_) => {
-            let _ = write!(
-                io::stderr().lock(),
-                "Confirm {action} for onboard:{slug}? [yes/no]: "
-            );
-            let _ = io::stderr().lock().flush();
+        Err(_) if io::stderr().is_terminal() => {
+            prompt(&mut io::stderr().lock())?;
             BufReader::new(io::stdin().lock()).read_line(&mut prompt_line)
+        }
+        Err(_) => {
+            return Err(CmdFail::rejected(
+                "tty_required",
+                "Confirmation needs a visible terminal.",
+            ));
         }
     };
     if read_res.is_err() {
@@ -348,6 +415,30 @@ pub(super) fn parse_hold_24h(args: &SubArgs) -> Result<bool, CmdFail> {
     }
 }
 
+/// Desktop operations are bound to an exact draft, even if a slug is reused.
+fn open_store(
+    args: &SubArgs,
+    root: &Path,
+    key: &[u8; 32],
+    slug: &str,
+    readonly: bool,
+) -> Result<fatfish::onboard::hot::HotStore, CmdFail> {
+    use fatfish::onboard::hot::HotStore;
+    if let Some(id) = args.one("--session-id") {
+        let store = HotStore::open(root, key, id, readonly).map_err(CmdFail::store)?;
+        let meta = store.meta().map_err(CmdFail::store)?;
+        if meta.slug != slug || meta.session_uuid != id || meta.expired_at(now_wall_ms()) {
+            return Err(CmdFail::rejected(
+                "not_found",
+                "Walkthrough link does not match this draft",
+            ));
+        }
+        Ok(store)
+    } else {
+        HotStore::find_by_slug(root, key, slug, readonly).map_err(CmdFail::store)
+    }
+}
+
 fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdFail> {
     let sub = args.subcommand.as_deref().ok_or_else(|| {
         CmdFail::usage("Usage: fatfish onboard <subcommand>. See fatfish onboard --help")
@@ -361,12 +452,23 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
     }
 
     let key = read_agents_key(paths)?;
-    let _ = sweep_expired_sessions(&root, &key, now_wall_ms());
+    // Bound UI reads check expiry in open_store. Do not open and decrypt every
+    // other draft for each interview tick, answer or frame comparison.
+    if args.one("--session-id").is_none()
+        || !(matches!(sub, "preview" | "answer" | "review")
+            || sub == "poll" && args.has("--turns-only"))
+    {
+        let _ = sweep_expired_sessions(&root, &key, now_wall_ms());
+    }
 
     match sub {
         "start" => session::start(args, paths, &root, &key, clock, wait),
+        "attach" => session::attach(args, &root, &key),
+        "review" => inspect::review(args, &root, &key),
+        "preview" => inspect::preview(args, &root, &key),
+        "answer" => inspect::answer(args, &root, &key),
         "record" => session::record(args, &root, &key),
-        "poll" => inspect::poll(args, &root, &key),
+        "poll" => inspect::poll(args, &root, &key, paths, clock, wait),
         "say" => inspect::say_turn(args, &root, &key),
         "stop" => finish::stop(args, &root, &key),
         "scenes" => inspect::scenes(args, &root, &key),
@@ -377,6 +479,7 @@ fn run_onboard(args: &SubArgs, paths: &Paths, wait: Duration) -> Result<u8, CmdF
         "note" => inspect::note(args, &root, &key),
         "notes" => inspect::notes(args, &root, &key),
         "brief" => finish::brief(args, &root, &key),
+        "omit" => finish::omit(args, &root, &key),
         "pin" => finish::pin(args, &root, &key),
         "finish" => finish::finish(args, paths, &root, &key, clock, wait),
         "confirm" => finish::confirm(args, paths, &root, &key, clock, wait),

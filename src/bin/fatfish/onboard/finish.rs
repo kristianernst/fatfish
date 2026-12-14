@@ -9,12 +9,14 @@ use std::time::Duration;
 use fatfish::clock::MonotonicClock;
 use fatfish::engine::{Engine, Paths};
 use fatfish::onboard::compact::{
-    CommitOptions, MAX_BRIEF_BYTES, commit_to_journal, plan_compaction, validate_task_brief_v1,
+    CommitOptions, MAX_BRIEF_BYTES, commit_reviewed_to_journal, plan_compaction,
+    validate_task_brief_v1,
 };
-use fatfish::onboard::hot::{HOLD_24H_MS, HotStore, shred_hot_session};
+use fatfish::onboard::hot::{HOLD_24H_MS, HotMeta, HotStore, shred_hot_session};
 use fatfish::onboard::now_wall_ms;
 use fatfish::onboard::segment::segment_and_align;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::{
@@ -24,13 +26,52 @@ use super::{
 
 pub(super) fn stop(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
-    let now = now_wall_ms();
-    store
-        .set_stopped(now)
-        .map_err(|e| CmdFail::blocked("internal", e))?;
-    let seg = segment_and_align(&store).map_err(|e| CmdFail::blocked("internal", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
+    let guard = store.try_capture_lock().map_err(CmdFail::store)?;
+    // Reviewing a typed interview must never end somebody else's live pipe.
+    if args.has("--if-waiting") {
+        if args.one("--session-id").is_none() {
+            return Err(CmdFail::usage("--if-waiting requires --session-id"));
+        }
+        if guard.is_none() || store.meta().map_err(CmdFail::store)?.status != "waiting_for_person" {
+            return Err(CmdFail::rejected(
+                "not_waiting",
+                "This interview is no longer waiting.",
+            ));
+        }
+    }
+    let status = if guard.is_some() {
+        store.meta().map_err(CmdFail::store)?.status
+    } else {
+        store.request_capture_stop().map_err(CmdFail::store)?
+    };
+    if guard.is_none() || matches!(status.as_str(), "ready_for_confirm" | "committed") {
+        let message = match status.as_str() {
+            "stopping" => {
+                "Finishing the recording. Check `onboard poll` for the stopped state before reviewing."
+            }
+            "stopped" | "ready_for_confirm" | "committed" => "Capture has already stopped.",
+            _ => {
+                return Err(CmdFail::blocked(
+                    "busy",
+                    "Walkthrough is busy. Try stop again.",
+                ));
+            }
+        };
+        if args.json {
+            emit_json(&json!({"v":1, "ok":true, "slug":slug, "status":status}))?;
+        } else {
+            say(message)?;
+        }
+        return Ok(0);
+    }
+
+    // No live pipe owns this draft. This also recovers a recorder that exited
+    // without draining, using only the evidence already written to the store.
+    let seg = segment_and_align(&store).map_err(CmdFail::store)?;
+    if status != "stopped" {
+        store.set_stopped(now_wall_ms()).map_err(CmdFail::store)?;
+    }
     if args.json {
         emit_json(&json!({
             "v": 1,
@@ -48,6 +89,63 @@ pub(super) fn stop(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, Cm
         ))?;
     }
     Ok(0)
+}
+
+/// Keep a recorder from claiming a text-only draft during preview or commit.
+pub(super) fn idle_draft(store: &HotStore) -> Result<(std::fs::File, HotMeta), CmdFail> {
+    let pending = || {
+        CmdFail::rejected(
+            "not_stopped",
+            "Stop the walkthrough and wait for it to finish.",
+        )
+    };
+    let guard = store
+        .try_capture_lock()
+        .map_err(CmdFail::store)?
+        .ok_or_else(pending)?;
+    let meta = store.meta().map_err(CmdFail::store)?;
+    if meta.expired_at(now_wall_ms())
+        || !matches!(
+            meta.status.as_str(),
+            "waiting_for_person" | "stopped" | "ready_for_confirm"
+        )
+    {
+        return Err(pending());
+    }
+    Ok((guard, meta))
+}
+
+fn brief_sha256(markdown: &str) -> String {
+    use std::fmt::Write;
+    let mut digest = String::with_capacity(64);
+    for byte in Sha256::digest(markdown.trim().as_bytes()) {
+        let _ = write!(digest, "{byte:02x}");
+    }
+    digest
+}
+
+fn brief_changed() -> CmdFail {
+    CmdFail::rejected(
+        "brief_changed",
+        "The draft changed. Review it again before confirming.",
+    )
+}
+
+/// Render untrusted prose literally. Never let an escape or a direction override
+/// erase the review, hide a line or manufacture a prompt in the person's terminal.
+fn terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch != '\n'
+            && (ch.is_control()
+                || matches!(ch, '\u{61c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 pub(super) fn brief(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
@@ -68,10 +166,15 @@ pub(super) fn brief(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
             "Usage: fatfish onboard brief --slug <slug> [--stdin | --text \"...\"]",
         ));
     };
+    // The stdin read is bounded. Never accept a truncated prefix just because
+    // the byte at the limit is whitespace and the prefix looks complete.
+    if text.len() > MAX_BRIEF_BYTES {
+        return Err(CmdFail::rejected("invalid_brief", "brief_too_large"));
+    }
     let parsed =
         validate_task_brief_v1(&text).map_err(|e| CmdFail::rejected("invalid_brief", e))?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
+    let (_guard, _) = idle_draft(&store)?;
     store
         .set_draft_brief(&parsed.raw_markdown)
         .map_err(|e| CmdFail::blocked("internal", e))?;
@@ -82,6 +185,7 @@ pub(super) fn brief(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
             "slug": slug,
             "anchors": parsed.anchors,
             "bytes": parsed.raw_markdown.len(),
+            "brief_sha256": brief_sha256(&parsed.raw_markdown),
         }))?;
     } else {
         say(&format!(
@@ -93,6 +197,32 @@ pub(super) fn brief(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
     Ok(0)
 }
 
+/// Removing a picture leaves the spoken and typed parts of that step alone.
+pub(super) fn omit(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
+    let slug = require_slug(args)?;
+    let seq: i64 = args
+        .one("--frame")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| CmdFail::usage("Missing --frame"))?;
+    if args.one("--session-id").is_none() {
+        return Err(CmdFail::usage("Missing --session-id"));
+    }
+    let store = super::open_store(args, root, key, slug, false)?;
+    let (_guard, meta) = idle_draft(&store)?;
+    if meta.status != "stopped" {
+        return Err(CmdFail::rejected(
+            "not_stopped",
+            "Remove frames before finalizing the walkthrough",
+        ));
+    }
+    if !store.omit_frame(seq).map_err(CmdFail::store)? {
+        return Err(CmdFail::rejected("not_found", "Frame not found"));
+    }
+    segment_and_align(&store).map_err(CmdFail::store)?;
+    emit_json(&json!({"v":1, "ok":true,"slug":slug, "removed_frame":seq}))?;
+    Ok(0)
+}
+
 pub(super) fn pin(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
     let seq: i64 = args
@@ -100,8 +230,7 @@ pub(super) fn pin(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, Cmd
         .and_then(|s| s.parse().ok())
         .or_else(|| args.positionals.first().and_then(|s| s.parse().ok()))
         .ok_or_else(|| CmdFail::usage("Usage: fatfish onboard pin --slug <slug> --frame <seq>"))?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
     let ok = store
         .pin_frame(seq)
         .map_err(|e| CmdFail::blocked("internal", e))?;
@@ -135,9 +264,8 @@ pub(super) fn finish(
     let slug = require_slug(args)?;
     let target_frames = parse_keep_frames(args)?;
     let hold_24h = parse_hold_24h(args)?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
-    let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
+    let store = super::open_store(args, root, key, slug, false)?;
+    let (_guard, meta) = idle_draft(&store)?;
     let parsed = validate_task_brief_v1(&meta.draft_brief_md)
         .map_err(|e| CmdFail::rejected("invalid_brief", e))?;
     let plan = plan_compaction(&store, target_frames, true)
@@ -148,6 +276,11 @@ pub(super) fn finish(
         .mark_ready_for_confirm(hold_until)
         .map_err(|e| CmdFail::blocked("internal", e))?;
     let effective_hold = hold_24h || meta.hold_until_ms.is_some();
+    let digest = brief_sha256(&parsed.raw_markdown);
+    let command = format!(
+        "fatfish onboard confirm --slug {slug} --session-id {} --expect-sha256 {digest} --keep-frames {target_frames}",
+        meta.session_uuid
+    );
     if args.json {
         emit_json(&json!({
             "v": 1,
@@ -157,10 +290,12 @@ pub(super) fn finish(
             "hold_24h": effective_hold,
             "anchors": parsed.anchors,
             "compaction_preview": plan,
+            "brief_sha256": digest,
+            "confirm_command": command,
         }))?;
     } else {
         say(&format!(
-            "Ready to confirm {slug}: keeps {} of {} frames ({} mandatory, {}/{} scenes). Run `fatfish onboard confirm --slug {slug}` in a human TTY.",
+            "Ready to confirm {slug}: keeps {} of {} frames ({} mandatory, {}/{} scenes). Run `{command}` in a human TTY.",
             plan.selected_seqs.len(),
             plan.total_eligible,
             plan.mandatory_seqs.len(),
@@ -182,13 +317,55 @@ pub(super) fn confirm(
     let slug = require_slug(args)?;
     let target_frames = parse_keep_frames(args)?;
     let hold_24h = parse_hold_24h(args)?;
-    require_human_confirm("commit", slug)?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
-    let meta = store.meta().map_err(|e| CmdFail::blocked("internal", e))?;
-    let effective_hold = hold_24h || meta.hold_until_ms.is_some();
+    super::require_human_tty("Confirmation")?;
+    let expected = args.one("--expect-sha256");
+    if let Some(hash) = expected
+        && (hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(CmdFail::usage(
+            "--expect-sha256 requires a 64-digit SHA-256 digest",
+        ));
+    }
+    // Let the Mac revoke a draft even while the prompt is on screen. Take a new
+    // lock after the answer, then verify both the draft and the selected pictures.
+    let (reviewed, frames, effective_hold) = {
+        let store = super::open_store(args, root, key, slug, false)?;
+        let (_guard, meta) = idle_draft(&store)?;
+        let digest = brief_sha256(&meta.draft_brief_md);
+        if expected.is_some_and(|hash| !hash.eq_ignore_ascii_case(&digest)) {
+            return Err(brief_changed());
+        }
+        validate_task_brief_v1(&meta.draft_brief_md)
+            .map_err(|e| CmdFail::rejected("invalid_brief", e))?;
+        let frames = plan_compaction(&store, target_frames, false)
+            .map_err(CmdFail::store)?
+            .plan
+            .selected_seqs;
+        let effective_hold = hold_24h || meta.hold_until_ms.is_some();
+        (meta, frames, effective_hold)
+    };
+    let retention = if effective_hold {
+        "Keep the encrypted draft for up to 24 hours."
+    } else {
+        "Remove the draft after saving."
+    };
+    let preview = Zeroizing::new(format!(
+        "\nBrief to save\n\n{}\n\nAlso save {} selected pictures with their screen text and scene references.\nDraft notes and the spoken transcript stay out of the journal. {retention}\n\n",
+        terminal_text(&reviewed.draft_brief_md),
+        frames.len()
+    ));
+    require_human_confirm("commit", slug, &preview)?;
+    let store = super::open_store(args, root, key, slug, false)?;
+    let (_guard, meta) = idle_draft(&store)?;
+    if meta.session_uuid != reviewed.session_uuid
+        || meta.draft_brief_md != reviewed.draft_brief_md
+        || meta.hold_until_ms != reviewed.hold_until_ms
+        || meta.status != reviewed.status
+    {
+        return Err(brief_changed());
+    }
     let mut engine = Engine::open(paths, clock, wait).map_err(CmdFail::from_engine)?;
-    let receipt = commit_to_journal(
+    let receipt = commit_reviewed_to_journal(
         &mut engine,
         root,
         store,
@@ -197,9 +374,13 @@ pub(super) fn confirm(
             hold_24h: effective_hold,
             now_ms: None,
         },
+        Some(&frames),
     )
     .map_err(|e| {
-        if e.contains("secret_detected") || e.starts_with("brief_") || e.contains("refused") {
+        if e == "brief_changed" {
+            brief_changed()
+        } else if e.contains("secret_detected") || e.starts_with("brief_") || e.contains("refused")
+        {
             CmdFail::rejected("rejected", e)
         } else {
             CmdFail::blocked("internal", e)
@@ -230,9 +411,8 @@ pub(super) fn confirm(
 
 pub(super) fn discard(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
-    require_human_confirm("discard", slug)?;
-    let store = HotStore::find_by_slug(root, key, slug, false)
-        .map_err(|e| CmdFail::rejected("not_found", e))?;
+    require_human_confirm("discard", slug, "")?;
+    let store = super::open_store(args, root, key, slug, false)?;
     let uuid = store.session_uuid().to_owned();
     drop(store);
     let report = shred_hot_session(root, &uuid).map_err(|e| CmdFail::blocked("internal", e))?;

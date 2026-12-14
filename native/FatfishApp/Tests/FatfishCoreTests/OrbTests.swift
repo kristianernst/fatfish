@@ -39,13 +39,13 @@ import Testing
         #expect(zip(Self.profile, Self.profile.dropFirst()).allSatisfy { $0 >= $1 })
     }
 
-    @Test func aHairlineUnderTwoPointsThenAFaintBloom() {
+    @Test func aSoftRimFadesIntoABlurredBlueEdge() {
         #expect(Self.profile[0] == 1)
-        #expect(Self.profile[Int(1.0 * EdgeGlow.resolution)] == 1)
-        #expect(Self.tint(at: 1) > 0.55)
-        #expect(Self.tint(at: 2) < 0.2)
-        #expect(Self.tint(at: 10) < 0.04)
-        #expect(Self.tint(at: 16) < 0.01)
+        #expect(Self.profile[1] < 1)
+        #expect((0.48...0.54).contains(Self.tint(at: 1)))
+        #expect((0.28...0.34).contains(Self.tint(at: 2)))
+        #expect((0.04...0.06).contains(Self.tint(at: 10)))
+        #expect(Self.tint(at: 16) < 0.011)
     }
 
     /// The glow is bound to capture, never to what the orb shows.

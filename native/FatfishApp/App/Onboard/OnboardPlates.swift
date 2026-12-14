@@ -33,7 +33,7 @@ struct OnboardHUDPlate: View {
             // A white page under the orb in both schemes: where a dark capsule has to hold its own.
             window(.document, "RFC 0042: Brief objects", width: 700).environment(\.colorScheme, .light).offset(x: 520, y: 54)
             MenuBarStandIn()
-            DreamyEdgeHue(isCaptureActive: model.onboard.flow.isCaptureActive)
+            DreamyEdgeHue(isCaptureActive: model.onboard.showsCaptureGlow)
             OrbHUD(openApp: {})
                 .padding(.top, 26 + Metric.orbInset)
                 .padding(.trailing, Metric.orbInset + 8)

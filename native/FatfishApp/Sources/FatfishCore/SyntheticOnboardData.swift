@@ -3,6 +3,7 @@ import Foundation
 /// A made-up `/onboard` walkthrough for `--synthetic`, the plates and the tests, on the same
 /// invented work as SyntheticFatfishData. Nothing here was captured or heard.
 public enum SyntheticOnboardData {
+    public static let sessionID = "5d02c11e-0000-4000-8000-000000000033"
     public static let slug = "payment-step-5d02c1"
     static let startMs = Int64(SyntheticFatfishData.now.timeIntervalSince1970 * 1000)
 
@@ -92,9 +93,12 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         var stopped = false
         var seq: Int64 = 0
         var frames: [Stored<OnboardWireMessage.Frame>] = []
+        var omittedTimes = Set<Int64>()
         var events: [Stored<OnboardWireMessage.Event>] = []
         var words: [Stored<(startMs: Int64, endMs: Int64, word: String, confidence: Double, pass: Int)>] = []
         var turns: [Stored<(role: String, text: String)>] = []
+        var answers: [Int64: OnboardAnswer] = [:]
+        var questions: [Int64: OnboardQuestion] = [:]
         var draft = ""
         var linesRead = 0
         var keystrokeRejects = 0
@@ -105,6 +109,28 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         mutating func next() -> Int64 {
             seq += 1
             return seq
+        }
+
+        func turnRows(after: Int64 = 0) -> [[String: Any]] {
+            turns.filter { $0.seq > after && (after > 0 || $0.value.role != "withdrawn") }.map { stored in
+                var row: [String: Any] = ["seq": stored.seq, "role": stored.value.role, "text": stored.value.text]
+                if let answer = answers[stored.seq] {
+                    var fields: [String: Any] = ["id": answer.id.uuidString.lowercased(), "section": answer.section]
+                    if let frame = answer.frameSeq, frames.contains(where: { $0.seq == frame }) {
+                        fields["frame_seq"] = frame
+                    }
+                    if let reply = answer.replyTo { fields["reply_to"] = reply }
+                    row["answer"] = fields
+                }
+                if let question = questions[stored.seq] {
+                    var fields: [String: Any] = ["section": question.section]
+                    if let frame = question.frameSeq, frames.contains(where: { $0.seq == frame }) {
+                        fields["frame_seq"] = frame
+                    }
+                    row["question"] = fields
+                }
+                return row
+            }
         }
 
         mutating func taint(from start: Int64, to end: Int64) {
@@ -144,17 +170,23 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         switch (arguments.first, arguments.dropFirst().first) {
         case ("session", "status"):
             return Self.line(["active": atTerminal, "paused": false])
-        case ("onboard", "start"):
-            let mode = value("--mode") ?? "walkthrough"
-            session = Session(slug: SyntheticOnboardData.slug, mode: mode)
+        case ("onboard", "start"), ("onboard", "attach"):
+            if arguments[1] == "start" {
+                session = Session(slug: SyntheticOnboardData.slug, mode: value("--mode") ?? "walkthrough")
+            } else if session?.slug != value("--slug") || value("--session-id") != SyntheticOnboardData.sessionID {
+                return Self.refusal("not_found")
+            } else if session?.status != "waiting_for_person" {
+                return Self.refusal("not_waiting")
+            }
             return Self.line([
-                "slug": SyntheticOnboardData.slug,
+                "slug": SyntheticOnboardData.slug, "session_uuid": SyntheticOnboardData.sessionID,
                 "initial_guess": [
                     "repo": "checkout-web", "branch": "payment-step",
                     "dirty_files": ["M src/PaymentForm.tsx", "M src/CvcHint.tsx"],
                 ] as [String: Any],
             ])
         case ("onboard", let command?):
+            if let id = value("--session-id"), id != SyntheticOnboardData.sessionID { return Self.refusal("not_found") }
             guard var open = session, open.slug == value("--slug") else { return Self.refusal("not_found") }
             defer { if session != nil { session = open } }
             return onboard(command, &open, arguments: arguments, value: value, stdin: stdin)
@@ -165,13 +197,89 @@ public actor SyntheticOnboardBackend: FatfishBackend {
 
     private func onboard(_ command: String, _ open: inout Session, arguments: [String], value: (String) -> String?, stdin: Data?) -> Data {
         switch command {
+        case "stop":
+            guard open.status == "waiting_for_person" else { return Self.refusal("not_waiting") }
+            open.stopped = true
+            open.status = "stopped"
+            return Self.line(["slug": open.slug, "status": open.status])
+        case "pin", "omit":
+            guard let seq = value("--frame").flatMap(Int64.init), let index = open.frames.firstIndex(where: { $0.seq == seq }) else {
+                return Self.refusal("not_found")
+            }
+            if command == "pin" {
+                open.frames[index].value.userPinned = true
+            } else {
+                open.frames.remove(at: index)
+            }
+            return Self.line(["slug": open.slug])
+        case "review":
+            guard open.stopped else { return Self.refusal("review_unavailable") }
+            let refs = open.frames.map { [$0.value.tsMs, $0.seq] }
+            let shipping = open.frames.first { $0.value.tsMs == SyntheticOnboardData.frames[2].tsMs }
+            let payment = open.frames.first { $0.value.tsMs == SyntheticOnboardData.frames[3].tsMs }
+            var steps: [[String: Any]] = []
+            if let payment {
+                var step: [String: Any] = [
+                    "scene": 1, "kind": "click", "observation": "Opened the payment step in Design",
+                    "visible": "Apple Pay · Pay by card", "spoken": open.words.map(\.value.word).joined(separator: " "),
+                    "after_frame": payment.seq, "action_seq": 1, "visible_status": shipping == nil ? "snapshot" : "diff",
+                ]
+                if let shipping {
+                    step["before_frame"] = shipping.seq
+                    step["click_point"] = ["frame_seq": shipping.seq, "x": 320, "y": 344, "width": 640, "height": 400] as [String: Any]
+                }
+                steps.append(step)
+            }
+            if let document = open.frames.first(where: { $0.value.tsMs == SyntheticOnboardData.frames[1].tsMs }) {
+                steps.append(["scene": 2, "observation": "Viewed the design brief in Browser",
+                    "visible": "Brief objects", "spoken": "", "after_frame": document.seq, "action_seq": 2])
+            }
+            return Self.line(["session_uuid": SyntheticOnboardData.sessionID, "slug": open.slug, "status": open.status,
+                              "frame_refs": refs, "steps": steps, "turns": open.turnRows(),
+                              "pinned_frames": open.frames.filter(\.value.userPinned).map(\.seq)])
+        case "preview":
+            guard open.stopped, let seq = value("--frame").flatMap(Int64.init),
+                let frame = open.frames.first(where: { $0.seq == seq }) else { return Self.refusal("not_found") }
+            return Self.line(["session_uuid": SyntheticOnboardData.sessionID, "seq": seq, "ts_ms": frame.value.tsMs,
+                              "png": frame.value.png.base64EncodedString()])
+        case "answer":
+            guard let raw = value("--answer-id"), let id = UUID(uuidString: raw) else { return Self.refusal("usage") }
+            var reply: [String: Any] = ["answer_id": raw, "session_uuid": SyntheticOnboardData.sessionID]
+            let old = open.answers.first { $0.value.id == id }?.key
+            if !arguments.contains("--remove") {
+                guard let section = TaskBrief.Section.allCases.first(where: { $0.wireName == value("--section") }),
+                    let stdin else { return Self.refusal("usage") }
+                let text = String(decoding: stdin, as: UTF8.self)
+                if Self.looksSecret(text) { return Self.refusal("secret_detected") }
+                let frame = value("--frame").flatMap(Int64.init)
+                if let frame, !open.stopped || !open.frames.contains(where: { $0.seq == frame }) {
+                    return Self.refusal("frame_unavailable")
+                }
+                let replying = value("--reply-to").flatMap(Int64.init)
+                if let replying, !open.turns.contains(where: { $0.seq == replying && $0.value.role == "agent" }) {
+                    return Self.refusal("question_unavailable")
+                }
+                let seq = open.next()
+                open.answers[seq] = OnboardAnswer(id: id, section: section, frameSeq: frame, replyTo: replying)
+                open.turns.append(Stored(seq: seq, value: ("human", text)))
+                reply["seq"] = seq
+            } else if let old, let section = open.answers[old]?.briefSection {
+                if open.turns.contains(where: { $0.seq == old && $0.value.role == "withdrawn" }) { return Self.line(reply) }
+                let seq = open.next()
+                open.answers[seq] = OnboardAnswer(id: id, section: section)
+                open.turns.append(Stored(seq: seq, value: ("withdrawn", "")))
+            }
+            if let old {
+                open.answers.removeValue(forKey: old)
+                open.turns.removeAll { $0.seq == old }
+            }
+            open.draft = ""
+            return Self.line(reply)
         case "poll":
             let after = value("--after-seq").flatMap { Int64($0) } ?? 0
             return Self.line([
-                "cursor": open.seq,
-                "turns": open.turns.filter { $0.seq > after }.map { stored -> [String: Any] in
-                    ["seq": stored.seq, "role": stored.value.role, "text": stored.value.text]
-                },
+                "cursor": open.seq, "status": open.status,
+                "turns": open.turnRows(after: after),
             ])
         case "say":
             let rawText: String? = arguments.contains("--stdin")
@@ -180,6 +288,16 @@ public actor SyntheticOnboardBackend: FatfishBackend {
             guard let text = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return Self.refusal("usage") }
             if Self.looksSecret(text) { return Self.refusal("secret_detected") }
             let role = value("--role") ?? "agent"
+            if let section = value("--section") {
+                guard role == "agent", TaskBrief.Section.allCases.contains(where: { $0.wireName == section }) else {
+                    return Self.refusal("usage")
+                }
+                let frame = value("--frame").flatMap(Int64.init)
+                if let frame, !open.stopped || !open.frames.contains(where: { $0.seq == frame }) {
+                    return Self.refusal("frame_unavailable")
+                }
+                open.questions[open.seq + 1] = OnboardQuestion(section: section, frameSeq: frame)
+            }
             let seq = open.next()
             open.turns.append(Stored(seq: seq, value: (role, text)))
             return Self.line(["seq": seq])
@@ -191,6 +309,9 @@ public actor SyntheticOnboardBackend: FatfishBackend {
             return Self.line(["slug": open.slug])
         case "confirm":
             guard atTerminal else { return Self.refusal("tty_required") }
+            if let expected = value("--expect-sha256"), expected != OnboardClient.briefDigest(open.draft) {
+                return Self.refusal("brief_changed")
+            }
             guard !open.draft.isEmpty else { return Self.refusal("rejected") }
             committed[open.slug] = (open.mode, open.draft)
             session = nil
@@ -237,6 +358,10 @@ public actor SyntheticOnboardBackend: FatfishBackend {
         case .stop:
             open.stopped = true
             open.status = "stopped"
+        case .taint(let tsMs, 0, .removed):
+            open.taintEvents += 1
+            open.omittedTimes.insert(tsMs)
+            open.frames.removeAll { $0.value.tsMs == tsMs }
         case .taint(let tsMs, let windowMs, _):
             open.taintEvents += 1
             open.taint(from: tsMs - max(windowMs, 0), to: tsMs)
@@ -245,6 +370,7 @@ public actor SyntheticOnboardBackend: FatfishBackend {
                 ?? tsMs.flatMap { ts in open.frames.indices.min { abs(open.frames[$0].value.tsMs - ts) < abs(open.frames[$1].value.tsMs - ts) } }
             if let index { open.frames[index].value.userPinned = true }
         case .frame(let frame):
+            if open.omittedTimes.contains(frame.tsMs) { break }
             if open.paused {
                 open.pausedDrops += 1
             } else if Self.looksSecret(frame.windowTitle) || Self.looksSecret(frame.url) {

@@ -56,9 +56,17 @@ public struct TaskBrief: Hashable, Sendable {
         case doneWhen = "Done when"
         case doNotTouch = "Do not touch"
         case openQuestions = "Open questions"
+        /// Explicit freeform notes are context, not answers to unseen questions.
+        case notes = "Walkthrough notes"
+
+        public static let interview = allCases.filter { $0 != .notes }
     }
 
-    public var title: String
+    public var title: String {
+        didSet { titleSource = nil }
+    }
+    /// A handoff title derived from recent work must follow the sentence that supplied it.
+    private var titleSource: BriefSentence.ID?
     public private(set) var sentences: [BriefSentence]
     /// Oldest first.
     public private(set) var evidence: [EvidenceFrame]
@@ -108,14 +116,17 @@ public struct TaskBrief: Hashable, Sendable {
             anchorLines.append("- \(clean)")
         }
         let anchorBody = anchorLines.isEmpty ? "- None." : anchorLines.joined(separator: "\n")
-        return [
+        var sections = [
             "## Goal\n\(confirmed(.goal, fallback: "- None specified."))",
             "## Why\n\(confirmed(.why, fallback: "- None specified."))",
             "## Decisions\n\(confirmed(.doneWhen, fallback: "- None specified."))",
             "## Do not touch\n\(confirmed(.doNotTouch, fallback: "- None specified."))",
             "## Open questions\n\(confirmed(.openQuestions, fallback: "- None."))",
-            "## Anchors\n\(anchorBody)",
-        ].joined(separator: "\n\n")
+        ]
+        let notes = sentences(in: .notes).filter { $0.state == .confirmed }.map { "- " + $0.text }
+        if !notes.isEmpty { sections.append("## Walkthrough notes\n" + notes.joined(separator: "\n")) }
+        sections.append("## Anchors\n\(anchorBody)")
+        return sections.joined(separator: "\n\n")
     }
 
     /// Mirrors `compact.rs::validate_task_brief_v1`. Returns `nil` when valid, or the
@@ -165,7 +176,7 @@ public struct TaskBrief: Hashable, Sendable {
             .trimmingCharacters(in: .whitespaces)
             .lowercased()
         switch normalized {
-        case "goal", "why", "decisions", "constraints", "do not touch", "open questions", "anchors":
+        case "goal", "why", "decisions", "constraints", "do not touch", "open questions", "walkthrough notes", "anchors":
             return normalized
         default:
             if normalized.hasPrefix("constraints") || normalized.hasPrefix("do not touch") {
@@ -208,11 +219,6 @@ public struct TaskBrief: Hashable, Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sanitizedTitle.isEmpty else { return nil }
 
-        let currentTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if currentTitle.isEmpty || currentTitle == "Task brief" {
-            title = sanitizedTitle
-        }
-
         let appLabel = moment.items.first?.appFilterDisplayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let firstExcerpt: String? = moment.items.first.flatMap { item in
             let firstLine = item.body
@@ -240,8 +246,14 @@ public struct TaskBrief: Hashable, Sendable {
             return nil
         }
 
-        let targetSection: Section = sentences(in: .goal).isEmpty ? .goal : .why
-        return add(sanitizedSentence, to: targetSection, state: .confirmed)
+        let targetSection: Section = sentences(in: .goal).contains { $0.state != .redacted } ? .why : .goal
+        guard let id = add(sanitizedSentence, to: targetSection, state: .confirmed) else { return nil }
+        let currentTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if currentTitle.isEmpty || currentTitle == "Task brief" {
+            title = sanitizedTitle
+            titleSource = id
+        }
+        return id
     }
 
     /// Returns false when no sentence has that id.
@@ -270,12 +282,17 @@ public struct TaskBrief: Hashable, Sendable {
     public mutating func delete(_ id: BriefSentence.ID) -> Bool {
         guard let index = sentences.firstIndex(where: { $0.id == id }) else { return false }
         sentences.remove(at: index)
+        if id == titleSource { title = "Task brief" }
         return true
     }
 
     private mutating func set(_ id: BriefSentence.ID, _ change: (inout BriefSentence) -> Void) -> Bool {
         guard let index = sentences.firstIndex(where: { $0.id == id }) else { return false }
+        let previous = sentences[index].text
         change(&sentences[index])
+        if id == titleSource, sentences[index].state != .confirmed || sentences[index].text != previous {
+            title = "Task brief"
+        }
         return true
     }
 
