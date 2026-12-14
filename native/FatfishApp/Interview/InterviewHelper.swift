@@ -16,8 +16,11 @@ private struct TokenResponse: Decodable {
               let refresh = refresh_token ?? previous?.refresh, valid(refresh),
               expires_in > 0, expires_in <= 31 * 86_400 else { throw InterviewIssue.verification }
         let scopes = scope.map { Set($0.split(separator: " ").map(String.init)) } ?? previous?.scopes ?? []
+        // A refresh response may contain an unverified ID token. Keep the
+        // last identity verified during interactive sign-in, even if expired.
         return Connection.Session(access: access_token, refresh: refresh,
-                                  expires: now.addingTimeInterval(expires_in), scopes: scopes)
+                                  expires: now.addingTimeInterval(expires_in), scopes: scopes,
+                                  idTokenHint: previous?.idTokenHint)
     }
 }
 
@@ -63,7 +66,9 @@ struct InterviewHelper {
         let returning = try selected.map { try accounts.find($0) }
         guard returning != nil || accounts.connections.count < 16 else { throw InterviewIssue.storage }
         try file.save(accounts) // Persist the installation ID before leaving the app.
-        let attempt = SignIn(host: accounts.host, returningClient: returning.map { accounts.connections[$0].clientID })
+        let connection = returning.map { accounts.connections[$0] }
+        let attempt = SignIn(host: accounts.host, returningClient: connection?.clientID,
+                             idTokenHint: connection?.session?.idTokenHint)
         let grant = try await authorize(attempt)
         let index: Int
         if let returning {
@@ -92,7 +97,8 @@ struct InterviewHelper {
         if let subject = accounts.connections[index].subject, subject != identity.subject {
             throw InterviewIssue.wrongAccount
         }
-        let session = try response.session(now: now())
+        var session = try response.session(now: now())
+        session.idTokenHint = jwt
         accounts.connections[index].subject = identity.subject
         accounts.connections[index].email = identity.email
         accounts.connections[index].session = session

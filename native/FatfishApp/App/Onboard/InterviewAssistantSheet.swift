@@ -156,8 +156,8 @@ struct InterviewAssistantSheet: View {
                     .buttonStyle(PillButtonStyle(kind: .primary))
                     .accessibilityHint("Opens your browser. This does not send any task material.")
                 Text(onboard.flow.isCaptureActive
-                    ? "Signing in pauses this walkthrough. Resume when you’re ready."
-                    : "Sign-in opens your browser. Your session is saved on this Mac until you sign out.")
+                    ? "Sign-in pauses sharing and opens your browser. This Mac saves your session in a private, unencrypted file until you sign out."
+                    : "Sign-in opens your browser. This Mac saves your session in a private, unencrypted file until you sign out.")
                     .font(.quiet).foregroundStyle(palette.ink2.color).fixedSize(horizontal: false, vertical: true)
             }
         }

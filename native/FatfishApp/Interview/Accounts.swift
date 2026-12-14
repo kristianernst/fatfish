@@ -15,6 +15,9 @@ struct Connection: Codable, Sendable {
         let refresh: String
         let expires: Date
         let scopes: Set<String>
+        // Only a previously verified identity may preselect an account. Keep
+        // it in the session so signing out erases it with the other tokens.
+        var idTokenHint: String?
 
         var permitsQuestions: Bool {
             scopes.isSuperset(of: ["resource.invoke", "chatgpt.tokens.use.direct"])

@@ -110,6 +110,38 @@ struct InterviewRoundTripTests {
                                        "client_id": "oaiapp_fixture"]))
     }
 
+    @Test func onlyTheVerifiedIdentityOfASignedInRegistrationCanHintReauthorization() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let rotation = Data(#"{"token_type":"Bearer","access_token":"rotated","refresh_token":"never-in-browser","id_token":"unchecked","expires_in":3600}"#.utf8)
+        let http = FixtureTransport([
+            .success(try Self.tokens(duration: 45)), .success(Data()),
+            .success(rotation), .success(Self.models), .success(Data()),
+        ])
+        var app = try helper(folder, transport: http)
+        let login = await app.run(.signIn(account: nil))
+        let id = try #require(login.selected)
+        #expect(await app.run(.models(account: id)).models.count == 2)
+        app.authorize = { attempt in
+            let url = try attempt.authorizationURL(redirect: "http://127.0.0.1:55678/auth/callback")
+            #expect(url.host == "auth.openai.com")
+            #expect(url.absoluteString.contains("id_token_hint=synthetic"))
+            #expect(!url.absoluteString.contains("unchecked"))
+            #expect(!url.absoluteString.contains("never-in-browser"))
+            #expect(!url.absoluteString.contains("rotated"))
+            throw InterviewIssue.cancelled
+        }
+        #expect(await app.run(.signIn(account: id)).issue == .cancelled)
+        #expect(await app.run(.signOut(account: id)).issue == nil)
+        app.authorize = { attempt in
+            let url = try attempt.authorizationURL(redirect: "http://127.0.0.1:55678/auth/callback")
+            #expect(!url.absoluteString.contains("id_token_hint"))
+            throw InterviewIssue.cancelled
+        }
+        #expect(await app.run(.signIn(account: id)).issue == .cancelled)
+        #expect(await app.run(.signIn(account: nil)).issue == .cancelled)
+    }
+
     @Test func registrationSurvivesExpiredCodeWithoutAuthorizingAnything() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }

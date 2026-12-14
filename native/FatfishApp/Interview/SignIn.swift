@@ -12,6 +12,7 @@ struct Grant: Equatable, Sendable {
 struct SignIn: Sendable {
     let host: UUID
     let returningClient: String?
+    var idTokenHint: String?
     let verifier = random()
     let state = random()
     let nonce = random()
@@ -30,7 +31,11 @@ struct SignIn: Sendable {
             "state": state, "nonce": nonce, "code_challenge_method": "S256",
             "code_challenge": Data(SHA256.hash(data: Data(verifier.utf8))).base64URL,
         ]
-        if returningClient == nil { parameters["agent_name_hint"] = "Fatfish" }
+        if returningClient == nil {
+            parameters["agent_name_hint"] = "Fatfish"
+        } else if let idTokenHint {
+            parameters["id_token_hint"] = idTokenHint
+        }
         guard let url = URL(string: OpenAIRoute.authorize + "?" + OpenAIRoute.encoded(parameters)) else {
             throw InterviewIssue.unavailable
         }
