@@ -27,9 +27,8 @@ public enum OnboardMode: String, Hashable, Sendable {
 /// hot.db, journal.db or the key, and it starts no capture: `start` only makes a session that waits
 /// for the person.
 ///
-/// `confirm`, `discard` and `fatfish session start` ask for a human terminal (onboard.rs
-/// require_human_tty). Run from an app they are refused with `tty_required`, which a caller shows
-/// as `OnboardNotice.terminalNeeded`.
+/// A bound Mac save can request a native review owned by the journal writer.
+/// A plain pipe never grants approval. Older CLIs offer the terminal fallback.
 public actor OnboardClient {
     private let backend: any FatfishBackend
     private let draft: OnboardLink?
@@ -56,6 +55,36 @@ public actor OnboardClient {
         guard result.sessionUuid == draft.sessionID, result.slug == draft.slug,
             result.status == "stopped" || result.status == "ready_for_confirm" else { throw .unreadable }
         return result
+    }
+
+    public func savedTasks() async throws(FatfishError) -> [SavedTaskEntry] {
+        struct Reply: Decodable { let tasks: [SavedTaskEntry] }
+        let reply: Reply = try await run(["onboard", "saved"])
+        guard reply.tasks.count <= 12, Set(reply.tasks.map(\.id)).count == reply.tasks.count else { throw .unreadable }
+        return reply.tasks
+    }
+
+    public func savedTask() async throws(FatfishError) -> SavedTask {
+        guard let draft else { throw .usage }
+        let result: SavedTask = try await run(["onboard", "review", "--slug", draft.slug], slug: draft.slug)
+        guard result.link == draft else { throw .unreadable }
+        return result
+    }
+
+    public func savedPicture(_ frame: SavedTask.Frame) async throws(FatfishError) -> Data {
+        struct Reply: Decodable {
+            let sessionUuid, status: String
+            let seq: Int64
+            let width, height: Int
+            let png: Data
+        }
+        guard let draft, frame.seq > 0 else { throw .usage }
+        let result: Reply = try await run(["onboard", "preview", "--slug", draft.slug, "--frame", String(frame.seq)], slug: draft.slug)
+        guard result.status == "committed", result.sessionUuid == draft.sessionID,
+              frame.seq == result.seq, frame.width == result.width, frame.height == result.height,
+              result.png.count <= 4 * 1_024 * 1_024,
+              result.png.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) else { throw .unreadable }
+        return result.png
     }
 
     public func endInterview() async throws(FatfishError) {
@@ -148,14 +177,19 @@ public actor OnboardClient {
         return SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    public func confirm(slug: String, reviewing markdown: String? = nil) async throws(FatfishError) -> OnboardConfirm {
+    public func confirm(slug: String, reviewing markdown: String? = nil, desktop: Bool = false) async throws(FatfishError) -> OnboardConfirm {
         var command = ["onboard", "confirm", "--slug", slug]
+        if desktop {
+            guard draft != nil, let markdown, TaskBrief.validateV1(markdown) == nil else { throw .usage }
+            command.append("--desktop")
+        }
         if let markdown { command += ["--expect-sha256", Self.briefDigest(markdown)] }
         return try await run(command, slug: slug)
     }
 
-    public func discard(slug: String) async throws(FatfishError) -> OnboardDiscard {
-        try await run(["onboard", "discard", "--slug", slug], slug: slug)
+    public func discard(slug: String, desktop: Bool = false) async throws(FatfishError) -> OnboardDiscard {
+        guard !desktop || draft != nil else { throw .usage }
+        return try await run(["onboard", "discard", "--slug", slug] + (desktop ? ["--desktop"] : []), slug: slug)
     }
 
     /// mod.rs validate_slug: lowercase letters, digits, `-` and `_`, 64 at most, not starting with a mark.
@@ -172,6 +206,12 @@ public actor OnboardClient {
             guard slug == draft.slug else { throw .usage }
             command += ["--session-id", draft.sessionID]
         }
-        return try RPCCodec.result(R.self, stdout: try await backend.run(command + ["--json"], stdin: stdin))
+        do {
+            return try RPCCodec.result(R.self, stdout: try await backend.run(command + ["--json"], stdin: stdin))
+        } catch .usage where arguments.contains("--desktop") {
+            // A pre-desktop engine rejects the flag. Keep the existing, digest-bound
+            // Terminal path available. Never retry a write without human review.
+            throw .refused(code: "tty_required")
+        }
     }
 }

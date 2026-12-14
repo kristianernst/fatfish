@@ -612,6 +612,52 @@ private func makeTinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
 /// a build of this checkout: its `init` writes a key file under the test's own folder, nothing else.
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["FATFISH_TEST_BIN"] != nil))
 struct RealFatfishTests {
+    @Test func interviewFindsOneTaskAcrossUnfilteredJournalItems() async throws {
+        let binary = try #require(ProcessInfo.processInfo.environment["FATFISH_TEST_BIN"])
+        let fake = try FakeFatfish("""
+            root="$(dirname "$0")"
+            exec /usr/bin/env -i HOME="$root" PATH=/usr/bin:/bin '\(binary)' "$@" --home "$root/journal"
+            """)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        defer { transport.shutdown() }
+        let client = FatfishClient(backend: transport)
+        _ = try await client.initialize()
+        try await client.setSource(.window, .enable)
+        try await client.setSource(.note, .enable)
+        for (app, title, body) in [
+            ("Linear", "ENG-142 Keep wallets above the card form", "Buyers should see their preferred wallet immediately."),
+            ("TextEdit", "BILL-77 Invoice retries", "Handle failed webhooks with exponential backoff."),
+            ("Figma", "Checkout redesign", "ENG-142 Wallet buttons before card number, expiry and CVC."),
+            ("Visual Studio Code", "PaymentStep.tsx", "// ENG-142 Render WalletButtons above CardForm.")
+        ] {
+            let payload = try #require(WindowCaptureBridge.encodePayload(
+                app: AppIdentity(name: app, bundleID: nil), windowTitle: title, nodes: [
+                    .init(depth: 0, role: "AXWindow", title: title),
+                    .init(depth: 1, role: "AXTextArea", value: body)
+                ], image: nil))
+            guard case .saved = await client.capture(window: payload, app: app) else {
+                Issue.record("Missing fixture for \(app)")
+                return
+            }
+        }
+        guard case .saved = await client.note("ENG-142 Verify the checkout placement on a narrow window.") else {
+            Issue.record("Missing note fixture")
+            return
+        }
+        #expect(try await client.moments(in: .pictures).isEmpty)
+        let history = try await InterviewHistory.read(from: client)
+        #expect(history.recent.count == 5)
+        let suggestion = try #require(history.suggestions.first)
+        #expect(suggestion.title.contains("ENG-142"))
+        #expect(suggestion.moments.count >= 3)
+        let items = suggestion.moments.flatMap(\.items)
+        #expect(!items.contains { ($0.title + $0.body).contains("BILL-77") })
+        #expect(items.contains { $0.feeder == .note })
+        #expect(items.contains { $0.feeder == .window })
+        #expect(fake.spawns.filter { $0 == "rpc" }.count == 1)
+    }
+
     @Test func captureSwitchUpdatesWarmSyncAndPreservesSavedWork() async throws {
         let binary = try #require(ProcessInfo.processInfo.environment["FATFISH_TEST_BIN"])
         // Isolate both the journal and the collectors. --home alone only moves the journal.

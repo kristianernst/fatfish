@@ -64,6 +64,9 @@ public struct OnboardPrompt: Identifiable, Hashable, Sendable {
     public let turnSeq: Int64?
     public let frameSeq: Int64?
 
+    public var isChatGPTQuestion: Bool { id.hasPrefix("chatgpt-") }
+    public var isOrbQuestion: Bool { turnSeq != nil || isChatGPTQuestion || id.hasPrefix("live-") }
+
     public init(id: String, section: TaskBrief.Section, text: String, turnSeq: Int64? = nil, frameSeq: Int64? = nil) {
         self.id = id
         self.section = section
@@ -81,7 +84,7 @@ public struct OnboardPrompt: Identifiable, Hashable, Sendable {
     /// Ask about the picture in view without turning captured text into a
     /// question, implying that a click succeeded, or replacing an agent turn.
     public func about(_ step: WalkthroughReview.Step) -> Self {
-        guard turnSeq == nil, frameSeq == nil, let frame = step.reference else { return self }
+        guard !isOrbQuestion, frameSeq == nil, let frame = step.reference else { return self }
         let question: String
         switch section {
         case .why where step.kind == "click":

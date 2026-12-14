@@ -5,6 +5,7 @@ import Foundation
 public enum SyntheticOnboardData {
     public static let sessionID = "5d02c11e-0000-4000-8000-000000000033"
     public static let slug = "payment-step-5d02c1"
+    public static let history = InterviewHistory(moments: SyntheticFatfishData.moments, now: SyntheticFatfishData.now)
     static let startMs = Int64(SyntheticFatfishData.now.timeIntervalSince1970 * 1000)
 
     /// The window in front when `/onboard` opens.
@@ -185,8 +186,25 @@ public actor SyntheticOnboardBackend: FatfishBackend {
                     "dirty_files": ["M src/PaymentForm.tsx", "M src/CvcHint.tsx"],
                 ] as [String: Any],
             ])
+        case ("onboard", "saved"):
+            let rows = committed.keys.sorted().map { slug in [
+                "app_link": "fatfish://onboard/\(slug)/\(SyntheticOnboardData.sessionID)",
+                "title": "Payment step", "committed_at": "2026-04-04T11:00:00.000Z",
+            ] }
+            return Self.line(["tasks": rows])
         case ("onboard", let command?):
             if let id = value("--session-id"), id != SyntheticOnboardData.sessionID { return Self.refusal("not_found") }
+            if session == nil, let slug = value("--slug"), let saved = committed[slug],
+               value("--session-id") == SyntheticOnboardData.sessionID {
+                if command == "poll", arguments.contains("--turns-only") {
+                    return Self.line(["status": "committed", "cursor": 0, "turns": []])
+                }
+                if command == "review" {
+                    return Self.line(["status": "committed", "slug": slug, "session_uuid": SyntheticOnboardData.sessionID,
+                        "app_link": "fatfish://onboard/\(slug)/\(SyntheticOnboardData.sessionID)",
+                        "brief": saved.brief, "frame_refs": []])
+                }
+            }
             guard var open = session, open.slug == value("--slug") else { return Self.refusal("not_found") }
             defer { if session != nil { session = open } }
             return onboard(command, &open, arguments: arguments, value: value, stdin: stdin)

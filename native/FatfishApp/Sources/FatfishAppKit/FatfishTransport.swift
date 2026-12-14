@@ -69,7 +69,10 @@ public actor FatfishTransport: FatfishBackend {
 
     public nonisolated func run(_ arguments: [String], stdin: Data?) async throws(FatfishError) -> Data {
         let cancel = CancelFlag()
-        let deadline = ContinuousClock.now + requestTimeout
+        let showsReview = arguments.first == "onboard" && arguments.contains("--desktop")
+            && ["confirm", "discard"].contains(arguments.dropFirst().first ?? "")
+        // Give the person the native panel's three minutes, then allow time for the write.
+        let deadline = ContinuousClock.now + requestTimeout + (showsReview ? .seconds(180) : .zero)
         let acquired = await withTaskCancellationHandler {
             await runSlots.acquire(deadline: deadline, cancel: cancel, registry: registry)
         } onCancel: {
@@ -520,7 +523,11 @@ package final class Child {
         process.executableURL = executable
         process.arguments = safeArgs
         process.currentDirectoryURL = URL(fileURLWithPath: "/")
-        process.environment = sanitizedEnvironment
+        // The separate, optional helper has no use for journal directories,
+        // CLI configuration or inherited shell state.
+        process.environment = executable.lastPathComponent == "fatfish-interview"
+            ? sanitizedEnvironment.filter { ["HOME", "PATH", "LANG"].contains($0.key) }
+            : sanitizedEnvironment
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice

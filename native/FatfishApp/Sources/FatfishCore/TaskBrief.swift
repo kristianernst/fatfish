@@ -208,7 +208,22 @@ public struct TaskBrief: Hashable, Sendable {
     /// Seeds the brief with a sanitized, user-confirmed context sentence drawn from a recent timeline moment.
     /// Sets the brief title if it is still blank or the default `"Task brief"`, and skips duplicates.
     @discardableResult
-    public mutating func seed(from moment: Moment) -> BriefSentence.ID? {
+    public mutating func seed(from moment: Moment, asContext: Bool = false) -> BriefSentence.ID? {
+        guard let excerpt = Self.excerpt(from: moment),
+            !sentences.contains(where: { $0.state != .redacted && $0.text == excerpt.text }) else { return nil }
+        let target: Section = asContext ? .notes : (sentences(in: .goal).contains { $0.state != .redacted } ? .why : .goal)
+        guard let id = add(excerpt.text, to: target, state: .confirmed) else { return nil }
+        let currentTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if currentTitle.isEmpty || currentTitle == "Task brief" {
+            title = excerpt.title
+            titleSource = id
+        }
+        return id
+    }
+
+    /// Use the same sanitized text in the picker and in the brief. Selecting
+    /// material for background never answers a question about intent.
+    public static func excerpt(from moment: Moment) -> (title: String, text: String)? {
         let cleanTitle = moment.title
             .replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
@@ -218,6 +233,7 @@ public struct TaskBrief: Hashable, Sendable {
         let sanitizedTitle = ContextEgressSanitizer.sanitize(cleanTitle).text
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sanitizedTitle.isEmpty else { return nil }
+        let title = String(sanitizedTitle.prefix(180))
 
         let appLabel = moment.items.first?.appFilterDisplayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let firstExcerpt: String? = moment.items.first.flatMap { item in
@@ -226,34 +242,24 @@ public struct TaskBrief: Hashable, Sendable {
                 .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty && $0.caseInsensitiveCompare(cleanTitle) != .orderedSame }
             guard let firstLine else { return nil }
-            let clipped = firstLine.count > 140 ? String(firstLine.prefix(139)) + "…" : firstLine
+            let clean = ContextEgressSanitizer.sanitize(firstLine).text
+            let clipped = clean.count > 140 ? String(clean.prefix(139)) + "…" : clean
             return clipped
         }
 
         let rawSentence: String
         if !appLabel.isEmpty, let firstExcerpt {
-            rawSentence = "From \(appLabel): \(cleanTitle) (\(firstExcerpt))"
+            rawSentence = "From \(appLabel): \(title) (\(firstExcerpt))"
         } else if !appLabel.isEmpty {
-            rawSentence = "From \(appLabel): \(cleanTitle)"
+            rawSentence = "From \(appLabel): \(title)"
         } else {
-            rawSentence = cleanTitle
+            rawSentence = title
         }
 
         let sanitizedSentence = ContextEgressSanitizer.sanitize(rawSentence).text
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sanitizedSentence.isEmpty else { return nil }
-        if sentences.contains(where: { $0.state != .redacted && $0.text == sanitizedSentence }) {
-            return nil
-        }
-
-        let targetSection: Section = sentences(in: .goal).contains { $0.state != .redacted } ? .why : .goal
-        guard let id = add(sanitizedSentence, to: targetSection, state: .confirmed) else { return nil }
-        let currentTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if currentTitle.isEmpty || currentTitle == "Task brief" {
-            title = sanitizedTitle
-            titleSource = id
-        }
-        return id
+        return (title, sanitizedSentence)
     }
 
     /// Returns false when no sentence has that id.
