@@ -27,7 +27,7 @@ struct WalkthroughReference: View {
 }
 
 /// The identity includes the draft and the retained frame, never a pathname.
-/// Only the current pair of pictures is decoded. The sheet reuses those pixels.
+/// The current pair stays small. Only an open inspector holds a larger image.
 struct WalkthroughFrameView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
@@ -41,7 +41,9 @@ struct WalkthroughFrameView: View {
     var click: WalkthroughReview.ClickPoint?
     @State private var showsClick = true
 
-    @State private var image: CGImage?
+    @State private var thumbnail: WalkthroughImage.Thumbnail?
+    @State private var enlargedImage: CGImage?
+    @State private var enlargementFailed = false
     @State private var failed = false
     @State private var attempt = 0
     @State private var expanded = false
@@ -57,9 +59,9 @@ struct WalkthroughFrameView: View {
     private var canShowClick: Bool {
         guard let click, click.frameSeq == sequence else { return false }
         if model.isSynthetic { return true }
-        return image?.width == click.width && image?.height == click.height
+        return thumbnail?.sourceWidth == click.width && thumbnail?.sourceHeight == click.height
     }
-    private var ready: Bool { current && (image != nil || model.isSynthetic) }
+    private var ready: Bool { current && (thumbnail != nil || model.isSynthetic) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -98,11 +100,18 @@ struct WalkthroughFrameView: View {
             .font(.dayHeader).foregroundStyle(palette.ink2.color)
         }
         .task(id: attempt) { await load() }
-        .sheet(isPresented: $expanded) { inspector }
+        .sheet(isPresented: $expanded) { inspector.task { await enlarge() } }
+        .onChange(of: expanded) { _, open in
+            if !open {
+                enlargedImage = nil
+                enlargementFailed = false
+            }
+        }
         .onChange(of: current) { _, available in
             if !available {
                 expanded = false
-                image = nil
+                thumbnail = nil
+                enlargedImage = nil
             }
         }
     }
@@ -111,7 +120,7 @@ struct WalkthroughFrameView: View {
         if current && model.isSynthetic, let picture = SyntheticOnboardData.pictures[timestamp],
             let frame = SyntheticOnboardData.frames.first(where: { $0.id == timestamp }) {
             MiniWindow(picture: picture, title: frame.windowTitle).accessibilityHidden(true)
-        } else if current, let image {
+        } else if current, let image = enlargedImage ?? thumbnail?.image {
             Image(decorative: image, scale: 1).resizable().scaledToFit()
         } else if failed {
             Label("Try again", systemImage: "arrow.clockwise").font(.control)
@@ -143,6 +152,9 @@ struct WalkthroughFrameView: View {
         VStack(spacing: 14) {
             HStack {
                 Text(label).font(.sheetTitle).accessibilityAddTraits(.isHeader)
+                if enlargementFailed {
+                    Text("Showing preview").font(.quiet).foregroundStyle(palette.ink2.color)
+                }
                 Spacer()
                 if canShowClick {
                     Toggle("Show click", isOn: $showsClick).toggleStyle(.checkbox)
@@ -182,18 +194,31 @@ struct WalkthroughFrameView: View {
     }
 
     private func load() async {
-        guard current, !model.isSynthetic, image == nil, !Task.isCancelled else { return }
+        guard current, !model.isSynthetic, thumbnail == nil, !Task.isCancelled else { return }
         failed = false
         let generation = model.onboard.sessionGeneration
         do {
             let data = try await model.onboard.client.preview(sequence, at: timestamp)
             guard !Task.isCancelled, model.onboard.isActive(generation), current else { return }
-            let decoded = await WalkthroughImage.decode(data)
+            let decoded = await WalkthroughImage.thumbnail(data)
             guard !Task.isCancelled, model.onboard.isActive(generation), current else { return }
-            image = decoded
+            thumbnail = decoded
             failed = decoded == nil
         } catch {
             if !Task.isCancelled, model.onboard.isActive(generation), current { failed = true }
+        }
+    }
+
+    private func enlarge() async {
+        guard expanded, current, !model.isSynthetic, let thumbnail, thumbnail.needsLargerImage else { return }
+        let generation = model.onboard.sessionGeneration
+        let data = try? await model.onboard.client.preview(sequence, at: timestamp)
+        guard !Task.isCancelled, expanded, current, model.onboard.isActive(generation) else { return }
+        if let data, let larger = await thumbnail.enlarged(from: data) {
+            guard !Task.isCancelled, expanded, current, model.onboard.isActive(generation) else { return }
+            enlargedImage = larger
+        } else if !Task.isCancelled && expanded && current {
+            enlargementFailed = true
         }
     }
 }

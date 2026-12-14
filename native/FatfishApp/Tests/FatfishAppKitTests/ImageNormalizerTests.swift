@@ -180,7 +180,7 @@ import UniformTypeIdentifiers
     }
 
     @Test func stripsExifGpsAndIccMetadataDownscalesAndComputesTiledDhash() async throws {
-        VisionTestWarmup.ensureWarmed()
+        await VisionTestWarmup.ensureWarmed()
 
         let cgImage = try Self.renderP3TextImage(
             width: 2400,
@@ -272,7 +272,7 @@ import UniformTypeIdentifiers
     }
 
     @Test func transparentPNGWithDarkTextIsWhiteFlattenedAndOCRRecognized() async throws {
-        VisionTestWarmup.ensureWarmed()
+        await VisionTestWarmup.ensureWarmed()
 
         let width = 880
         let height = 220

@@ -44,6 +44,16 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async -> B
     return false
 }
 
+/// Take both timestamps on the pipe's own executor. Other tests can delay the caller
+/// collecting the result long after the non-blocking writer has stopped.
+private func sendLargeFrame(to session: isolated OnboardPipeSession) async -> (
+    result: OnboardSendResult, started: ContinuousClock.Instant, finished: ContinuousClock.Instant
+) {
+    let started = ContinuousClock.now
+    let result = await session.send(.frame(.init(tsMs: 1, png: Data(count: 512 * 1024))))
+    return (result, started, .now)
+}
+
 @Suite(.serialized) struct OnboardPipeSessionTests {
     @Test func everyMessageIsOneLineOnTheRecordersStdin() async throws {
         let fake = try FakeFatfish(recorder)
@@ -126,10 +136,10 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async -> B
         let transport = FatfishTransport(executable: fake.executable)
         defer { transport.shutdown() }
         let session = try OnboardPipeSession(transport: transport, slug: "s", sendTimeout: .milliseconds(250))
-        let began = ContinuousClock.now
         // More than a pipe holds: the write cannot finish until the recorder reads.
-        #expect(await session.send(.frame(.init(tsMs: 1, png: Data(count: 512 * 1024)))) == .broken)
-        #expect(ContinuousClock.now - began < .seconds(2))
+        let write = await sendLargeFrame(to: session)
+        #expect(write.result == .broken)
+        #expect(write.finished - write.started < .seconds(2))
         // Subsequent send returns broken immediately, and finish() does NOT stall 10s writing `stop`.
         #expect(await session.send(.pause) == .broken)
         let finishBegan = ContinuousClock.now
@@ -139,17 +149,31 @@ private func waitForExit(pid: pid_t, timeout: Duration = .seconds(2)) async -> B
 
     /// Cancelling the caller Task interrupts a blocked write promptly via CancelFlag.
     @Test func cancellingTheTaskInterruptsAStalledSend() async throws {
-        let fake = try FakeFatfish("exec sleep 30")
+        // Read a single byte to prove the write is in flight, then stop draining stdin.
+        let fake = try FakeFatfish(#"""
+            dd bs=1 count=1 of="$0.first" 2>/dev/null || exit 1
+            exec sleep 30
+            """#)
         defer { fake.cleanup() }
         let transport = FatfishTransport(executable: fake.executable)
         defer { transport.shutdown() }
-        let session = try OnboardPipeSession(transport: transport, slug: "s", sendTimeout: .seconds(10))
-        let began = ContinuousClock.now
-        let task = Task { await session.send(.frame(.init(tsMs: 1, png: Data(count: 512 * 1024)))) }
-        try? await Task.sleep(for: .milliseconds(100))
+        let timeout = Duration.seconds(10)
+        let session = try OnboardPipeSession(transport: transport, slug: "s", sendTimeout: timeout)
+        let task = Task { await sendLargeFrame(to: session) }
+        defer { task.cancel() }
+        let deadline = ContinuousClock.now + timeout
+        while fake.read(".first").isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(fake.read(".first") == "{")
+        let cancelled = ContinuousClock.now
         task.cancel()
-        #expect(await task.value == .broken)
-        #expect(ContinuousClock.now - began < .seconds(2))
+        let write = await task.value
+        #expect(write.result == .broken)
+        #expect(write.finished >= cancelled)
+        #expect(write.finished - cancelled < .seconds(2))
+        #expect(write.finished - write.started < timeout)
+        #expect(await session.send(.pause) == .broken)
     }
 
     /// Quitting the app ends the recorder: it is in the transport's registry.

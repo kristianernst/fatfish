@@ -2,6 +2,16 @@
 
 High-level notes for shipped releases.
 
+## v0.4.0-alpha.1 (2026-12-14)
+
+- **Explain a task** suggests related work across recent apps, even when your timeline is filtered. Review the excerpts and choose which ones to add as notes.
+- The blue orb can ask a follow-up when you repeat an action or point something out. Review questions refer back to the picture and distinguish unreadable text from an unchanged screen.
+- **Ask ChatGPT** can use an eligible ChatGPT plan. Check the editable text and optionally add one picture before sending it to OpenAI. Local questions work without signing in. The helper keeps the session in a private, unencrypted file on your Mac. See [account storage and privacy](SECURITY.md).
+- **Save brief** and **Discard** now ask for confirmation on the Mac. **Saved tasks** and the same **Copy link** work after saving. Use `fatfish onboard resume LINK` or MCP `get_item(link=LINK)` on this Mac to resume with a short text brief. Ask for retained pictures individually.
+- Capture handles microphone changes, interrupted sharing and Accessibility permission changes. The Mac app defers hidden timeline reads and loads larger walkthrough pictures only on demand.
+
+This alpha is available by explicit download. The default installer and in-app update checks continue to follow stable releases.
+
 ## v0.3.5 (2026-12-14)
 
 - Start **Explain a task** from the fish menu or run `/onboard` in your agent. Answer questions by typing, or share a window or selected apps and narrate on your Mac. Recording starts only when you choose to share or turn on the microphone.

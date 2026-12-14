@@ -12,22 +12,30 @@ import SwiftUI
 struct OnboardView: View {
     @Environment(AppModel.self) private var model
     @State private var plate: OnboardViewState?
+    let presented: Bool
 
     /// `selection` opens one sentence, as a plate does to show what a click gives.
-    init(selection: BriefSentence.ID? = nil) {
+    init(selection: BriefSentence.ID? = nil, presented: Bool = true) {
+        self.presented = presented
         _plate = State(initialValue: selection.map { OnboardViewState(selection: $0) })
     }
 
     var body: some View {
+        @Bindable var workspace = model.onboard.workspace
         HStack(spacing: 0) {
-            ConversationColumn()
-                .frame(width: Metric.timelineWidth)
-                .background { WindowBackdrop(surface: .sidebar).ignoresSafeArea() }
-            OnboardBriefColumn()
+            if presented {
+                ConversationColumn()
+                    .id(model.onboard.sessionGeneration)
+                    .frame(width: Metric.timelineWidth)
+                    .background { WindowBackdrop(surface: .sidebar).ignoresSafeArea() }
+            }
+            OnboardBriefColumn(presented: presented)
                 .background { WindowBackdrop(surface: .canvas).ignoresSafeArea() }
         }
         .environment(plate ?? model.onboard.workspace)
-        .id(model.onboard.sessionGeneration)
+        .sheet(isPresented: $workspace.showsChatGPT) {
+            InterviewAssistantSheet(onboard: model.onboard)
+        }
     }
 }
 
@@ -77,6 +85,7 @@ final class OnboardViewState {
     }
 
     var answer = ""
+    var showsChatGPT = false
     /// The question showing when the person began to type. Another one showing now means the
     /// question changed under them, and they are told.
     var answering: OnboardPrompt?
@@ -93,7 +102,7 @@ final class OnboardViewState {
 
     func updateOrbNote(_ text: String, prompt: OnboardPrompt?, evidence: EvidenceFrame.ID? = nil) {
         if orbNote.isEmpty {
-            orbQuestion = prompt?.turnSeq == nil ? nil : prompt
+            orbQuestion = prompt?.isOrbQuestion == true ? prompt : nil
             orbEvidence = orbQuestion == nil ? evidence : nil
         }
         orbNote = text
@@ -194,6 +203,14 @@ private struct ConversationColumn: View {
                     .font(.sheetTitle)
                     .foregroundStyle(palette.ink.color)
                     .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                if onboard.canAskChatGPT {
+                    Button("Ask ChatGPT…") { onboard.workspace.showsChatGPT = true }
+                        .buttonStyle(QuietTextButtonStyle())
+                        .help(onboard.review?.steps.isEmpty == false
+                            ? "Review what to share about the selected step"
+                            : "Review what to share for one follow-up question")
+                }
             }
             .padding(.horizontal, OnboardLayout.sideInset)
             .padding(.top, 22)
@@ -254,15 +271,16 @@ private struct ConversationColumn: View {
                 SidebarGroup(title: "Walkthrough", note: walkthroughNote(onboard.flow.capture)) {
                     CaptureControls()
                 }
+                if !onboard.suggestions.isEmpty, onboard.flow.capture == .waiting {
+                    RelatedWorkPicker(suggestions: onboard.suggestions)
+                }
                 if !onboard.recentWork.isEmpty, onboard.flow.capture != .stopped {
                     SidebarGroup(title: "Recent work", note: "Click a moment to add it to the brief.") {
-                        ForEach(isSnapshot ? Array(onboard.recentWork.prefix(4)) : onboard.recentWork) { moment in
-                            RecentMomentSeedRow(
-                                moment: moment,
-                                isAttached: onboard.attachedRecentIDs.contains(moment.id),
-                                disabled: onboard.isBusy
-                            ) {
-                                onboard.attachRecentMoment(moment)
+                        if isSnapshot {
+                            recentRows(onboard, count: onboard.suggestions.isEmpty ? 4 : 2)
+                        } else {
+                            LazyVStack(alignment: .leading, spacing: 3) {
+                                recentRows(onboard, count: 12)
                             }
                         }
                     }
@@ -273,6 +291,18 @@ private struct ConversationColumn: View {
         .padding(.bottom, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .animation(reduceMotion ? Motion.reduced : Motion.quick, value: onboard.notice)
+    }
+
+    private func recentRows(_ onboard: OnboardModel, count: Int) -> some View {
+        ForEach(onboard.recentWork.prefix(count)) { moment in
+            RecentMomentSeedRow(
+                moment: moment,
+                isAttached: onboard.attachedRecentIDs.contains(moment.id),
+                disabled: onboard.isBusy
+            ) {
+                onboard.attachRecentMoment(moment)
+            }
+        }
     }
 
     private func walkthroughNote(_ capture: OnboardFlow.Capture) -> String? {
@@ -554,8 +584,8 @@ private struct Composer: View {
             if capture != .waiting && state.edit == nil { focused = true }
         }
         .onChange(of: prompt?.id) {
-            if let asked = model.onboard.prompt, asked.id.hasPrefix("turn-") {
-                AccessibilityNotification.Announcement("Your agent asks: \(asked.text)").post()
+            if let asked = model.onboard.prompt, asked.isOrbQuestion {
+                AccessibilityNotification.Announcement(asked.text).post()
             }
         }
     }
@@ -568,6 +598,7 @@ private struct Composer: View {
 
     private func origin(of prompt: OnboardPrompt?) -> (title: String, symbol: String)? {
         guard let prompt else { return nil }
+        if prompt.isChatGPTQuestion { return ("ChatGPT asks", "bubble.left") }
         if prompt.id.hasPrefix("turn-") { return ("Your agent asks", "bubble.left") }
         if prompt.frameSeq != nil { return ("About this step", "rectangle.on.rectangle") }
         return nil
@@ -752,7 +783,7 @@ private struct Footer: View {
                     Button(onboard.isLocalCopy ? "Close Local Copy" : "Discard Draft", role: .destructive, action: discard)
                     Button("Cancel", role: .cancel) {}
                 } message: {
-                    Text(onboard.isLocalCopy ? "The text in this window will be lost." : "This clears the window. Confirm in Terminal to delete the saved draft and its pictures. Your journal stays unchanged.")
+                    Text(onboard.isLocalCopy ? "The text in this window will be lost." : "Recording will stop. You can still keep the draft and its pictures.")
                 }
                 Spacer(minLength: 8)
                 if !onboard.isLocalCopy { primary(unsent: $workspace.confirmsUnsent) }
@@ -803,7 +834,7 @@ private struct Footer: View {
             .buttonStyle(PillButtonStyle(kind: ready ? .primary : .quiet))
             .keyboardShortcut(commandReturn)
             .disabled(!ready || held)
-            .help("Prepare the brief for confirmation in Terminal (⌘↩)")
+            .help("Review the exact brief and picture count before saving (⌘↩)")
             .confirmationDialog("Add your answer first?", isPresented: unsent, titleVisibility: .visible) {
                 Button("Add to Brief") { state.submitAnswer(to: model.onboard) }
                 Button("Save Without It") { commit(checkingUnsent: false) }
@@ -827,7 +858,7 @@ private struct Footer: View {
         if state.hasStepNotes { return ("pencil", "Add or cancel your unfinished step notes first.") }
         if state.edit != nil { return ("pencil", "Save or cancel your edit first.") }
         if onboard.flow.showsHUD { return ("record.circle", "Recording stays in a temporary local draft.") }
-        if onboard.proposal != nil { return ("doc.text", "Confirm the proposed brief in Terminal to save it.") }
+        if onboard.proposal != nil { return ("doc.text", "Review the proposed brief before saving.") }
         if onboard.flow.capture == .waiting {
             return onboard.brief.canCommit
                 ? ("info.circle", "Reviewing ends the interview. To show the steps, share a window first.")
@@ -840,7 +871,7 @@ private struct Footer: View {
         if !onboard.brief.canCommit && onboard.proposal == nil {
             return ("info.circle", "Answer a question or confirm a guess to save.")
         }
-        return ("terminal", "Confirm in Terminal to save to your journal.")
+        return ("lock", "Save to your encrypted journal. The link will still work.")
     }
 
     private var busyTitle: String {
@@ -852,7 +883,9 @@ private struct Footer: View {
     private var needsDiscardConfirmation: Bool { model.onboard.hasDraft || state.hasUnsentAnswer }
 
     private func requestDiscard() {
-        if needsDiscardConfirmation { state.confirmsDiscard = true } else { discard() }
+        if (model.onboard.isLocalCopy && needsDiscardConfirmation) || model.onboard.flow.showsHUD {
+            state.confirmsDiscard = true
+        } else { discard() }
     }
 
     private func discard() {

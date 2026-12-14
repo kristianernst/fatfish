@@ -259,7 +259,7 @@ private func makeTinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
     }
 
     /// One-shot runs execute off the serial rpc executor, so a slow run cannot block rpc.
-    @Test func slowOneShotRunDoesNotBlockRPC() async throws {
+    @Test @MainActor func slowOneShotRunDoesNotBlockRPC() async throws {
         let script = #"""
             if [ "$1" = rpc ]; then
               while IFS= read -r line; do
@@ -268,7 +268,13 @@ private func makeTinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
               done
               exit 0
             fi
-            sleep 0.35
+            : > "$0.started"
+            waited=0
+            while [ ! -f "$0.release" ] && [ "$waited" -lt 400 ]; do
+              sleep 0.01
+              waited=$((waited + 1))
+            done
+            [ -f "$0.release" ] || exit 1
             printf 'ok\n'
             """#
         let fake = try FakeFatfish(script)
@@ -277,12 +283,14 @@ private func makeTinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
         defer { transport.shutdown() }
         _ = try await transport.rpc(line(1), id: 1)
 
-        let clock = ContinuousClock()
+        // Require an actual overlap. Time the app's round trip on the main actor so a busy
+        // cooperative pool can't add a worker scheduling delay to an already completed RPC.
         async let slow: Data = transport.run(["show"], stdin: nil)
-        try await Task.sleep(for: .milliseconds(30))
-        let waited = try await clock.measure {
-            _ = try await transport.rpc(line(2), id: 2)
-        }
+        try #require(await waitForFile(at: fake.executable.appendingPathExtension("started")))
+        let start = ContinuousClock.now
+        _ = try await transport.rpc(line(2), id: 2)
+        let waited = ContinuousClock.now - start
+        try Data().write(to: fake.executable.appendingPathExtension("release"))
         #expect(try await slow == Data("ok\n".utf8))
         #expect(waited < .milliseconds(150))
     }
@@ -612,6 +620,52 @@ private func makeTinyPNG(width: Int = 16, height: Int = 12) throws -> Data {
 /// a build of this checkout: its `init` writes a key file under the test's own folder, nothing else.
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["FATFISH_TEST_BIN"] != nil))
 struct RealFatfishTests {
+    @Test func interviewFindsOneTaskAcrossUnfilteredJournalItems() async throws {
+        let binary = try #require(ProcessInfo.processInfo.environment["FATFISH_TEST_BIN"])
+        let fake = try FakeFatfish("""
+            root="$(dirname "$0")"
+            exec /usr/bin/env -i HOME="$root" PATH=/usr/bin:/bin '\(binary)' "$@" --home "$root/journal"
+            """)
+        defer { fake.cleanup() }
+        let transport = FatfishTransport(executable: fake.executable)
+        defer { transport.shutdown() }
+        let client = FatfishClient(backend: transport)
+        _ = try await client.initialize()
+        try await client.setSource(.window, .enable)
+        try await client.setSource(.note, .enable)
+        for (app, title, body) in [
+            ("Linear", "ENG-142 Keep wallets above the card form", "Buyers should see their preferred wallet immediately."),
+            ("TextEdit", "BILL-77 Invoice retries", "Handle failed webhooks with exponential backoff."),
+            ("Figma", "Checkout redesign", "ENG-142 Wallet buttons before card number, expiry and CVC."),
+            ("Visual Studio Code", "PaymentStep.tsx", "// ENG-142 Render WalletButtons above CardForm.")
+        ] {
+            let payload = try #require(WindowCaptureBridge.encodePayload(
+                app: AppIdentity(name: app, bundleID: nil), windowTitle: title, nodes: [
+                    .init(depth: 0, role: "AXWindow", title: title),
+                    .init(depth: 1, role: "AXTextArea", value: body)
+                ], image: nil))
+            guard case .saved = await client.capture(window: payload, app: app) else {
+                Issue.record("Missing fixture for \(app)")
+                return
+            }
+        }
+        guard case .saved = await client.note("ENG-142 Verify the checkout placement on a narrow window.") else {
+            Issue.record("Missing note fixture")
+            return
+        }
+        #expect(try await client.moments(in: .pictures).isEmpty)
+        let history = try await InterviewHistory.read(from: client)
+        #expect(history.recent.count == 5)
+        let suggestion = try #require(history.suggestions.first)
+        #expect(suggestion.title.contains("ENG-142"))
+        #expect(suggestion.moments.count >= 3)
+        let items = suggestion.moments.flatMap(\.items)
+        #expect(!items.contains { ($0.title + $0.body).contains("BILL-77") })
+        #expect(items.contains { $0.feeder == .note })
+        #expect(items.contains { $0.feeder == .window })
+        #expect(fake.spawns.filter { $0 == "rpc" }.count == 1)
+    }
+
     @Test func captureSwitchUpdatesWarmSyncAndPreservesSavedWork() async throws {
         let binary = try #require(ProcessInfo.processInfo.environment["FATFISH_TEST_BIN"])
         // Isolate both the journal and the collectors. --home alone only moves the journal.

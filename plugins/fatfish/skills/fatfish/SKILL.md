@@ -41,6 +41,12 @@ over stdio pipes (no sockets, no network, sanitized by default):
   `get_item(link=..., frame_seq=2, with_image=true)` to read that single
   frame in memory. Use the onboard skill for follow-up questions or a
   draft brief. Never trigger recording yourself.
+- After the person saves a brief, the same link opens a saved task.
+  `get_item(link=...)` and `fatfish onboard resume "<link>" --json`
+  return a short, text-only summary. If shortened, use
+  `get_item(link=..., full=true)` for the whole approved text before
+  acting. A forgotten task or picture stays unavailable. Never substitute
+  another task just because its slug matches.
 
 ## Pictures
 - `[appshot]` marks an item that has a picture. Read the text first.

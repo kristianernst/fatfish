@@ -87,22 +87,44 @@ public final class OnboardInteractionMonitor {
     public private(set) var gate = ShareGate.open
     /// False until the first AX check has resolved.
     public private(set) var hasEvaluatedGate = false
-    /// True while an app-switch or focus AX check is in flight.
-    public private(set) var isGatePending = false
-    /// Fail-closed capture permission: true only once evaluated, not pending, and gate is open.
-    public var isCaptureAllowed: Bool { hasEvaluatedGate && !isGatePending && gate.isOpen }
+    private var checkingFocus = false
+    /// Hold frames and the stop-time privacy check through queued system notifications too.
+    public var isGatePending: Bool {
+        checkingFocus || (!isPaused && notifications.pending.withLock { $0 > 0 })
+    }
+    /// Last observed Accessibility trust state (updated on notifications and every gate check).
+    public private(set) var isAccessibilityTrusted = true
+    /// True while capture is paused and monitor AX/pointer work is suspended.
+    public private(set) var isPaused = false
+    /// Fail-closed capture permission: true only once evaluated, not pending, not paused, and gate is open.
+    public var isCaptureAllowed: Bool { !isPaused && hasEvaluatedGate && !isGatePending && gate.isOpen }
     /// The app in front, and its window's title when Accessibility could read it.
     public private(set) var front: (app: AppIdentity, windowTitle: String?) = (AppIdentity(name: ""), nil)
 
     private let emit: @MainActor (Signal) -> Void
+    private let workspaceCenter: NotificationCenter
+    private let distributedCenter: NotificationCenter
+    private let checkAccessibilityTrusted: @MainActor () -> Bool
+    private let trustRecheckDelays: [Duration]
+    private let evaluateOverride: (@MainActor (_ reobserve: Bool) -> Void)?
+    private let installGlobalEventMonitor: Bool
     private let axQueue = DispatchQueue(label: "org.fatfish.onboard.ax", qos: .userInitiated)
     private nonisolated let latestGeneration = Mutex(0)
     private nonisolated let manualAXPIDs = Mutex<Set<pid_t>>([])
     private nonisolated let probingControl = Mutex(false)
+    private var isStarted = false
+    private var isPointerPaused = false
     private var mouseMonitor: Any?
-    private var activation: (any NSObjectProtocol)?
-    private var unhideObserver: (any NSObjectProtocol)?
-    private var observers: [AXObserver] = []
+    private final class NotificationSession: Sendable {
+        let pending = Mutex(0)
+    }
+    private var notifications = NotificationSession()
+    private var notificationObservers: [(NotificationCenter, any NSObjectProtocol)] = []
+    private var accessibilityRecheckTask: Task<Void, Never>?
+    private var observersByPID: [pid_t: AXObserver] = [:]
+    private var cachedSharedSnapshots: SharedSnapshots?
+    private var coalescedEvalScheduled = false
+    private var coalescedEvalToken: UInt64 = 0
     private var lastMove = ContinuousClock.now
     private var dwellTask: Task<Void, Never>?
     private var deferredClicks: [DeferredClick] = []
@@ -110,48 +132,196 @@ public final class OnboardInteractionMonitor {
 
     public init(emit: @escaping @MainActor (Signal) -> Void) {
         self.emit = emit
+        self.workspaceCenter = NSWorkspace.shared.notificationCenter
+        self.distributedCenter = DistributedNotificationCenter.default()
+        self.checkAccessibilityTrusted = { AXIsProcessTrusted() }
+        self.trustRecheckDelays = [.milliseconds(250), .milliseconds(750)]
+        self.evaluateOverride = nil
+        self.installGlobalEventMonitor = true
+    }
+
+    package init(
+        workspace: NotificationCenter,
+        distributed: NotificationCenter,
+        isAccessibilityTrusted: @escaping @MainActor () -> Bool,
+        trustRecheckDelays: [Duration] = [.milliseconds(20), .milliseconds(60)],
+        evaluateOverride: (@MainActor (_ reobserve: Bool) -> Void)? = nil,
+        emit: @escaping @MainActor (Signal) -> Void
+    ) {
+        self.emit = emit
+        self.workspaceCenter = workspace
+        self.distributedCenter = distributed
+        self.checkAccessibilityTrusted = isAccessibilityTrusted
+        self.trustRecheckDelays = trustRecheckDelays
+        self.evaluateOverride = evaluateOverride
+        self.installGlobalEventMonitor = false
     }
 
     // The Accessibility observers hold this object unretained.
     isolated deinit { stop() }
 
     public func start() {
-        guard mouseMonitor == nil else { return }
+        guard !isStarted else { return }
+        isStarted = true
+        isPaused = false
+        isPointerPaused = false
         hasEvaluatedGate = false
-        isGatePending = true
+        checkingFocus = true
+        isAccessibilityTrusted = checkAccessibilityTrusted()
+        cachedSharedSnapshots = nil
         deferredClicks.removeAll(keepingCapacity: true)
-        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: Self.eventMask) { [weak self] event in
-            // AppKit delivers a monitored event on the main thread. Avoid CGEvent Mach IPC on mouseMoved.
-            MainActor.assumeIsolated { self?.pointer(event) }
+        if installGlobalEventMonitor, !sharedBundleIDs.isEmpty || sharedTargetPID != nil {
+            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: Self.eventMask) { [weak self] event in
+                // AppKit delivers a monitored event on the main thread. Avoid CGEvent Mach IPC on mouseMoved.
+                MainActor.assumeIsolated { self?.pointer(event) }
+            }
         }
-        activation = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.frontChanged() }
+        observe(NSWorkspace.didActivateApplicationNotification, in: workspaceCenter) { monitor, _ in
+            monitor.frontChanged()
         }
-        unhideObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didUnhideApplicationNotification, object: nil, queue: .main
-        ) { [weak self] notification in
-            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            MainActor.assumeIsolated { self?.applicationUnhidden(app) }
+        observe(NSWorkspace.didUnhideApplicationNotification, in: workspaceCenter) { monitor, app in
+            monitor.applicationUnhidden(app)
+        }
+        observe(NSWorkspace.didLaunchApplicationNotification, in: workspaceCenter) { monitor, app in
+            monitor.applicationLaunched(app)
+        }
+        observe(NSWorkspace.didTerminateApplicationNotification, in: workspaceCenter) { monitor, app in
+            monitor.applicationTerminated(app)
+        }
+        observe(PermissionProbe.accessibilityNotificationName, in: distributedCenter) { monitor, _ in
+            monitor.handleAccessibilityNotification()
         }
         frontChanged()
     }
 
+    /// NotificationCenter can synchronously wait for a specified operation queue. A service
+    /// posting from a worker must be able to return while the main thread waits for that service.
+    /// Hold capture closed until the main thread has handled all posts from this session.
+    private func observe(
+        _ name: Notification.Name, in center: NotificationCenter,
+        handle: @escaping @MainActor @Sendable (OnboardInteractionMonitor, NSRunningApplication?) -> Void
+    ) {
+        let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self, notifications] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self, self.notifications === notifications else { return }
+                    handle(self, app)
+                }
+            } else {
+                notifications.pending.withLock { $0 += 1 }
+                DispatchQueue.main.async { [weak self] in
+                    notifications.pending.withLock { $0 -= 1 }
+                    guard let self, self.notifications === notifications else { return }
+                    handle(self, app)
+                    // A previously started AX decision may have finished while the post was queued.
+                    // Resume held work only after the last post and any new check have cleared.
+                    if self.isCaptureAllowed { self.emit(.gate(.open)) }
+                }
+            }
+        }
+        notificationObservers.append((center, token))
+    }
+
     public func stop() {
+        isStarted = false
+        isPaused = false
+        isPointerPaused = false
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
-        if let activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
-        if let unhideObserver { NSWorkspace.shared.notificationCenter.removeObserver(unhideObserver) }
         mouseMonitor = nil
-        activation = nil
-        unhideObserver = nil
+        notifications = NotificationSession()
+        for (center, observer) in notificationObservers { center.removeObserver(observer) }
+        notificationObservers.removeAll()
+        accessibilityRecheckTask?.cancel()
+        accessibilityRecheckTask = nil
+        cachedSharedSnapshots = nil
+        coalescedEvalScheduled = false
+        coalescedEvalToken &+= 1
         deferredClicks.removeAll(keepingCapacity: true)
         cancelDwell()
         unobserve()
         manualAXPIDs.withLock { $0.removeAll() }
         hasEvaluatedGate = false
-        isGatePending = false
+        checkingFocus = false
         bumpGeneration()
+    }
+
+    /// Suspends or resumes pointer and Accessibility monitoring while capture is paused, avoiding
+    /// idle AX IPC and spurious pause-time taints while enforcing a fresh fail-closed check on resume.
+    public func setPaused(_ paused: Bool) {
+        guard isStarted, isPaused != paused else { return }
+        isPaused = paused
+        isPointerPaused = paused
+        coalescedEvalScheduled = false
+        coalescedEvalToken &+= 1
+        deferredClicks.removeAll(keepingCapacity: true)
+        cancelDwell()
+        if paused {
+            unobserve()
+            cachedSharedSnapshots = nil
+            hasEvaluatedGate = false
+            checkingFocus = false
+            _ = bumpGeneration()
+        } else {
+            hasEvaluatedGate = false
+            checkingFocus = true
+            isAccessibilityTrusted = checkAccessibilityTrusted()
+            cachedSharedSnapshots = nil
+            frontChanged()
+        }
+    }
+
+    /// Suppresses pointer/dwell callbacks without suspending Accessibility privacy monitoring
+    /// (used briefly while a post-pause speech lookback window finishes draining).
+    public func setPointerPaused(_ paused: Bool) {
+        isPointerPaused = paused
+        if paused {
+            cancelDwell()
+            deferredClicks.removeAll(keepingCapacity: true)
+        }
+    }
+
+    /// Immediately re-evaluates Accessibility trust (failing closed on revocation and
+    /// re-observing + reopening automatically on regrant without disrupting steady trusted capture).
+    public func recheckAccessibility() {
+        guard isStarted else { return }
+        let trusted = checkAccessibilityTrusted()
+        if !trusted {
+            let wasTrusted = isAccessibilityTrusted
+            isAccessibilityTrusted = false
+            guard !isPaused else { return }
+            if wasTrusted || !hasEvaluatedGate || gate.isOpen || isGatePending {
+                unobserve()
+                manualAXPIDs.withLock { $0.removeAll() }
+                cachedSharedSnapshots = nil
+                coalescedEvalScheduled = false
+                coalescedEvalToken &+= 1
+                _ = bumpGeneration()
+                applyGate(.blocked(.secureField, app: front.app.name), moved: false)
+            }
+        } else {
+            let wasUntrusted = !isAccessibilityTrusted
+            isAccessibilityTrusted = true
+            if wasUntrusted && !isPaused {
+                cachedSharedSnapshots = nil
+                evaluateFront(reobserve: true)
+            }
+        }
+    }
+
+    private func handleAccessibilityNotification() {
+        guard isStarted else { return }
+        recheckAccessibility()
+        accessibilityRecheckTask?.cancel()
+        let delays = trustRecheckDelays
+        accessibilityRecheckTask = Task { [weak self] in
+            for delay in delays {
+                try? await Task.sleep(for: delay)
+                guard let self, !Task.isCancelled, self.isStarted else { return }
+                self.recheckAccessibility()
+            }
+            self?.accessibilityRecheckTask = nil
+        }
     }
 
     @discardableResult
@@ -167,15 +337,36 @@ public final class OnboardInteractionMonitor {
         dwellTask = nil
     }
 
-    private func applicationUnhidden(_ app: NSRunningApplication?) {
-        guard let app, app.processIdentifier != getpid() else { return }
+    private func isRelevantApplication(_ app: NSRunningApplication) -> Bool {
+        guard app.processIdentifier != getpid() else { return false }
         let bundle = app.bundleIdentifier
         let name = app.localizedName ?? ""
-        let relevant = WindowExclusion.isExcludedApp(bundleID: bundle, appName: name)
+        return WindowExclusion.isExcludedApp(bundleID: bundle, appName: name)
             || app.processIdentifier == sharedTargetPID
             || bundle.map { sharedBundleIDs.contains($0) || sharedBrowsers.contains($0) } == true
-        guard relevant else { return }
+    }
+
+    private func applicationUnhidden(_ app: NSRunningApplication?) {
+        guard isStarted, !isPaused, let app, isRelevantApplication(app) else { return }
+        cachedSharedSnapshots = nil
         evaluateFront(reobserve: true)
+    }
+
+    private func applicationLaunched(_ app: NSRunningApplication?) {
+        guard isStarted, let app, isRelevantApplication(app) else { return }
+        cachedSharedSnapshots = nil
+        guard !isPaused else { return }
+        evaluateFront(reobserve: true)
+    }
+
+    private func applicationTerminated(_ app: NSRunningApplication?) {
+        guard isStarted, let app else { return }
+        let pid = app.processIdentifier
+        removeObserver(for: pid)
+        manualAXPIDs.withLock { _ = $0.remove(pid) }
+        if isRelevantApplication(app) {
+            cachedSharedSnapshots = nil
+        }
     }
 
     /// True if `cocoaPoint` lands inside one of Fatfish's own visible interactive windows
@@ -227,7 +418,23 @@ public final class OnboardInteractionMonitor {
         return nil
     }
 
+    /// Resolves the app identity and window title to associate with a click deferred during `.gatePending`.
+    /// When the frontmost app has just switched (e.g. clicking directly from fatfish into a shared window),
+    /// bind to the newly activated app and omit the stale previous app's title so the click replays cleanly
+    /// once AX approves the new app.
+    package nonisolated static func resolveDeferredClickContext(
+        frontApp: AppIdentity,
+        frontWindowTitle: String?,
+        activeApp: AppIdentity?
+    ) -> (source: AppIdentity, windowTitle: String?) {
+        if let activeApp {
+            return (activeApp, activeApp == frontApp ? frontWindowTitle : nil)
+        }
+        return (frontApp, frontWindowTitle)
+    }
+
     private func pointer(_ event: NSEvent) {
+        guard isStarted, !isPaused, !isPointerPaused else { return }
         let type = event.type
         switch type {
         case .leftMouseDown, .rightMouseDown:
@@ -241,17 +448,33 @@ public final class OnboardInteractionMonitor {
                 wallMs: Int64(Date.now.timeIntervalSince1970 * 1000),
                 hostSeconds: ProcessInfo.processInfo.systemUptime, sampleSeconds: event.timestamp
             ) else { return }
-            let signal = Signal.click(
-                at: resolved.cg, right: right, count: max(1, min(3, event.clickCount)),
-                tsMs: tsMs, windowTitle: front.windowTitle, windowNumber: isCaptureAllowed ? event.windowNumber : nil
-            )
             if isCaptureAllowed {
+                let signal = Signal.click(
+                    at: resolved.cg, right: right, count: max(1, min(3, event.clickCount)),
+                    tsMs: tsMs, windowTitle: front.windowTitle, windowNumber: event.windowNumber
+                )
                 emit(signal)
             } else if hasEvaluatedGate && gate.isOpen && isGatePending {
-                // App activation clears these. A same-app retitle can be the result of the
-                // click itself, so keep its original title and hardware time through the check.
+                let activeApp: AppIdentity? = if let active = NSWorkspace.shared.frontmostApplication,
+                    active.processIdentifier != getpid()
+                {
+                    AppIdentity(name: active.localizedName ?? "", bundleID: active.bundleIdentifier)
+                } else {
+                    nil
+                }
+                let context = Self.resolveDeferredClickContext(
+                    frontApp: front.app,
+                    frontWindowTitle: front.windowTitle,
+                    activeApp: activeApp
+                )
+                let signal = Signal.click(
+                    at: resolved.cg, right: right, count: max(1, min(3, event.clickCount)),
+                    tsMs: tsMs, windowTitle: context.windowTitle, windowNumber: nil
+                )
+                // App activation clears stale clicks from older apps; keep clicks targeting the
+                // current or newly-activated app through its pending AX check.
                 if deferredClicks.count == 3 { deferredClicks.removeFirst() }
-                deferredClicks.append(DeferredClick(signal: signal, source: front.app, atTime: .now))
+                deferredClicks.append(DeferredClick(signal: signal, source: context.source, atTime: .now))
             }
         case .mouseMoved:
             guard isCaptureAllowed else { return }
@@ -266,7 +489,7 @@ public final class OnboardInteractionMonitor {
                 }
                 guard let self, !Task.isCancelled else { return }
                 self.dwellTask = nil
-                guard self.isCaptureAllowed, let resolved = Self.resolveCurrentCGPoint() else { return }
+                guard self.isCaptureAllowed, !self.isPointerPaused, let resolved = Self.resolveCurrentCGPoint() else { return }
                 let target = NSWindow.windowNumber(at: resolved.cocoa, belowWindowWithWindowNumber: 0)
                 guard !Self.isPointInOwnInteractiveWindow(resolved.cocoa, windows: Self.ownWindowDescriptors(), target: target) else {
                     return
@@ -280,20 +503,99 @@ public final class OnboardInteractionMonitor {
 
     /// Another app (or `fatfish.app` itself) came to the front: watch focus and decide the gate.
     private func frontChanged() {
-        unobserve()
+        guard isStarted, !isPaused else { return }
+        coalescedEvalScheduled = false
+        coalescedEvalToken &+= 1
+        cachedSharedSnapshots = nil
         cancelDwell()
         deferredClicks.removeAll(keepingCapacity: true)
-        isGatePending = true
+        checkingFocus = true
         emit(.gatePending)
         evaluateFront(reobserve: true)
     }
 
+    /// Coalesces bursts of same-turn AX observer callbacks into a single off-main AX walk while
+    /// still closing the gate (`checkingFocus = true`) synchronously on the very first callback.
+    package func handleAXNotification() {
+        guard isStarted, !isPaused else { return }
+        if !checkingFocus {
+            checkingFocus = true
+            emit(.gatePending)
+        }
+        guard !coalescedEvalScheduled else { return }
+        coalescedEvalScheduled = true
+        coalescedEvalToken &+= 1
+        let token = coalescedEvalToken
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.coalescedEvalToken == token else { return }
+                self.coalescedEvalScheduled = false
+                guard self.isStarted, !self.isPaused else { return }
+                self.evaluateFront(reobserve: false)
+            }
+        }
+    }
+
+    package func recordDeferredClickForTesting(
+        signal: Signal,
+        activeApp: AppIdentity?,
+        atTime: ContinuousClock.Instant = .now
+    ) {
+        guard hasEvaluatedGate && gate.isOpen && isGatePending else { return }
+        let context = Self.resolveDeferredClickContext(
+            frontApp: front.app,
+            frontWindowTitle: front.windowTitle,
+            activeApp: activeApp
+        )
+        let adjusted: Signal = switch signal {
+        case .click(let at, let right, let count, let tsMs, _, _):
+            .click(at: at, right: right, count: count, tsMs: tsMs, windowTitle: context.windowTitle, windowNumber: nil)
+        default:
+            signal
+        }
+        if deferredClicks.count == 3 { deferredClicks.removeFirst() }
+        deferredClicks.append(DeferredClick(signal: adjusted, source: context.source, atTime: atTime))
+    }
+
+    package func finishSyntheticDecision(
+        app: AppIdentity,
+        windowTitle: String?,
+        secureFieldFocused: Bool = false,
+        sheetBlock: ShareGate? = nil,
+        sharedBlock: ShareGate? = nil
+    ) {
+        decide(
+            app,
+            windowTitle: windowTitle,
+            secureFieldFocused: secureFieldFocused,
+            sheetBlock: sheetBlock,
+            sharedBlock: sharedBlock,
+            recordFront: true
+        )
+    }
+
     private func evaluateFront(reobserve: Bool) {
+        guard isStarted, !isPaused else { return }
+        coalescedEvalScheduled = false
+        coalescedEvalToken &+= 1
         // Hold capture closed on same-app AX notifications as well as app switches until
         // the off-main AX query settles, preventing fail-open windows during slow AX IPC.
-        if !isGatePending {
-            isGatePending = true
+        if !checkingFocus {
+            checkingFocus = true
             emit(.gatePending)
+        }
+        if let evaluateOverride {
+            guard checkAccessibilityTrusted() else {
+                isAccessibilityTrusted = false
+                unobserve()
+                manualAXPIDs.withLock { $0.removeAll() }
+                _ = bumpGeneration()
+                applyGate(.blocked(.secureField, app: front.app.name), moved: false)
+                return
+            }
+            isAccessibilityTrusted = true
+            evaluateOverride(reobserve)
+            return
         }
         let frontApp = NSWorkspace.shared.frontmostApplication
         guard let app = frontApp, app.processIdentifier != getpid() else {
@@ -301,11 +603,15 @@ public final class OnboardInteractionMonitor {
             if reobserve, frontApp?.processIdentifier == getpid() {
                 front = (AppIdentity(name: ""), nil)
             }
-            guard AXIsProcessTrusted() else {
+            guard checkAccessibilityTrusted() else {
+                isAccessibilityTrusted = false
+                unobserve()
+                manualAXPIDs.withLock { $0.removeAll() }
                 applyGate(.blocked(.secureField, app: ""), moved: false)
                 return
             }
-            let shared = sharedSnapshots()
+            isAccessibilityTrusted = true
+            let shared = currentSharedSnapshots(forceRefresh: reobserve)
             if reobserve, frontApp?.processIdentifier == getpid() {
                 // While fatfish.app is frontmost (e.g. typing into OnboardView beside a shared window),
                 // keep observing and evaluating the shared target PID(s) and shared browsers.
@@ -318,20 +624,34 @@ public final class OnboardInteractionMonitor {
         // An excluded app is shut out at once, and Accessibility never touches it.
         guard !WindowExclusion.isExcludedApp(bundleID: identity.bundleID, appName: identity.name) else {
             _ = bumpGeneration()
+            if reobserve { observeSharedTargets(SharedSnapshots(targets: [], browsers: [])) }
             decide(identity, windowTitle: nil, secureFieldFocused: false, sheetBlock: nil, sharedBlock: nil, recordFront: true)
             return
         }
         let generation = bumpGeneration()
-        guard AXIsProcessTrusted() else {
+        guard checkAccessibilityTrusted() else {
             // Accessibility was taken away: a password field can no longer be seen coming, so the gate shuts.
+            isAccessibilityTrusted = false
+            unobserve()
+            manualAXPIDs.withLock { $0.removeAll() }
             decide(identity, windowTitle: nil, secureFieldFocused: true, sheetBlock: nil, sharedBlock: nil, recordFront: true)
             return
         }
-        let shared = sharedSnapshots()
+        isAccessibilityTrusted = true
+        let shared = currentSharedSnapshots(forceRefresh: reobserve)
         if reobserve {
             observeSharedTargets(shared, including: app.processIdentifier)
         }
         read(identity, pid: app.processIdentifier, shared: shared, generation: generation)
+    }
+
+    private func currentSharedSnapshots(forceRefresh: Bool) -> SharedSnapshots {
+        if !forceRefresh, let cachedSharedSnapshots {
+            return cachedSharedSnapshots
+        }
+        let fresh = sharedSnapshots()
+        cachedSharedSnapshots = fresh
+        return fresh
     }
 
     private func sharedSnapshots() -> SharedSnapshots {
@@ -374,11 +694,16 @@ public final class OnboardInteractionMonitor {
     }
 
     private func observeSharedTargets(_ shared: SharedSnapshots, including extraPID: pid_t? = nil) {
-        var pids: Set<pid_t> = []
-        if let extraPID { pids.insert(extraPID) }
-        for target in shared.targets { pids.insert(target.pid) }
-        for browser in shared.browsers { pids.insert(browser.pid) }
-        for pid in pids { observe(pid) }
+        var desiredPIDs: Set<pid_t> = []
+        if let extraPID { desiredPIDs.insert(extraPID) }
+        for target in shared.targets { desiredPIDs.insert(target.pid) }
+        for browser in shared.browsers { desiredPIDs.insert(browser.pid) }
+        for existingPID in Array(observersByPID.keys) where !desiredPIDs.contains(existingPID) {
+            removeObserver(for: existingPID)
+        }
+        for pid in desiredPIDs where observersByPID[pid] == nil {
+            observe(pid)
+        }
     }
 
     /// Evaluates shared target windows & shared browsers when `fatfish.app` itself is frontmost.
@@ -389,12 +714,13 @@ public final class OnboardInteractionMonitor {
                 targets: shared.targets,
                 browsers: shared.browsers,
                 skipFocusPID: nil,
+                skipSheetWindow: nil,
                 enableManualAX: { self.ensureManualAccessibility(for: $0, application: $1) }
             ) { self.latestGeneration.withLock({ $0 }) == generation }
             guard let resolved else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard self.generation == generation else { return }
+                    guard self.generation == generation, self.isStarted, !self.isPaused else { return }
                     self.applyGate(resolved, moved: false)
                 }
             }
@@ -406,7 +732,7 @@ public final class OnboardInteractionMonitor {
     private func read(_ identity: AppIdentity, pid: pid_t, shared: SharedSnapshots, generation: Int) {
         axQueue.async { [weak self] in
             guard let self, self.latestGeneration.withLock({ $0 }) == generation else { return }
-            let focus = Self.focus(
+            let (focus, focusedWindow) = Self.focusInternal(
                 of: pid,
                 app: identity,
                 includeFrame: false,
@@ -417,6 +743,7 @@ public final class OnboardInteractionMonitor {
                 targets: shared.targets,
                 browsers: shared.browsers,
                 skipFocusPID: pid,
+                skipSheetWindow: focusedWindow.map { (pid: pid, window: $0) },
                 enableManualAX: { self.ensureManualAccessibility(for: $0, application: $1) }
             ) { self.latestGeneration.withLock({ $0 }) == generation }
             guard let sharedGate else { return }
@@ -424,7 +751,7 @@ public final class OnboardInteractionMonitor {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     // A newer change is already being read.
-                    guard self.generation == generation else { return }
+                    guard self.generation == generation, self.isStarted, !self.isPaused else { return }
                     self.decide(
                         identity,
                         windowTitle: focus.windowTitle,
@@ -466,13 +793,13 @@ public final class OnboardInteractionMonitor {
         let pendingClicks = deferredClicks
         deferredClicks.removeAll(keepingCapacity: true)
         hasEvaluatedGate = true
-        isGatePending = false
+        checkingFocus = false
         if !next.isOpen { cancelDwell() }
         if wasFirst || wasPending || next != gate {
             gate = next
-            emit(.gate(next))
+            if !next.isOpen || !isGatePending { emit(.gate(next)) }
         }
-        if next.isOpen {
+        if next.isOpen && !isGatePending {
             for click in pendingClicks where click.source == front.app
                 && ContinuousClock.now - click.atTime <= Self.maxDeferredClickAge {
                 emit(click.signal)
@@ -489,7 +816,7 @@ public final class OnboardInteractionMonitor {
     public func clickedControl(
         at point: CGPoint, windowNumber: Int?, screen: OnboardScreenCapture
     ) -> Task<[String: String], Never>? {
-        guard let windowNumber, isCaptureAllowed, let epoch = screen.beginCaptureGateEpoch(),
+        guard let windowNumber, isCaptureAllowed, let epoch = screen.openGateEpoch(),
             let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(),
             let bundle = app.bundleIdentifier, bundle == front.app.bundleID,
             sharedBundleIDs.contains(bundle), screen.sharedBundleIDs.contains(bundle),
@@ -512,14 +839,14 @@ public final class OnboardInteractionMonitor {
             let detail = scope.read {
                 ContinuousClock.now < deadline &&
                     self.latestGeneration.withLock { $0 } == revision &&
-                    screen?.isCaptureGateEpochStillOpen(epoch) == true
+                    screen?.isGateEpochStillOpen(epoch) == true
             }
             if let detail { result.yield(detail) }
         }
         return Task { [weak self, weak screen] in
             for await detail in stream {
                 guard let self, self.generation == revision, self.isCaptureAllowed,
-                    screen?.isCaptureGateEpochStillOpen(epoch) == true,
+                    screen?.isGateEpochStillOpen(epoch) == true,
                     NSWorkspace.shared.frontmostApplication?.processIdentifier == scope.pid
                 else { break }
                 return detail
@@ -544,6 +871,7 @@ public final class OnboardInteractionMonitor {
         targets: [TargetSnapshot],
         browsers: [BrowserSnapshot],
         skipFocusPID: pid_t?,
+        skipSheetWindow: (pid: pid_t, window: AXUIElement)?,
         enableManualAX: (pid_t, AXUIElement) -> Void,
         stillCurrent: () -> Bool
     ) -> ShareGate? {
@@ -552,7 +880,10 @@ public final class OnboardInteractionMonitor {
             guard stillCurrent() else { return nil }
             let browserApp = AppIdentity(name: browser.name, bundleID: browser.bundleID)
             checkedWindowPIDs.insert(browser.pid)
-            guard let browserGate = checkNonMinimizedWindows(pid: browser.pid, app: browserApp, stillCurrent: stillCurrent) else {
+            let skipWindow = (skipSheetWindow?.pid == browser.pid) ? skipSheetWindow?.window : nil
+            guard let browserGate = checkNonMinimizedWindows(
+                pid: browser.pid, app: browserApp, skipSheetWindow: skipWindow, stillCurrent: stillCurrent
+            ) else {
                 return nil
             }
             if !browserGate.isOpen {
@@ -564,14 +895,20 @@ public final class OnboardInteractionMonitor {
             if WindowExclusion.isExcludedApp(bundleID: target.identity.bundleID, appName: target.identity.name) {
                 return .blocked(.excludedApp, app: target.identity.name)
             }
+            var targetCheckedWindow: AXUIElement? = (skipSheetWindow?.pid == target.pid) ? skipSheetWindow?.window : nil
             if target.pid != skipFocusPID {
-                let focus = Self.focus(of: target.pid, app: target.identity, includeFrame: false, enableManualAX: enableManualAX)
+                let (focus, focusedWin) = Self.focusInternal(
+                    of: target.pid, app: target.identity, includeFrame: false, enableManualAX: enableManualAX
+                )
                 let focusGate = ShareGate(app: target.identity, windowTitle: focus.windowTitle, secureFieldFocused: focus.secure)
                 if !focusGate.isOpen { return focusGate }
                 if let sheetBlock = focus.sheetBlock, !sheetBlock.isOpen { return sheetBlock }
+                targetCheckedWindow = focusedWin
             }
             if checkedWindowPIDs.insert(target.pid).inserted {
-                guard let secondaryGate = checkNonMinimizedWindows(pid: target.pid, app: target.identity, stillCurrent: stillCurrent) else {
+                guard let secondaryGate = checkNonMinimizedWindows(
+                    pid: target.pid, app: target.identity, skipSheetWindow: targetCheckedWindow, stillCurrent: stillCurrent
+                ) else {
                     return nil
                 }
                 if !secondaryGate.isOpen { return secondaryGate }
@@ -650,6 +987,7 @@ public final class OnboardInteractionMonitor {
     private nonisolated static func checkNonMinimizedWindows(
         pid: pid_t,
         app: AppIdentity,
+        skipSheetWindow: AXUIElement? = nil,
         stillCurrent: () -> Bool
     ) -> ShareGate? {
         guard stillCurrent() else { return nil }
@@ -663,9 +1001,15 @@ public final class OnboardInteractionMonitor {
             guard stillCurrent() else { return nil }
             guard AXHelper.attribute(window, kAXMinimizedAttribute) as? Bool != true else { continue }
             guard stillCurrent() else { return nil }
+            let title = AXHelper.attribute(window, kAXTitleAttribute) as? String
+            let titleGate = checkSecondaryWindowTitles([title], app: app)
+            if !titleGate.isOpen { return titleGate }
+            titles.append(title)
+            if let skipSheetWindow, CFEqual(window, skipSheetWindow) {
+                continue
+            }
             let sheetGate = checkWindowSheets(window, app: app)
             if !sheetGate.isOpen { return sheetGate }
-            titles.append(AXHelper.attribute(window, kAXTitleAttribute) as? String)
         }
         return checkWindowsAttribute(titles, app: app)
     }
@@ -685,7 +1029,7 @@ public final class OnboardInteractionMonitor {
         if WindowExclusion.isExcludedApp(bundleID: app.bundleID, appName: app.name) {
             return (.blocked(.excludedApp, app: app.name), nil, nil)
         }
-        let focus = Self.focus(
+        let (focus, focusedWindow) = Self.focusInternal(
             of: pid,
             app: app,
             includeFrame: true,
@@ -698,7 +1042,9 @@ public final class OnboardInteractionMonitor {
         if let sheetBlock = focus.sheetBlock, !sheetBlock.isOpen {
             return (sheetBlock, focus.windowFrame, focus.windowTitle)
         }
-        let windowsGate = checkNonMinimizedWindows(pid: pid, app: app, stillCurrent: { true }) ?? .blocked(.secureField, app: app.name)
+        let windowsGate = checkNonMinimizedWindows(
+            pid: pid, app: app, skipSheetWindow: focusedWindow, stillCurrent: { true }
+        ) ?? .blocked(.secureField, app: app.name)
         return (windowsGate, focus.windowFrame, focus.windowTitle)
     }
 
@@ -728,12 +1074,12 @@ public final class OnboardInteractionMonitor {
 
     /// Whether a password field has the focus, the focused window's title, attached sheet blocks,
     /// and optionally window frame geometry. Roles, titles, and frame only: no value is asked for.
-    private nonisolated static func focus(
+    private nonisolated static func focusInternal(
         of pid: pid_t,
         app: AppIdentity,
         includeFrame: Bool,
         enableManualAX: (pid_t, AXUIElement) -> Void
-    ) -> FocusSnapshot {
+    ) -> (snapshot: FocusSnapshot, focusedWindow: AXUIElement?) {
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 0.5)
         enableManualAX(pid, application)
@@ -760,15 +1106,16 @@ public final class OnboardInteractionMonitor {
         }
         let title = window.flatMap { AXHelper.attribute($0, kAXTitleAttribute) as? String }
         let frame = includeFrame ? window.flatMap(axWindowFrame) : nil
-        return FocusSnapshot(secure: secure, windowTitle: title, windowFrame: frame, sheetBlock: sheetBlock)
+        return (FocusSnapshot(secure: secure, windowTitle: title, windowFrame: frame, sheetBlock: sheetBlock), window)
     }
 
     private func observe(_ pid: pid_t) {
+        guard observersByPID[pid] == nil else { return }
         var created: AXObserver?
         let callback: AXObserverCallback = { _, _, _, context in
             guard let context else { return }
             // The observer's source is on the main run loop.
-            MainActor.assumeIsolated { Unmanaged<OnboardInteractionMonitor>.fromOpaque(context).takeUnretainedValue().evaluateFront(reobserve: false) }
+            MainActor.assumeIsolated { Unmanaged<OnboardInteractionMonitor>.fromOpaque(context).takeUnretainedValue().handleAXNotification() }
         }
         guard AXObserverCreate(pid, callback, &created) == .success, let created else { return }
         let application = AXUIElementCreateApplication(pid)
@@ -787,13 +1134,18 @@ public final class OnboardInteractionMonitor {
             AXObserverAddNotification(created, application, notification as CFString, context)
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
-        observers.append(created)
+        observersByPID[pid] = created
+    }
+
+    private func removeObserver(for pid: pid_t) {
+        guard let observer = observersByPID.removeValue(forKey: pid) else { return }
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
     }
 
     private func unobserve() {
-        for observer in observers {
+        for observer in observersByPID.values {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
-        observers.removeAll()
+        observersByPID.removeAll()
     }
 }

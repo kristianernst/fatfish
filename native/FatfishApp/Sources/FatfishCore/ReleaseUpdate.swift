@@ -1,21 +1,31 @@
 import Foundation
 
-/// Strict `major.minor.patch` semantic version used for release comparison.
-/// Rejects pre-release tags, build metadata, and non-numeric strings so update
-/// checks only ever act on clean stable release tags (`vX.Y.Z`).
+/// Update tags are stable numeric versions. An installed alpha identifies
+/// itself separately, so a stable release with the same base can replace it.
 public struct AppVersion: Comparable, Hashable, Sendable, CustomStringConvertible {
     public let major: Int
     public let minor: Int
     public let patch: Int
+    public let alpha: Int?
+
+    public static var installed: AppVersion {
+        let info = Bundle.main.infoDictionary
+        let base = info?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+        let channel = info?["FatfishPrerelease"] as? String
+        return AppVersion(parsing: base, prerelease: channel)
+            ?? AppVersion(parsing: base)
+            ?? AppVersion(major: 0, minor: 0, patch: 0)!
+    }
 
     public init?(major: Int, minor: Int, patch: Int) {
         guard major >= 0, minor >= 0, patch >= 0 else { return nil }
         self.major = major
         self.minor = minor
         self.patch = patch
+        self.alpha = nil
     }
 
-    public init?(parsing raw: String) {
+    public init?(parsing raw: String, prerelease: String? = nil) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let body = trimmed.hasPrefix("v") || trimmed.hasPrefix("V") ? String(trimmed.dropFirst()) : trimmed
@@ -32,13 +42,28 @@ public struct AppVersion: Comparable, Hashable, Sendable, CustomStringConvertibl
         self.major = nums[0]
         self.minor = nums[1]
         self.patch = nums[2]
+        if let prerelease {
+            guard prerelease.hasPrefix("alpha."),
+                  let number = Int(prerelease.dropFirst("alpha.".count)),
+                  number > 0, prerelease == "alpha.\(number)" else { return nil }
+            alpha = number
+        } else {
+            alpha = nil
+        }
     }
 
-    public var tag: String { "v\(major).\(minor).\(patch)" }
-    public var description: String { "\(major).\(minor).\(patch)" }
+    public var tag: String { "v\(description)" }
+    public var description: String {
+        "\(major).\(minor).\(patch)" + (alpha.map { "-alpha.\($0)" } ?? "")
+    }
 
     public static func < (lhs: AppVersion, rhs: AppVersion) -> Bool {
-        (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
+        let a = (lhs.major, lhs.minor, lhs.patch)
+        let b = (rhs.major, rhs.minor, rhs.patch)
+        if a != b { return a < b }
+        guard let left = lhs.alpha else { return false }
+        guard let right = rhs.alpha else { return true }
+        return left < right
     }
 }
 
@@ -92,7 +117,7 @@ public struct ReleaseUpdate: Hashable, Sendable {
 
     /// Returns a `ReleaseUpdate` if `latest` is strictly newer than `current`, else `nil`.
     public static func available(latest: AppVersion, current: AppVersion) -> ReleaseUpdate? {
-        latest > current ? ReleaseUpdate(version: latest) : nil
+        latest.alpha == nil && latest > current ? ReleaseUpdate(version: latest) : nil
     }
 
     /// Parses a `shasum -a 256` / `sha256sum` line and validates both the 64-hex digest and

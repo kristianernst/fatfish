@@ -23,6 +23,8 @@
 #   - install-release.sh (file:// release, fake uname): installs a tarball
 #     whose sha256 matches, with fatfish.app into ~/Applications on macOS;
 #     a sha256 mismatch installs nothing; an unsupported machine is refused;
+#   - the default download stays on latest and a pinned alpha fetches both
+#     the archive and checksum from its own tag on macOS and Linux;
 #   - smoke.sh runs fatfish with XDG_RUNTIME_DIR in its temp dir, mode 700.
 set -eu
 cd "$(dirname "$0")/.."
@@ -340,6 +342,41 @@ release Darwin arm64 FATFISH_APP_DIR="$tmp/custom-apps"
   [ ! -e "$tmp/rhome/Applications" ] &&
   grep -qx "Next: open $tmp/custom-apps/fatfish.app to set up your encrypted journal (or run fatfish init)." "$tmp/out" ||
   bad "release, macOS FATFISH_APP_DIR: want app installed into custom dir (exit $st)"
+
+# Exercise the public download URLs without contacting GitHub. Serve the
+# same fixture for either channel so the requested URLs decide the test.
+cat >"$tmp/relbin/curl" <<'EOF'
+#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) shift; dest=$1 ;;
+    https://*) url=$1 ;;
+  esac
+  shift
+done
+printf '%s\n' "$url" >>"$REQUESTS"
+cp "$FIXTURES/${url##*/}" "$dest"
+EOF
+chmod +x "$tmp/relbin/curl"
+check_release_urls() {
+  archive="https://github.com/kristianernst/fatfish/releases/$4/fatfish-$3.tar.gz"
+  printf '%s\n' "$archive" "$archive.sha256" >"$tmp/expected"
+  : >"$tmp/requests"
+  rm -rf "$tmp/rdest"
+  release "$1" "$2" FATFISH_RELEASE_URL= FATFISH_SKIP_CODESIGN=1 \
+    FIXTURES="$rel" REQUESTS="$tmp/requests" ${5+"FATFISH_VERSION=$5"}
+  if [ "$st" -ne 0 ] || ! cmp -s "$tmp/expected" "$tmp/requests"; then
+    diff -u "$tmp/expected" "$tmp/requests" >>"$tmp/err" || :
+    bad "release, $3: expected archive and checksum under $4 (exit $st)"
+  fi
+}
+check_release_urls Darwin arm64 macos-arm64 latest/download
+check_release_urls Linux x86_64 linux-x86_64 latest/download
+check_release_urls Darwin arm64 macos-arm64 download/v9.9.5-alpha.1 v9.9.5-alpha.1
+check_release_urls Linux x86_64 linux-x86_64 download/v9.9.5-alpha.1 v9.9.5-alpha.1
+rm "$tmp/relbin/curl"
+
 rm -rf "$tmp/rdest"
 echo "0000000000000000000000000000000000000000000000000000000000000000  fatfish-linux-x86_64.tar.gz" \
   >"$rel/fatfish-linux-x86_64.tar.gz.sha256"

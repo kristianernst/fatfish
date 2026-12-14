@@ -19,6 +19,10 @@ extension OnboardModel {
         await startShare { slug, generation in
             guard let pid = sharePID else { return }
             let capture = makeScreenCapture(generation: generation)
+            activePickerCapture = capture
+            defer {
+                if activePickerCapture === capture { activePickerCapture = nil }
+            }
             let result = await capture.shareFrontWindow(of: target, pid: pid)
             guard isActive(generation, forSharing: true) else {
                 capture.stop()
@@ -26,19 +30,45 @@ extension OnboardModel {
             }
             switch result {
             case .success:
+                guard capture.isStreaming else {
+                    capture.stop()
+                    notice = capture.lastStopWasPermissionDenied
+                        ? .screenRecordingMissing
+                        : .failed("That window closed before capture could start.")
+                    return
+                }
+                let hadRecorder = recorder != nil
                 guard await openRecorderAndPoll(slug: slug, generation: generation) else {
                     capture.stop()
                     return
                 }
+                guard isActive(generation, forSharing: true), capture.isStreaming, desktopSession?.check() != false else {
+                    capture.stop()
+                    if !hadRecorder && !isMicOn && sharing == nil { teardownUnusedRecorder() }
+                    if isActive(generation) && !capture.isStreaming {
+                        notice = capture.lastStopWasPermissionDenied
+                            ? .screenRecordingMissing
+                            : .failed("That window closed before capture could start.")
+                    }
+                    return
+                }
+                clearStaleCaptureNotice()
                 screen = capture
                 began(sharing: target.name, apps: capture.sharedBundleIDs, targetPID: pid, whole: false)
             case .failure(.screenRecordingMissing):
                 // Clicks and focus are still worth having: carry on without pixels (AX pre-check already passed).
+                let hadRecorder = recorder != nil
                 guard await openRecorderAndPoll(slug: slug, generation: generation) else { return }
+                guard isActive(generation, forSharing: true), desktopSession?.check() != false else {
+                    if !hadRecorder && !isMicOn && sharing == nil { teardownUnusedRecorder() }
+                    return
+                }
                 notice = .screenRecordingMissing
                 began(sharing: target.name, apps: Set([target.bundleID].compactMap { $0 }), targetPID: pid, whole: false)
+            case .failure(.cancelled):
+                break
             case .failure(.notShareable(let app)):
-                notice = .notShareable(app: app)
+                notice = PermissionProbe.read().accessibility ? .notShareable(app: app) : .accessibilityMissing
             case .failure:
                 notice = .failed("That window couldn't be shared")
             }
@@ -63,12 +93,33 @@ extension OnboardModel {
             }
             switch result {
             case .success:
+                guard capture.isStreaming else {
+                    capture.stop()
+                    notice = capture.lastStopWasPermissionDenied
+                        ? .screenRecordingMissing
+                        : .failed("Those apps closed before capture could start.")
+                    return
+                }
+                let hadRecorder = recorder != nil
                 guard await openRecorderAndPoll(slug: slug, generation: generation) else {
                     capture.stop()
                     return
                 }
+                guard isActive(generation, forSharing: true), capture.isStreaming, desktopSession?.check() != false else {
+                    capture.stop()
+                    if !hadRecorder && !isMicOn && sharing == nil { teardownUnusedRecorder() }
+                    if isActive(generation) && !capture.isStreaming {
+                        notice = capture.lastStopWasPermissionDenied
+                            ? .screenRecordingMissing
+                            : .failed("Those apps closed before capture could start.")
+                    }
+                    return
+                }
+                clearStaleCaptureNotice()
                 screen = capture
                 began(sharing: "The apps you chose", apps: capture.sharedBundleIDs, targetPID: nil, whole: true)
+            case .failure(.screenRecordingMissing):
+                notice = .screenRecordingMissing
             case .failure(.cancelled):
                 break
             case .failure(.notShareable(let app)):
@@ -79,8 +130,32 @@ extension OnboardModel {
         }
     }
 
+    private func clearStaleCaptureNotice(keepScreenRecordingMissing: Bool = false) {
+        switch notice {
+        case .accessibilityMissing, .notShareable, .failed:
+            notice = nil
+        case .screenRecordingMissing where !keepScreenRecordingMissing:
+            notice = nil
+        default:
+            break
+        }
+    }
+
+    private func teardownUnusedRecorder() {
+        expiryTask?.cancel()
+        expiryTask = nil
+        terminalSession = nil
+        isSendingFrame = false
+        cancelSendQueue()
+        if let oldRecorder = recorder {
+            recorder = nil
+            Task.detached(priority: .utility) { _ = try? await oldRecorder.finish() }
+        }
+    }
+
     private func startShare(_ body: (String, UInt64) async -> Void) async {
-        guard isActive(sessionGeneration, forSharing: true), !isStartingShare, !isStartingMic, canWatchFocus() else { return }
+        guard isActive(sessionGeneration, forSharing: true), !isStartingShare, !isStartingMic,
+              !hasChatGPTPanel, canWatchFocus() else { return }
         isStartingShare = true
         let generation = sessionGeneration
         defer {
@@ -115,6 +190,8 @@ extension OnboardModel {
     /// A desktop interruption outlives wake and unlock. A fresh focus check on
     /// Resume must approve the newly visible window before either input reopens.
     func desktopInterrupted() {
+        activePickerCapture?.stop()
+        activePickerCapture = nil
         screen?.isOpen = false
         speech?.setPaused(true)
         if monitor?.isGatePending == true { discardPrivateInterval(reason: .secureField) }
@@ -133,20 +210,43 @@ extension OnboardModel {
     }
 
     func togglePause() {
+        // A pause is always available. The floating panel must not be able
+        // to resume recording over an open browser authorization flow.
+        if flow.capture == .paused, hasChatGPTPanel { return }
+        var resumedFromInterrupt = false
         if flow.capture == .paused, let desktopSession {
-            let interrupted = desktopSession.interrupted
+            resumedFromInterrupt = desktopSession.interrupted
             guard desktopSession.resume() else { return }
-            if interrupted { monitor?.start() }
         }
         guard let message = flow.togglePause() else { return }
         send(message)
         let paused = flow.capture == .paused
         let generation = sessionGeneration
         if paused {
-            let now = Self.nowMs()
-            lastGateClosedAtMs = max(lastGateClosedAtMs, now)
-            pending = nil
-            captureRuntime.purgeForHardGateClose(atMs: now)
+            resetLiveQuestions()
+            if monitor?.isGatePending == true {
+                discardPrivateInterval(reason: .secureField)
+            } else {
+                let now = Self.nowMs()
+                lastGateClosedAtMs = max(lastGateClosedAtMs, now)
+                pending = nil
+                captureRuntime.purgeForHardGateClose(atMs: now)
+            }
+            if captureRuntime.speechDraft.nextReleaseMs == nil {
+                monitor?.setPaused(true)
+            } else {
+                // Keep lightweight AX privacy watch only through the remaining <= 2.5s speech
+                // lookback window, then release safe pre-pause speech and suspend AX polling.
+                monitor?.setPointerPaused(true)
+                schedulePauseSpeechDrainAndSuspend(generation: generation)
+            }
+        } else {
+            if resumedFromInterrupt {
+                monitor?.start()
+            } else {
+                monitor?.setPointerPaused(false)
+                monitor?.setPaused(false)
+            }
         }
         syncGate()
         if paused {
@@ -163,6 +263,32 @@ extension OnboardModel {
         }
     }
 
+    private func schedulePauseSpeechDrainAndSuspend(generation: UInt64) {
+        let runtime = captureRuntime
+        guard let next = runtime.speechDraft.nextReleaseMs else {
+            monitor?.setPaused(true)
+            return
+        }
+        let delayMs = max(1, next - Self.nowMs())
+        runtime.releaseSpeechTask?.cancel()
+        runtime.releaseSpeechTask = Task { [weak self, weak runtime] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self, let runtime,
+                self.isActive(generation), self.captureRuntime === runtime
+            else { return }
+            runtime.releaseSpeechTask = nil
+            guard self.flow.capture == .paused else { return }
+            if self.desktopSession?.interrupted != true, self.monitor?.isCaptureAllowed == true {
+                self.releaseSpeech()
+            }
+            if runtime.speechDraft.nextReleaseMs == nil {
+                self.monitor?.setPaused(true)
+            } else {
+                self.schedulePauseSpeechDrainAndSuspend(generation: generation)
+            }
+        }
+    }
+
     /// Asks macOS for the microphone the first time, and only from here: the person's own click.
     func toggleMic() async {
         if isMicOn {
@@ -173,7 +299,8 @@ extension OnboardModel {
             if sharing == nil, flow.showsHUD { await stopAndReview() }
             return
         }
-        guard !isBusy, !isStartingMic, !isStartingShare, isOpen, !isEnded, flow.capture != .stopped else { return }
+        guard !isBusy, !isStartingMic, !isStartingShare, isOpen, !isEnded, !hasChatGPTPanel,
+              flow.capture != .stopped, canWatchFocus() else { return }
         isStartingMic = true
         let generation = sessionGeneration
         defer {
@@ -187,6 +314,7 @@ extension OnboardModel {
             }
         }
         let wasPaused = flow.capture == .paused
+        let hadRecorder = recorder != nil
 
         if !isSynthetic {
             guard prepareDesktop() else { return }
@@ -219,6 +347,7 @@ extension OnboardModel {
             else {
                 speech.stop()
                 if self.speech === speech { self.speech = nil }
+                if !hadRecorder && sharing == nil && !isMicOn { teardownUnusedRecorder() }
                 return
             }
         }
@@ -229,6 +358,9 @@ extension OnboardModel {
         // match the live microphone. If they clicked Pause while awaiting the permission prompt, keep paused.
         if wasPaused, flow.capture == .paused, desktopSession?.interrupted != true {
             togglePause()
+        }
+        if notice == .textOnly || notice == .accessibilityMissing {
+            notice = nil
         }
         listeningSinceMs = Self.nowMs()
         isMicOn = true
@@ -257,9 +389,13 @@ extension OnboardModel {
                 Task { [weak self] in
                     guard let self, self.isActive(generation) else { return }
                     await self.stopAndReview()
+                    if self.isActive(generation), self.notice == nil {
+                        self.notice = .textOnly
+                    }
                 }
+            } else {
+                notice = .textOnly
             }
-            notice = .textOnly
         }
     }
 
@@ -315,7 +451,11 @@ extension OnboardModel {
             sendQueue = continuation
             sendDrainTask = Task { [weak self] in
                 for await item in stream {
-                    let result = await newRecorder.send(item.resolved())
+                    let message = await item.resolved()
+                    let result = await newRecorder.send(message)
+                    if result == .sent {
+                        self?.observeForQuestion(message, generation: generation)
+                    }
                     if item.isFrame {
                         self?.frameSendCompleted(generation: generation)
                     }
@@ -358,7 +498,17 @@ extension OnboardModel {
         sharing = what
         sharedBundles = apps
         sharesWhole = whole
-        captureRuntime.resetAll()
+        if isMicOn {
+            // Preserve buffered speech waiting in the retrospective privacy lookback when
+            // adding screen sharing to an already-live microphone walkthrough.
+            let savedSpeechDraft = captureRuntime.speechDraft
+            let savedPrivacyInterval = captureRuntime.privacyInterval
+            captureRuntime.resetAll()
+            captureRuntime.speechDraft = savedSpeechDraft
+            captureRuntime.privacyInterval = savedPrivacyInterval
+        } else {
+            captureRuntime.resetAll()
+        }
         flow.begin()
         monitor?.stop()
         let monitor = OnboardInteractionMonitor { [weak self] in self?.signal($0) }
@@ -389,6 +539,7 @@ extension OnboardModel {
     }
 
     func stopCapturing() {
+        resetLiveQuestions()
         workspace.recoverOrbNote()
         desktopSession = nil
         if notice == gateNotice { notice = nil }
@@ -453,6 +604,8 @@ extension OnboardModel {
         let runtime = captureRuntime
         runtime.finishing = true
         runtime.cancelTimers()
+        activePickerCapture?.stop()
+        activePickerCapture = nil
         screen?.stop()
         screen = nil
         speech?.stop()
@@ -463,16 +616,17 @@ extension OnboardModel {
         guard !isSynthetic, isActive(generation), !isEnded, recorder != nil else { return }
         let deadline = ContinuousClock.now + .milliseconds(900)
         while isActive(generation), captureRuntime === runtime, recorder != nil, let monitor {
-            if monitor.isCaptureAllowed && desktopCaptureActive {
+            let canDeliver = monitor.isCaptureAllowed && desktopCaptureActive
+            if canDeliver {
                 if case .promoteHeldCandidate(let click) = runtime.coordinator.flushPendingClickForStop() {
                     promoteHeldPostClick(click, runtime: runtime, generation: generation)
                 }
                 pumpOCRWorkerIfIdle()
                 deliverNextKeyframe()
             }
-            // An unanswered check still matters when there are no pixels left: the recorder
-            // can hold earlier speech and interactions inside the retrospective privacy window.
-            if !monitor.isGatePending && !runtime.hasUndeliveredKeyframes { break }
+            // Exit immediately when no gate check is pending and either nothing remains to deliver
+            // or capture is paused/blocked/interrupted so nothing more can legally be delivered.
+            if !monitor.isGatePending && (!canDeliver || !runtime.hasUndeliveredKeyframes) { break }
             if Task.isCancelled || ContinuousClock.now >= deadline {
                 if monitor.isGatePending { discardPrivateInterval(reason: .secureField) }
                 break
@@ -484,6 +638,7 @@ extension OnboardModel {
     }
 
     private func discardPrivateInterval(reason: TaintReason) {
+        resetLiveQuestions()
         let now = Self.nowMs()
         let cutoff = captureRuntime.privacyInterval.cutoff(at: now)
         captureRuntime.privacyInterval.resolve()
@@ -526,12 +681,15 @@ extension OnboardModel {
                 // What was captured just before the password field, or the app, is thrown away
                 // both in the recorder's holdback buffer AND in this app's in-memory filmstrip/thumbnails.
                 discardPrivateInterval(reason: reason)
+                if flow.capture == .paused && runtime.speechDraft.nextReleaseMs == nil {
+                    monitor?.setPaused(true)
+                }
                 syncGate()
-                gateNotice = gate.notice
+                gateNotice = (monitor?.isAccessibilityTrusted == false) ? .accessibilityMissing : gate.notice
                 if flow.capture != .paused { notice = gateNotice }
             } else {
                 runtime.privacyInterval.resolve()
-                if notice == gateNotice {
+                if notice == gateNotice || notice == .accessibilityMissing {
                     notice = nil
                 }
                 gateNotice = nil
@@ -546,7 +704,26 @@ extension OnboardModel {
         }
 
         // What happens in an app that was not shared is not recorded at all.
-        guard !runtime.finishing, desktopCaptureActive, monitor?.isCaptureAllowed == true, let front = sharedFront else { return }
+        guard !runtime.finishing, desktopCaptureActive, monitor?.isCaptureAllowed == true else { return }
+        let resolvedFront: (app: AppIdentity, windowTitle: String?)
+        if let front = sharedFront {
+            resolvedFront = front
+        } else if case .click(_, _, _, _, _, let windowNumber) = signal,
+            !sharesWhole,
+            let activeScreen = screen,
+            let sharedWindowID = activeScreen.sharedWindowID,
+            let windowNumber, windowNumber == Int(sharedWindowID),
+            sharedBundles.count == 1,
+            let singleBundle = sharedBundles.first,
+            let appName = sharing, !appName.isEmpty
+        {
+            // Direct click into the shared single window while fatfish was frontmost
+            // (arriving one turn ahead of NSWorkspace.didActivateApplicationNotification).
+            resolvedFront = (AppIdentity(name: appName, bundleID: singleBundle), runtime.lastSharedWindowTitle)
+        } else {
+            return
+        }
+        let front = resolvedFront
         let now = Self.nowMs()
         let windowTitle = front.windowTitle ?? ""
         if !windowTitle.isEmpty {
@@ -586,6 +763,7 @@ extension OnboardModel {
             let control = screen.flatMap { monitor?.clickedControl(at: at, windowNumber: windowNumber, screen: $0) }
             sendQueue?.yield(QueuedWire(message: .event(event), isFrame: false, control: control))
 
+            guard screen != nil else { return }
             let outcome = runtime.coordinator.beginClick(
                 tsMs: clickMs,
                 right: right,
@@ -601,7 +779,7 @@ extension OnboardModel {
                 runtime.clearHeldPostClick()
             }
             if let beforePlan = outcome.beforeClick, let prePNG = runtime.preClickPNG {
-                enqueueBeforeClickOCR(beforePlan, png: prePNG, runtime: runtime, generation: generation)
+                enqueueBeforeClickOCR(beforePlan, png: prePNG, bitmap: nil, runtime: runtime, generation: generation)
             }
             updateScreenBackpressure()
             screen?.requestNextFrame()
@@ -623,6 +801,7 @@ extension OnboardModel {
             pending = ("dwell", at)
             send(.event(event))
 
+            guard screen != nil else { return }
             runtime.coordinator.beginDwell(
                 tsMs: now,
                 screenPoint: at,
@@ -637,7 +816,9 @@ extension OnboardModel {
 
         case .focus:
             send(.event(event))
-            if runtime.coordinator.noteSharedFocusChanged(app: event.app, bundle: event.bundle) {
+            if screen != nil,
+                runtime.coordinator.noteSharedFocusChanged(app: event.app, bundle: event.bundle, windowTitle: event.windowTitle)
+            {
                 updateScreenBackpressure()
                 screen?.requestNextFrame()
                 scheduleInitialStillCapture(generation: generation)
@@ -666,6 +847,9 @@ extension OnboardModel {
             promoteHeldPostClick(click, runtime: runtime, generation: generation)
         case .requestStillFrame:
             screen?.captureStillFrame()
+            if let click = runtime.coordinator.pendingClick {
+                schedulePendingClickExpiry(forClickTsMs: click.tsMs, generation: generation)
+            }
         case .none:
             if let remaining = opened.remainingClickSettleMs,
                 let click = runtime.coordinator.pendingClick,
@@ -696,8 +880,25 @@ extension OnboardModel {
                 self.promoteHeldPostClick(click, runtime: rt, generation: generation)
             case .requestStillFrame:
                 self.screen?.captureStillFrame()
+                self.schedulePendingClickExpiry(forClickTsMs: clickTsMs, generation: generation)
             case .none:
                 break
+            }
+        }
+    }
+
+    private func schedulePendingClickExpiry(forClickTsMs clickTsMs: Int64, generation: UInt64) {
+        let runtime = captureRuntime
+        let remaining = max(1, OnboardInteractionCoordinator.maxPendingClickAgeMs - (Self.nowMs() - clickTsMs) + 1)
+        runtime.clickSettleTask?.cancel()
+        runtime.clickSettleTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(remaining))
+            guard !Task.isCancelled, let self, self.isActive(generation) else { return }
+            let rt = self.captureRuntime
+            rt.clickSettleTask = nil
+            if rt.coordinator.expirePendingClickIfNeeded(nowMs: Self.nowMs()) {
+                self.pending = nil
+                self.updateScreenBackpressure()
             }
         }
     }
@@ -737,6 +938,7 @@ extension OnboardModel {
     private func enqueueBeforeClickOCR(
         _ plan: OnboardInteractionCoordinator.BeforeClickPlan,
         png: Data,
+        bitmap: RedactedBitmap?,
         runtime: OnboardCaptureRuntime,
         generation: UInt64
     ) {
@@ -750,7 +952,7 @@ extension OnboardModel {
         frame.forceKeep = true
         runtime.enqueueOCR(OnboardCaptureRuntime.QueuedOCRJob(
             frame: frame,
-            bitmap: nil,
+            bitmap: bitmap,
             signature: runtime.coordinator.preClick?.signature,
             isClickRelated: true,
             addToFilmstrip: false,
@@ -866,6 +1068,7 @@ extension OnboardModel {
         let runtime = captureRuntime
         let urgent = runtime.coordinator.pendingClick != nil || runtime.coordinator.pendingDwell != nil
             || runtime.coordinator.needsInitialFrame
+        screen?.isUrgentFrameRequested = urgent
         screen?.isAcceptingFrames = urgent || (!isSendingFrame && runtime.delivery.isEmpty)
     }
 
@@ -919,10 +1122,11 @@ extension OnboardModel {
             return
 
         case .preClickOnly(let lateBefore):
-            captured.scrubBitmap()
             runtime.setPreClickPNG(captured.png)
             if let lateBefore {
-                enqueueBeforeClickOCR(lateBefore, png: captured.png, runtime: runtime, generation: generation)
+                enqueueBeforeClickOCR(lateBefore, png: captured.png, bitmap: captured.bitmap, runtime: runtime, generation: generation)
+            } else {
+                captured.scrubBitmap()
             }
             return
 
@@ -1126,6 +1330,9 @@ extension OnboardModel {
                     self.emitFrameNow(checked)
                 } else {
                     runtime.drop(&checked)
+                    if !privacyOpen && !AXIsProcessTrusted() {
+                        self.monitor?.recheckAccessibility()
+                    }
                 }
             }
             self.deliverNextKeyframe()
@@ -1150,6 +1357,7 @@ extension OnboardModel {
                 tsMs: frame.tsMs,
                 app: frame.app,
                 bundle: frame.bundle,
+                windowTitle: frame.windowTitle,
                 signature: ready.signature,
                 isClickRelated: ready.isClickRelated
             )
@@ -1493,17 +1701,19 @@ extension OnboardModel {
     }
 
     private func heard(_ word: OnboardSpeechCapture.Word) {
+        let anchorMs = speech?.firstAudioWallMs ?? listeningSinceMs
         guard !captureRuntime.finishing, desktopCaptureActive, monitor?.isCaptureAllowed == true,
-            listeningSinceMs + word.startMs > lastGateClosedAtMs else { return }
+            anchorMs + word.startMs > lastGateClosedAtMs else { return }
         send(.transcriptWord(
-            startMs: listeningSinceMs + word.startMs, endMs: listeningSinceMs + word.endMs, word: word.text, confidence: word.confidence,
+            startMs: anchorMs + word.startMs, endMs: anchorMs + word.endMs, word: word.text, confidence: word.confidence,
             pass: word.pass))
     }
 
     private func heard(settled words: [OnboardSpeechCapture.Word]) {
+        let anchorMs = speech?.firstAudioWallMs ?? listeningSinceMs
         guard !captureRuntime.finishing, desktopCaptureActive, monitor?.isCaptureAllowed == true else { return }
         captureRuntime.speechDraft.receive(
-            words, listeningSince: listeningSinceMs, closedThrough: lastGateClosedAtMs,
+            words, listeningSince: anchorMs, closedThrough: lastGateClosedAtMs,
             section: orbPrompt?.section ?? .notes, evidence: brief.evidence.last?.id)
         releaseSpeech()
     }
@@ -1516,6 +1726,9 @@ extension OnboardModel {
         let now = Self.nowMs()
         for guess in runtime.speechDraft.release(at: now, gateOpen: true, finishing: finishing) {
             write { $0.add(guess.text, to: guess.section, state: .inferred, evidence: $0.frame(guess.evidence)?.id) }
+            if !finishing, let frame = guess.evidence {
+                offerPointingQuestion(guess.text, frame: frame, now: now)
+            }
         }
         guard !finishing, runtime.releaseSpeechTask == nil, let next = runtime.speechDraft.nextReleaseMs else { return }
         runtime.releaseSpeechTask = Task { [weak self, weak runtime] in
@@ -1552,8 +1765,8 @@ extension OnboardModel {
     }
 
     /// Put incoming questions before the default prompts and watch for an external stop or confirmation.
-    func poll(generation: UInt64) async {
-        guard !Task.isCancelled, isActive(generation),
+    func poll(generation: UInt64, checkingClosure: Bool = false) async {
+        guard !Task.isCancelled, isActive(generation), checkingClosure || !isBusy,
             let slug = await starting?.value,
             !Task.isCancelled, isActive(generation)
         else { return }
@@ -1561,7 +1774,13 @@ extension OnboardModel {
             let priorSession = terminalSession
             let revision = answerRevision
             let poll = try await client.poll(slug: slug, after: cursor)
-            guard !Task.isCancelled, isActive(generation) else { return }
+            guard !Task.isCancelled, isActive(generation), checkingClosure || !isBusy else { return }
+            if poll.status == "committed" {
+                stopCapturing()
+                markFinishedFromTerminal()
+                return
+            }
+            guard !checkingClosure else { return }
             cursor = poll.cursor
             // Never revive an old proposal after a correction or redaction.
             if answerRevision == revision, answerQueue.isEmpty, !isBusy {
@@ -1578,11 +1797,6 @@ extension OnboardModel {
                 let index = prompts.prefix { $0.id.hasPrefix("turn-") }.count
                 prompts.insert(contentsOf: questions, at: index)
             }
-            if poll.status == "committed" {
-                stopCapturing()
-                markFinishedFromTerminal()
-                return
-            }
             let terminalStopped = priorSession != nil && priorSession == terminalSession && priorSession != poll.terminalSession
             if poll.shouldEndCapture(hasRecorder: recorder != nil) || terminalStopped, flow.capture != .stopped, !isBusy {
                 // Finishing cancels the polling task. Drain the pipe in a separate task.
@@ -1594,7 +1808,7 @@ extension OnboardModel {
         } catch .busy {
             return
         } catch .notFound {
-            guard !Task.isCancelled, isActive(generation) else { return }
+            guard !Task.isCancelled, isActive(generation), checkingClosure || !isBusy else { return }
             await finishRecording()
             guard isActive(generation) else { return }
             keepLocalCopy()

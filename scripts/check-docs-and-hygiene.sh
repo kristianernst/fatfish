@@ -1,6 +1,6 @@
 #!/bin/sh
 # Repo hygiene, markdown path integrity, synthetic-test isolation, and Swift
-# zero-network / zero-WebKit / zero-Keychain source guard.
+# network isolation / zero-WebKit / zero-Keychain source guard.
 # Offline; needs sh, rg, and python3. Run by scripts/check.sh and CI.
 # Usage: sh scripts/check-docs-and-hygiene.sh [repo-root]
 # Exit: 0 clean, 1 on any violation, 2 if rg/python3 is missing.
@@ -129,8 +129,7 @@ done
 
 # 4. Swift zero-WebKit, zero-Keychain, and isolated-network source guard.
 # WebKit, Network, and Keychain APIs are banned everywhere in Swift app/library sources.
-# URLSession is banned everywhere except the single opt-in ReleaseUpdater.swift, which must
-# never touch journal/key state or plain HTTP.
+# The main app may only use URLSession in its opt-in release updater.
 swift_hard_ban='(\bimport\s+(WebKit|Network)\b|\b(WKWebView|NWConnection|NWListener|CFStreamCreatePairWithSocketToHost|SecItem[A-Za-z0-9_]*|kSecClass[A-Za-z0-9_]*)\b)'
 for dir in native/FatfishApp/App native/FatfishApp/Sources; do
   [ -d "$dir" ] || continue
@@ -146,6 +145,41 @@ if [ -f "$updater_file" ]; then
   scan "ReleaseUpdater isolation guard" \
     "hygiene: FAIL ReleaseUpdater.swift must stay isolated from journal/key state and plain HTTP:" \
     -- -e '(\bFatfishClient\b|\bFatfishTransport\b|agents\.key|http://)' "$updater_file"
+fi
+
+# The separate opt-in interview helper is a leaf executable. It receives
+# reviewed text and at most one chosen PNG on stdin, never a journal handle.
+interview_dir=native/FatfishApp/Interview
+if [ -d "$interview_dir" ]; then
+  scan "Interview helper isolation guard" \
+    "hygiene: FAIL interview helper imports app state, capture, or host credentials:" \
+    -- --glob '*.swift' -e "$swift_hard_ban" -e "$keychain_pat" \
+    -e '\b(FatfishCore|FatfishAppKit|FatfishOnboard|ScreenCaptureKit|AVFoundation|Speech|NSPasteboard|UserDefaults|Process|ProcessInfo|SQLite3)\b|agents\.key|hot\.db|FATFISH_HOME' "$interview_dir"
+  scan "Interview helper network guard" \
+    "hygiene: FAIL network access outside the audited OpenAI transport or browser callback:" \
+    -- --glob '*.swift' --glob "!$interview_dir/OpenAITransport.swift" -e '\bURLSession\b|https://' "$interview_dir"
+  scan "Interview helper callback guard" \
+    "hygiene: FAIL unaudited loopback listener or browser access:" \
+    -- --glob '*.swift' --glob "!$interview_dir/SignIn.swift" -e 'http://|\b(socket|connect|bind|listen|accept|NSWorkspace)\b' "$interview_dir"
+  if ! python3 - "$interview_dir" <<'PY'
+from pathlib import Path
+import re, sys
+
+root = Path(sys.argv[1])
+allowed = {
+    root / "OpenAITransport.swift": {'"https://auth.openai.com"', '"https://api.openai.com/v1"'},
+    root / "SignIn.swift": {r'"http://127.0.0.1:\(port)/auth/callback"'},
+}
+for source in root.rglob("*.swift"):
+    code = source.read_text(encoding="utf-8")
+    for literal in allowed.get(source, ()):
+        code = code.replace(literal, "")
+    if re.search(r"https?://", code, re.IGNORECASE):
+        sys.exit(f"hygiene: FAIL unexpected interview helper URL in {source}")
+PY
+  then
+    fails=$((fails + 1))
+  fi
 fi
 
 # 5. Rust JSON serialization must propagate errors, never silently turn into null.
@@ -219,8 +253,19 @@ else:
         proj_txt = open(proj_path, "r", encoding="utf-8", errors="replace").read()
         m = re.search(r'^\s*MARKETING_VERSION\s*:\s*["\']?([^\s"\'#]+)["\']?', proj_txt, re.M)
         mver = m.group(1) if m else None
-        if mver != root_ver:
-            errors.append(f"  {proj_path}: MARKETING_VERSION {mver!r} != Cargo.toml {root_ver!r}")
+        # macOS keeps a numeric marketing version. Only a separate, explicit
+        # alpha field may extend it, and the complete version must match Cargo.
+        markers = re.findall(r'^\s*FatfishPrerelease\s*:[ \t]*([^\n#]*)', proj_txt, re.M)
+        if not mver or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", mver):
+            errors.append(f"  {proj_path}: expected a numeric MARKETING_VERSION, found {mver!r}")
+        version = mver
+        if markers:
+            channel = markers[0].strip().strip("\"'")
+            if len(markers) != 1 or not re.fullmatch(r"alpha\.[1-9][0-9]*", channel):
+                errors.append(f"  {proj_path}: invalid FatfishPrerelease {markers!r}")
+            version = f"{mver}-{channel}"
+        if version != root_ver:
+            errors.append(f"  {proj_path}: app version {version!r} != Cargo.toml {root_ver!r}")
 
     for manifest in (
         "plugins/fatfish/.claude-plugin/plugin.json",

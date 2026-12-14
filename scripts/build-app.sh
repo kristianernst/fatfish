@@ -16,15 +16,22 @@ mkdir -p "$build"
 xcodebuild -project native/FatfishApp/FatfishApp.xcodeproj -scheme FatfishApp -configuration Release \
   -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath "$build/derived" \
   CONFIGURATION_BUILD_DIR="$build" -quiet build
+swift build --package-path native/FatfishApp --scratch-path "$build/interview" \
+  --configuration release --product fatfish-interview
 rm -rf "$app"
 mkdir -p "$(dirname "$app")"
 ditto "$build/fatfish.app" "$app"
 # Strip local symbols before signing; the dSYM stays in target/native/FatfishApp/ for crash logs.
 strip -x "$app/Contents/MacOS/fatfish"
+mkdir -p "$app/Contents/Helpers"
+helper="$app/Contents/Helpers/fatfish-interview"
+install -m 755 "$build/interview/release/fatfish-interview" "$helper"
+strip -x "$helper"
 # The microphone, for /onboard. Signing again drops entitlements unless they are named.
 entitlements=native/FatfishApp/fatfish.entitlements
 identity=${FATFISH_CODESIGN_IDENTITY:-}
 if [ -n "$identity" ]; then
+  codesign --force --sign "$identity" --options runtime --timestamp=none "$helper"
   codesign --force --sign "$identity" --options runtime --timestamp=none --entitlements "$entitlements" "$app"
 else
   identity=-
@@ -34,14 +41,17 @@ else
     sed -n 's/^[[:space:]]*[0-9][0-9]*)[[:space:]]*\([0-9A-Fa-f]\{40\}\)[[:space:]].*/\1/p' |
     sed -n 1p)"
   if [ -n "$fatfish_hash" ]; then
-    if codesign --force --sign "$fatfish_hash" --options runtime --timestamp=none --entitlements "$entitlements" "$app" 2>/dev/null; then
+    if codesign --force --sign "$fatfish_hash" --options runtime --timestamp=none "$helper" 2>/dev/null &&
+       codesign --force --sign "$fatfish_hash" --options runtime --timestamp=none --entitlements "$entitlements" "$app" 2>/dev/null; then
       identity=fatfish
     fi
   fi
   if [ "$identity" = - ]; then
+    codesign --force --sign - --options runtime --timestamp=none "$helper"
     codesign --force --sign - --options runtime --timestamp=none --entitlements "$entitlements" "$app"
   fi
 fi
+codesign --verify --strict "$helper"
 codesign --verify --strict "$app"
 if otool -L "$app/Contents/MacOS/fatfish" | grep -qi webkit; then
   echo "fatfish.app must not link WebKit" >&2

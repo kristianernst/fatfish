@@ -10,6 +10,7 @@ import Observation
 public final class MediaCache {
     public static let defaultMaxCachedPictures = 12
     public static let defaultMaxCachedFullPictures = 4
+    public static let lightboxPixelSize = 1568
     public static let defaultMaxMissingPictures = 256
     public static let defaultMaxCachedIcons = 128
 
@@ -23,6 +24,7 @@ public final class MediaCache {
 
     @ObservationIgnored private let viewsDirectory: URL
     @ObservationIgnored private var pictureGeneration = 0
+    @ObservationIgnored private var lightboxGeneration = 0
     @ObservationIgnored private var iconGeneration = 0
     @ObservationIgnored private var pictureCache: BoundedLRU<MomentItem.ID, NSImage>
     @ObservationIgnored private var fullPictureCache: BoundedLRU<MomentItem.ID, NSImage>
@@ -45,10 +47,17 @@ public final class MediaCache {
         self.iconCache = BoundedLRU(capacity: maxCachedIcons)
     }
 
+    /// Leave the timeline's small thumbnails in place on the way into an
+    /// interview. A pending decode may finish but must not refill this cache.
+    public func clearLightboxPictures() {
+        lightboxGeneration &+= 1
+        fullPictureCache.removeAll()
+    }
+
     public func clearPictures() {
         pictureGeneration += 1
         pictureCache.removeAll()
-        fullPictureCache.removeAll()
+        clearLightboxPictures()
         missingPictureCache.removeAll()
         pictures = [:]
         missingPictures = []
@@ -111,15 +120,16 @@ public final class MediaCache {
         }
     }
 
-    /// Loads a full-resolution picture for the lightbox (bounded by `maxPixelSize` and an LRU of
-    /// `defaultMaxCachedFullPictures` entries), always unlinking the materialized view file
-    /// immediately after `fstat` and never poisoning `missingPictures` on cancellation or `.busy`.
+    /// Only cache the lightbox size. A larger clipboard or file export must
+    /// fetch the original and should be released when the export completes.
     public func loadFullPicture(
         for item: MomentItem,
-        maxPixelSize: Int = 1568,
+        maxPixelSize: Int = MediaCache.lightboxPixelSize,
         fetchURL: () async throws(FatfishError) -> URL
     ) async -> NSImage? {
-        if let cached = fullPictureCache.touch(item.id) {
+        let isLightbox = maxPixelSize == Self.lightboxPixelSize
+        let lightbox = lightboxGeneration
+        if isLightbox, let cached = fullPictureCache.touch(item.id) {
             return cached
         }
         if missingPictureCache.touch(item.id) != nil {
@@ -148,7 +158,9 @@ public final class MediaCache {
             maxPixelSize: maxPixelSize
         )
         guard !Task.isCancelled, generation == pictureGeneration, let decoded else { return nil }
-        fullPictureCache.insert(decoded, for: item.id)
+        if isLightbox, lightbox == lightboxGeneration {
+            fullPictureCache.insert(decoded, for: item.id)
+        }
         return decoded
     }
 

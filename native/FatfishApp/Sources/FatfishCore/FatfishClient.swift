@@ -68,6 +68,15 @@ public actor FatfishClient {
         .hydratedMoments()
     }
 
+    /// Ask the warm engine once, independently of any timeline search or category.
+    /// This path hydrates bounded text excerpts. It never requests image bytes.
+    public func interviewHistory() async throws(FatfishError) -> [Moment] {
+        try await send(
+            .moments(RPCQuery(limit: 100, snippetBytes: 800), includeItems: true),
+            as: MomentsReply.self
+        ).hydratedMoments()
+    }
+
     /// The moments that hold what matches every word of `terms`.
     public func search(_ terms: String, in scope: SearchScope = .all) async throws(FatfishError) -> [Moment] {
         Moment.grouped(try await items(.search(terms: terms, RPCQuery(feeders: scope.feeders, hasImage: scope.hasImage))))

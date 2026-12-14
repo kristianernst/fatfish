@@ -19,7 +19,7 @@ extension OnboardModel {
         let time = seq.flatMap { review.timestamp(for: $0) }
         guard let id = write({ $0.add(text, to: section, state: .confirmed, evidence: time) }) else { return false }
         queueAnswer(id, frame: time == nil ? nil : seq)
-        prompts.removeAll { $0.section == section && $0.turnSeq == nil }
+        prompts.removeAll { $0.section == section && !$0.isOrbQuestion }
         return true
     }
 
@@ -49,13 +49,13 @@ extension OnboardModel {
     func bindWalkthroughNotes(in result: WalkthroughReview) -> Bool {
         guard result.status == "stopped" else { return false }
         var bound = false
-        for sentence in brief.sentences where sentence.section == .notes && sentence.state == .confirmed {
+        for sentence in brief.sentences where sentence.state == .confirmed {
             guard let time = sentence.evidence, let sequence = result.sequence(at: time),
                 let original = answerBindings[sentence.id], original.frameSeq == nil, original.replyTo == nil,
                 result.turns.contains(where: {
                     $0.role == "human" && $0.answer == original && $0.text == sentence.text
                 }) else { continue }
-            answerBindings[sentence.id] = OnboardAnswer(id: original.id, section: .notes, frameSeq: sequence)
+            answerBindings[sentence.id] = OnboardAnswer(id: original.id, section: sentence.section, frameSeq: sequence)
             queueAnswer(sentence.id)
             bound = true
         }

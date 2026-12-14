@@ -316,11 +316,12 @@ private actor CountingSyntheticBackend: FatfishBackend {
         // A pre-cancelled task issues zero RPC calls and zero subprocess runs.
         let preBackend = WarmSyncBackend()
         let preClient = FatfishClient(backend: preBackend)
-        let preTask = Task {
-            await preClient.syncEnabledFeeders(using: SyntheticFatfishData.status)
-        }
-        preTask.cancel()
-        #expect(await preTask.value == 0)
+        let preCancelled = await Task {
+            // Cancel before entering sync, even if this task starts immediately on another worker.
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await preClient.syncEnabledFeeders(using: SyntheticFatfishData.status)
+        }.value
+        #expect(preCancelled == 0)
         #expect(await preBackend.rpcCalls.isEmpty)
         #expect(await preBackend.runs.isEmpty)
     }

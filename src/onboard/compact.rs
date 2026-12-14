@@ -8,6 +8,13 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+mod handoff;
+
+pub use self::handoff::{
+    CommittedFrameImage, CommittedFrameLookup, CommittedFrameRef, CommittedHandoff,
+    CommittedLookup, INITIAL_HANDOFF_BYTES, MAX_HANDOFF_ANCHORS, MAX_HANDOFF_FRAMES, SavedTask,
+    load_committed_frame, load_committed_handoff, saved_tasks,
+};
 pub use super::brief::{MAX_BRIEF_BYTES, ParsedBrief, validate_task_brief_v1};
 pub use super::celf::{
     CompactionPlan, DEFAULT_SOFT_BYTE_BUDGET, DEFAULT_TARGET_FRAMES, MAX_TARGET_FRAMES,
@@ -724,11 +731,26 @@ pub struct ExportedFrameView {
 }
 
 /// A shredded draft is not proof of a commit. Match the precise link instead
-/// of inferring success from a different session reusing the slug.
+/// of inferring success from a different session reusing the slug, and ensure
+/// the committed brief observation has not expired.
 pub fn was_committed(journal: &Journal, slug: &str, session_id: &str) -> Result<bool, String> {
+    if validate_slug(slug).is_err() || super::validate_session_uuid(session_id).is_err() {
+        return Ok(false);
+    }
+    let now_utc = crate::journal::format_utc_ns(journal.wall_now_ns());
     Ok(journal.db().scalar(
-        "SELECT count(*) FROM sessions WHERE workspace_id='agents' AND slug=?1 AND session_id=?2 AND status='committed'",
-        &[Param::Text(slug), Param::Text(session_id)],
+        "SELECT count(*) \
+         FROM sessions s \
+         JOIN observations o \
+           ON o.observation_id=s.brief_item_id AND o.workspace_id=s.workspace_id \
+         WHERE s.session_id=?1 AND s.workspace_id='agents' AND s.slug=?2 \
+           AND s.status='committed' AND s.brief_item_id IS NOT NULL \
+           AND o.expires_at_utc>?3",
+        &[
+            Param::Text(session_id),
+            Param::Text(slug),
+            Param::Text(&now_utc),
+        ],
     )? == Cell::Integer(1))
 }
 

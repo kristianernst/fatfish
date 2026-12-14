@@ -73,7 +73,7 @@ struct AppClock {
 @Observable
 final class AppModel {
     enum Sheet: String, Identifiable {
-        case settings, note
+        case settings, note, savedTasks
 
         var id: Self { self }
     }
@@ -146,8 +146,19 @@ final class AppModel {
     /// `/onboard`: the task being explained, if one is.
     let onboard: OnboardModel
     let media = MediaCache()
+    var showsInterview: Bool { isShowingOnboard && onboard.isOpen && !showsFirstRunSetup }
+    @ObservationIgnored private var deferredTimelineRefresh = false
     /// The window shows `/onboard` where the timeline was. Capture carries on either way.
-    var isShowingOnboard = false
+    var isShowingOnboard = false {
+        didSet {
+            guard isShowingOnboard && !oldValue else { return }
+            // Keep the selected moment and its scroll position, but release
+            // enlarged images before allocating any walkthrough frames.
+            if lightboxItem != nil { closeLightbox() }
+            if inspected != nil { inspect(nil) }
+            media.clearLightboxPictures()
+        }
+    }
     @ObservationIgnored private let client: FatfishClient
     @ObservationIgnored private let transport: FatfishTransport?
     @ObservationIgnored private let updater: ReleaseUpdater
@@ -165,6 +176,8 @@ final class AppModel {
     var pendingForgetTarget: ForgetMenuTarget?
     private(set) var toast: String?
     var sheet: Sheet?
+    var selectedSavedTask: OnboardLink?
+    private(set) var savedLinkRequests = 0
     var settingsTab = SettingsTab.sources
     private(set) var status: Result<JournalStatus, FatfishError>?
     private(set) var timelineError: FatfishError?
@@ -295,8 +308,7 @@ final class AppModel {
                 expectedSigningAuthority: options.synthetic ? nil : PermissionProbe.signingAuthority
             )
         )
-        let rawVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
-        currentAppVersion = AppVersion(parsing: rawVersion) ?? AppVersion(major: 0, minor: 0, patch: 0)!
+        currentAppVersion = AppVersion.installed
         if options.synthetic {
             let synthetic = SyntheticOnboardBackend()
             transport = nil
@@ -601,10 +613,19 @@ final class AppModel {
         reconcileAutoCaptureMonitor()
     }
 
+    /// Refreshes missed while the interview was on screen collapse into
+    /// one read when returning to the timeline.
+    func refreshDeferredTimeline() async {
+        guard deferredTimelineRefresh, !showsInterview, isWindowOpen || isSynthetic else { return }
+        await refreshTimeline()
+    }
+
     /// Reads the timeline matching the current `(query, scope)` with a monotonic generation guard
     /// so stale completions or cancelled tasks never overwrite newer results.
     func refreshTimeline() async {
         refreshGeneration += 1
+        deferredTimelineRefresh = showsInterview
+        guard !deferredTimelineRefresh else { return }
         let generation = refreshGeneration
         let activeQuery = query
         let activeScope = scope
@@ -612,6 +633,10 @@ final class AppModel {
         do {
             let fetched = try await (words.isEmpty ? client.moments(in: activeScope) : client.search(activeQuery, in: activeScope))
             guard !Task.isCancelled, generation == refreshGeneration, query == activeQuery, scope == activeScope else { return }
+            guard !showsInterview else {
+                deferredTimelineRefresh = true
+                return
+            }
             timelineError = nil
             sections = MomentDaySection.sections(of: fetched, calendar: clock.calendar)
             if !selectedMomentIDs.isEmpty {
@@ -756,7 +781,7 @@ final class AppModel {
                         return AutoCaptureMonitor.Context(
                             windowSourceOn: self.source(.window).isOn,
                             autoCaptureEnabled: self.autoCaptureEnabled,
-                            onboardRecording: self.onboard.flow.showsHUD || self.onboard.isStartingShare || self.onboard.isStartingMic,
+                            onboardRecording: self.onboard.suppressesAutomaticCapture,
                             pausedUntil: self.autoCapturePausedUntil,
                             userExcludedApps: Set(self.autoCaptureExcludedApps)
                         )
@@ -775,6 +800,7 @@ final class AppModel {
     /// The window closed: release everything read from the journal and cached bitmaps.
     func windowClosed() {
         isWindowOpen = false
+        deferredTimelineRefresh = false
         refreshGeneration += 1
         timelineError = nil
         selection = nil
@@ -916,9 +942,6 @@ final class AppModel {
         guard item.hasImage else { return nil }
         if isSynthetic {
             return Self.renderSyntheticPicture(for: item)
-        }
-        if lightboxItem?.id == item.id, let existing = lightboxPicture {
-            return existing
         }
         return await media.loadFullPicture(for: item, maxPixelSize: 4096) { () async throws(FatfishError) in
             try await client.image(of: item.id)
@@ -1097,6 +1120,10 @@ final class AppModel {
     }
 
     func copyCurrentLink() {
+        if sheet == .savedTasks {
+            if selectedSavedTask != nil { savedLinkRequests &+= 1 }
+            return
+        }
         if isShowingOnboard, onboard.isOpen { return copyWalkthroughLink() }
         if let item = lightboxItem {
             copyLink(for: item)
@@ -1130,11 +1157,15 @@ final class AppModel {
                 case "waiting_for_person":
                     let attached = try await client.attach()
                     guard !onboard.isOpen else { return }
-                    onboard.open(recentWork: Array(moments.prefix(8)), attached: attached, priorTurns: state.turns)
+                    onboard.open(recentWork: [], attached: attached, priorTurns: state.turns)
+                    onboard.loadHistory(from: self.client)
                 case "stopped", "ready_for_confirm":
                     let review = try await client.review()
                     guard !onboard.isOpen else { return }
                     onboard.openReview(review, for: link)
+                case "committed":
+                    openSavedTasks(link)
+                    return
                 case "active", "paused", "stopping":
                     showToast("Finish recording before opening this walkthrough.")
                     return
@@ -1514,21 +1545,49 @@ final class AppModel {
 
     // MARK: Explain a task
 
+    func openSavedTasks(_ link: OnboardLink? = nil) {
+        dismissMenu()
+        selectedSavedTask = link
+        sheet = .savedTasks
+    }
+
+    enum SavedCopy: Equatable {
+        case copied(String), unavailable, clipboardError, cancelled
+    }
+
+    /// Resolve again before copying so a forgotten or expired brief cannot
+    /// escape via a stale sheet. A link remains local to this Mac.
+    func copySavedTask(_ link: OnboardLink, brief: Bool) async -> SavedCopy {
+        let task = try? await onboard.client.bound(to: link).savedTask()
+        guard !Task.isCancelled, sheet == .savedTasks, selectedSavedTask == link else { return .cancelled }
+        guard let task else { return .unavailable }
+        let prompt = brief ? AgentHandoffFormatter.sanitizedPrompt(forBrief: "", markdown: task.brief) : nil
+        if !isSynthetic {
+            NSPasteboard.general.clearContents()
+            guard NSPasteboard.general.setString(prompt?.text ?? link.string, forType: .string) else { return .clipboardError }
+        }
+        guard let prompt else { return .copied("Copied link") }
+        return .copied("Copied brief for an agent\(Self.redactionSuffix(prompt))")
+    }
+
     /// ⌃⌥⌘O: opens `/onboard` on what the person was just doing, or shows the one already open.
     func explainTask() async {
         isShowingOnboard = true
         guard !onboard.isOpen, !isOpeningOnboard else { return }
         isOpeningOnboard = true
         defer { isOpeningOnboard = false }
-        let recent = moments.isEmpty ? (try? await client.moments()) ?? [] : moments
-        guard !onboard.isOpen else { return }
-        onboard.open(recentWork: Array(recent.prefix(8)))
+        // The user can type or choose a window right away. A timeline filter
+        // must never narrow the evidence considered for the next task.
+        onboard.open(recentWork: isSynthetic ? Array(moments.prefix(12)) : [])
+        if !isSynthetic { onboard.loadHistory(from: client) }
     }
 
     /// ⌘↩: commits the brief, and goes back to the timeline with it in the journal.
     func commitOnboard() async {
+        let link = onboard.draft
         guard await onboard.commit() else { return }
         isShowingOnboard = false
+        if !isSynthetic, let link { openSavedTasks(link) }
         await refresh()
     }
 
@@ -1552,7 +1611,9 @@ final class AppModel {
     /// When `silent` is true (opt-in auto-capture), never shows the HUD capsule and refreshes quietly.
     @discardableResult
     func capture(silent: Bool = false) async -> CaptureOutcome? {
-        guard !isCapturing else { return nil }
+        // The foreground window may have changed during the monitor's AX
+        // preflight. Recheck before capturing a browser sign-in.
+        guard !isCapturing, !silent || !onboard.suppressesAutomaticCapture else { return nil }
         isCapturing = true
         defer { isCapturing = false }
 

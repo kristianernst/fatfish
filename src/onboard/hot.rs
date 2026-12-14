@@ -1482,8 +1482,14 @@ impl HotStore {
     /// Tie the proposed brief, status and answer edits to one SQLite snapshot.
     pub fn poll_turns(&self, after_seq: i64) -> Result<(HotMeta, Vec<HotTurnRow>, i64), String> {
         self.with_read_txn(|| {
+            let meta = self.meta()?;
+            if meta.status == "committed" {
+                // A held recording can outlive the brief. Never load its old
+                // interview turns for a desktop status check.
+                return Ok((meta, Vec::new(), after_seq));
+            }
             let (turns, cursor) = self.turn_page(after_seq, false)?;
-            Ok((self.meta()?, turns, cursor))
+            Ok((meta, turns, cursor))
         })
     }
 

@@ -456,7 +456,7 @@ import os
 
         // 4. End-to-end happy path with real Vision OCR on ONE RedactedBitmap.
         do {
-            VisionTestWarmup.ensureWarmed()
+            await VisionTestWarmup.ensureWarmed()
             let textImage = try Self.syntheticTextImage(
                 width: 820,
                 height: 180,
@@ -523,7 +523,7 @@ import os
             FileManager.default.isExecutableFile(atPath: binary)
         else { return }
 
-        VisionTestWarmup.ensureWarmed()
+        await VisionTestWarmup.ensureWarmed()
         let home = FileManager.default.temporaryDirectory.appending(path: "fatfish-w7b-home-\(UUID().uuidString)")
         let wrapperDir = FileManager.default.temporaryDirectory.appending(path: "fatfish-w7b-bin-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: wrapperDir, withIntermediateDirectories: true)

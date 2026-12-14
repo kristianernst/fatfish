@@ -32,12 +32,21 @@ final class OnboardModel {
     private(set) var isOpen = false
     // Owned by this session so unsent edits survive navigation, never a new draft.
     var workspace = OnboardViewState()
+    // Account settings are independent of the lifetime of a particular draft.
+    var managesChatGPT = false
+    var hasChatGPTPanel: Bool { managesChatGPT || workspace.showsChatGPT }
+    var canManageChatGPT: Bool { !workspace.showsChatGPT && !isBusy && !isStartingShare && !isStartingMic }
     var flow = OnboardFlow()
     var brief = TaskBrief(title: "")
     var prompts: [OnboardPrompt] = []
     var notice: OnboardNotice?
     /// What the person was just doing: the newest moments.
     private(set) var recentWork: [Moment] = []
+    private(set) var suggestions: [WorkSuggestion] = []
+    @ObservationIgnored private var historyTask: Task<Void, Never>?
+    @ObservationIgnored private var dismissedQuestions = Set<String>()
+    @ObservationIgnored var liveQuestions = LiveWalkthroughInterviewer()
+    @ObservationIgnored var liveQuestionTask: Task<Void, Never>?
     /// Recent timeline moments the person clicked to seed into the active brief.
     private(set) var attachedRecentIDs: Set<Moment.ID> = []
     /// The window in front when `/onboard` opened, if it may be shared.
@@ -126,8 +135,30 @@ final class OnboardModel {
         else { return prompt }
         return prompt.about(step)
     }
-    /// Only agent questions are visible outside the interview window.
-    var orbPrompt: OnboardPrompt? { prompt.flatMap { $0.turnSeq == nil ? nil : $0 } }
+    /// Never silently treat an orb note as an answer to a hidden question.
+    var orbPrompt: OnboardPrompt? { prompt.flatMap { $0.isOrbQuestion ? $0 : nil } }
+
+    var canAskChatGPT: Bool {
+        isOpen && !isEnded && !isBusy && !isLocalCopy && proposal == nil && !isStartingShare && !isStartingMic && !managesChatGPT
+    }
+
+    var suppressesAutomaticCapture: Bool {
+        flow.showsHUD || isStartingShare || isStartingMic || hasChatGPTPanel
+    }
+
+    var canTogglePause: Bool {
+        !isBusy && (flow.capture != .paused || !hasChatGPTPanel)
+    }
+
+    func offerFollowUp(_ text: String, frame: Int64?) {
+        guard canAskChatGPT, !text.isEmpty, text.count <= 240,
+              frame == nil || frame.flatMap({ review?.timestamp(for: $0) }) != nil else { return }
+        let question = OnboardPrompt(id: "chatgpt-" + UUID().uuidString, section: .notes, text: text, frameSeq: frame)
+        prompts.removeAll { $0.isChatGPTQuestion }
+        let position = prompts.prefix { $0.turnSeq != nil }.count
+        prompts.insert(question, at: position)
+        if flow.showsHUD, surface == .orb { surface = .sheet }
+    }
 
     /// A draft that closing or quitting would lose.
     var hasDraft: Bool {
@@ -150,6 +181,28 @@ final class OnboardModel {
 
     // MARK: Opening and closing
 
+    func loadHistory(from client: FatfishClient) {
+        guard isOpen, !isEnded, !isLocalCopy, flow.capture == .waiting else { return }
+        let generation = sessionGeneration
+        historyTask?.cancel()
+        historyTask = Task { [weak self] in
+            guard let history = try? await InterviewHistory.read(from: client),
+                !Task.isCancelled, let self, self.isActive(generation), !self.isEnded,
+                self.flow.capture == .waiting else { return }
+            self.suggestions = history.suggestions
+            self.recentWork = history.recent
+        }
+    }
+
+    private func clearHistory() {
+        resetLiveQuestions(newSession: true)
+        historyTask?.cancel()
+        historyTask = nil
+        suggestions = []
+        recentWork = []
+        dismissedQuestions.removeAll()
+    }
+
     /// ⌃⌥⌘O. The window in front of everything but fatfish's own is the one offered for sharing.
     func open(recentWork: [Moment], attached: OnboardStart? = nil, priorTurns: [OnboardPoll.Turn] = []) {
         guard !isOpen else { return }
@@ -167,6 +220,7 @@ final class OnboardModel {
         brief = TaskBrief(title: "Task brief")
         prompts = OnboardPrompt.opening
         if isSynthetic {
+            suggestions = SyntheticOnboardData.history.suggestions
             shareTarget = SyntheticOnboardData.shareTarget
         } else if let front = Self.frontApp() {
             let app = AppIdentity(name: front.localizedName ?? "", bundleID: front.bundleIdentifier)
@@ -245,7 +299,9 @@ final class OnboardModel {
     func checkClosedDraft(_ error: FatfishError, generation: UInt64) async -> Bool {
         guard error == .notFound || error == .refused(code: "draft_closed") else { return false }
         guard isActive(generation) else { return true }
-        if pollTask == nil { await poll(generation: generation) }
+        // A failed write is already inside a busy operation. Check its
+        // receipt now, without letting background polls alter a pending save.
+        await poll(generation: generation, checkingClosure: true)
         if isActive(generation), !isEnded, !isLocalCopy { ensurePollTask(generation: generation) }
         return true
     }
@@ -253,6 +309,7 @@ final class OnboardModel {
     /// Leaves `/onboard`, keeping nothing in the app.
     func close() {
         sessionGeneration &+= 1
+        clearHistory()
         resetAnswers()
         workspace = OnboardViewState()
         starting?.cancel()
@@ -282,7 +339,6 @@ final class OnboardModel {
         prompts = []
         notice = nil
         gateNotice = nil
-        recentWork = []
         attachedRecentIDs = []
         shareTarget = nil
         sharePID = nil
@@ -300,6 +356,7 @@ final class OnboardModel {
     /// For the app's last moment: lets go of the screen, the pointer and the microphone.
     func shutdown() {
         sessionGeneration &+= 1
+        clearHistory()
         resetAnswers()
         workspace = OnboardViewState()
         starting?.cancel()
@@ -347,11 +404,12 @@ final class OnboardModel {
     func submit(_ text: String, respondingTo target: OnboardPrompt?, evidence: EvidenceFrame.ID? = nil) -> Bool {
         guard isOpen, !isEnded, !isBusy, acceptsAnswer(text) else { return false }
         let frame = target?.frameSeq.flatMap { review?.timestamp(for: $0) == nil ? nil : $0 }
-        let time = frame.flatMap { review?.timestamp(for: $0) } ?? (target == nil ? evidence : nil)
+        let liveFrame = target?.id.hasPrefix("live-") == true ? liveQuestions.evidenceTimestamp : nil
+        let time = frame.flatMap { review?.timestamp(for: $0) } ?? (target == nil ? evidence : liveFrame)
         guard let sentence = write({ $0.add(text, to: target?.section ?? .notes, state: .confirmed, evidence: time) }) else { return false }
         queueAnswer(sentence, frame: frame, replyTo: target?.turnSeq)
         if let target {
-            prompts.removeAll { $0.id == target.id || ($0.turnSeq == nil && $0.section == target.section) }
+            prompts.removeAll { $0.id == target.id || (!$0.isOrbQuestion && $0.section == target.section) }
         }
         return true
     }
@@ -366,6 +424,7 @@ final class OnboardModel {
 
     /// Esc: the prompt goes, unanswered.
     func skipPrompt(_ id: OnboardPrompt.ID) {
+        dismissedQuestions.insert(id)
         prompts.removeAll { $0.id == id }
     }
 
@@ -384,8 +443,9 @@ final class OnboardModel {
 
     /// Attaches a recent timeline moment directly into the live draft brief as a confirmed context sentence.
     func attachRecentMoment(_ moment: Moment) {
-        guard !isEnded, !isBusy, !attachedRecentIDs.contains(moment.id) else { return }
-        if let id = write({ $0.seed(from: moment) }) {
+        guard isOpen, !isEnded, !isBusy, !isLocalCopy, flow.capture != .stopped,
+            !attachedRecentIDs.contains(moment.id) else { return }
+        if let id = write({ $0.seed(from: moment, asContext: true) }) {
             attachedRecentIDs.insert(moment.id)
             queueAnswer(id)
         }
@@ -533,11 +593,28 @@ final class OnboardModel {
 
     private func applyReview(_ result: WalkthroughReview) {
         review = result
+        historyTask?.cancel()
+        suggestions = []
+        recentWork = []
         workspace.reconcileNotes(with: result)
         pinnedReviewFrames = result.pinnedFrames
         proposal = nil
         if result.status == "ready_for_confirm", let text = result.proposal, TaskBrief.validateV1(text) == nil {
             proposal = text
+        }
+        // A re-review can remove the basis for a question. Keep real agent
+        // turns first and preserve skips for this interview.
+        prompts.removeAll { question in
+            if question.isChatGPTQuestion, let frame = question.frameSeq {
+                return result.timestamp(for: frame) == nil || !result.steps.contains { $0.includes(frame) }
+            }
+            return question.id.hasPrefix("local-") || question.id.hasPrefix("live-")
+        }
+        if proposal == nil {
+            let followups = WalkthroughInterviewer.questions(for: result, brief: brief)
+                .filter { !dismissedQuestions.contains($0.id) }
+            let index = prompts.prefix { $0.isOrbQuestion }.count
+            prompts.insert(contentsOf: followups, at: index)
         }
         // The recorder may have rejected or purged a preview after it was drawn.
         for frame in brief.evidence where result.sequence(at: frame.id) == nil {
@@ -548,7 +625,7 @@ final class OnboardModel {
 
     // MARK: Committing
 
-    /// Save a local brief or present the agent's finished proposal for terminal confirmation.
+    /// Ask the writer to present the exact text and the retention terms.
     /// The user reviews the retained steps before this action becomes available.
     func commit() async -> Bool {
         guard isOpen, !isEnded, !isLocalCopy, !workspace.hasStepNotes, brief.canCommit || proposal != nil, !isBusy, !flow.showsHUD, !isStartingShare, !isStartingMic,
@@ -565,9 +642,10 @@ final class OnboardModel {
                 _ = try await client.brief(reviewed, slug: slug)
                 guard isActive(generation) else { return false }
             }
-            _ = try await client.confirm(slug: slug, reviewing: reviewed)
+            _ = try await client.confirm(slug: slug, reviewing: reviewed, desktop: true)
         } catch {
             guard isActive(generation) else { return false }
+            if case .refused(code: "confirmation_declined") = error { return false }
             if await checkClosedDraft(error, generation: generation) { return false }
             if case .refused(code: "tty_required") = error {
                 ensurePollTask(generation: generation)
@@ -592,26 +670,21 @@ final class OnboardModel {
         isBusy = true
         let generation = sessionGeneration
         defer { if isActive(generation) { isBusy = false } }
-        resetAnswers()
-        workspace = OnboardViewState()
-        await finishRecording()
+        let wasRecording = flow.showsHUD
+        if wasRecording { await finishRecording() }
         guard isActive(generation) else { return }
         guard let slug = await starting?.value, isActive(generation) else { return close() }
         do {
-            _ = try await client.discard(slug: slug)
+            _ = try await client.discard(slug: slug, desktop: true)
             guard isActive(generation) else { return }
             close()
         } catch {
             guard isActive(generation) else { return }
             let sessionID = draft?.sessionID ?? ""
-            proposal = nil
-            review = nil
-            draft = nil
-            // The app's copy is gone either way. fatfish shreds its own when it is asked at a terminal.
-            brief = TaskBrief(title: "")
-            thumbnails = [:]
-            prompts = []
-            isEnded = true
+            // Keep unsent text and evidence even if the native panel was dismissed.
+            if wasRecording { await loadReview(generation: generation) }
+            guard isActive(generation) else { return }
+            if case .refused(code: "confirmation_declined") = error { return }
             notice = OnboardNotice(error: error, command: "fatfish onboard discard --slug \(slug) --session-id \(sessionID)")
         }
     }
@@ -620,13 +693,13 @@ final class OnboardModel {
     /// recoverable without exposing a stale link, pictures or agent proposal.
     func keepLocalCopy(savedElsewhere: Bool = false) {
         sessionGeneration &+= 1
+        clearHistory()
         resetAnswers()
         stopCapturing()
         starting?.cancel()
         starting = nil
         draft = nil
         initialGuess = nil
-        recentWork = []
         attachedRecentIDs = []
         shareTarget = nil
         sharePID = nil
@@ -659,6 +732,7 @@ final class OnboardModel {
             keepLocalCopy(savedElsewhere: true)
             return
         }
+        clearHistory()
         resetAnswers()
         workspace = OnboardViewState()
         proposal = nil

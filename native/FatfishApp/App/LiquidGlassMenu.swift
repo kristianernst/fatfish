@@ -1351,6 +1351,10 @@ struct SourcesDropdownPanel: View {
             .help(model.onboardShortcut.displayLabel)
             .accessibilityHint(model.onboardShortcut.accessibilityLabel)
 
+            LiquidGlassMenuRow(title: "Saved tasks…", icon: .symbol("clock.arrow.circlepath")) {
+                model.openSavedTasks()
+            }
+
             LiquidGlassMenuRow(
                 title: "Capture settings…",
                 icon: .symbol("slider.horizontal.3"),

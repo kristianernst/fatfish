@@ -1,5 +1,6 @@
 import CoreGraphics
 import CoreMedia
+import Darwin
 import FatfishAppKit
 import FatfishCore
 import Foundation
@@ -73,13 +74,14 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
         nonisolated(unsafe) var stream: SCStream?
         nonisolated(unsafe) var filter: SCContentFilter?
         var streamGeneration: UInt64 = 0
-        var streamSize: (width: Int, height: Int) = (0, 0)
-        var isUpdatingConfig = false
-        var lastConfigUpdateAt: ContinuousClock.Instant?
+        var configPolicy = OnboardStreamConfigPolicy()
+        var throttleTask: Task<Void, Never>?
         var stills = OnboardStillRequests()
         var deliveryPending = false
         var openedAtMs: Int64 = 0
+        var lastEncodedAtMs: Int64 = 0
         var pickerRegistered = false
+        var pickerLifecycle = OnboardPickerLifecycle()
         var picking: CheckedContinuation<Result<Void, Refusal>, Never>?
         /// Fail-closed by default: stays false until `OnboardInteractionMonitor` completes its first check.
         var isOpen = false
@@ -87,6 +89,8 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
         var gateEpoch: UInt64 = 0
         /// Backpressure gate checked before decoding/encoding pixels.
         var acceptingFrames = true
+        /// True while clicks, dwells, or initial frames need full 4 FPS responsiveness.
+        var isUrgentFrameRequested = true
         /// Forces the very next incoming frame past the static visual filter.
         var forceNextFrame = true
         var visualFilter = OnboardVisualChangeFilter()
@@ -94,7 +98,10 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
         var geometry = OnboardFrameGeometry.empty
         var bundleIDs: Set<String> = []
         var sharedWindowID: CGWindowID?
+        var lastStopWasPermissionDenied = false
     }
+
+    private static let pauseThrottleDelay: Duration = .milliseconds(1_500)
 
     private let state = Mutex(State())
     private let queue = DispatchQueue(label: "org.fatfish.onboard.screen", qos: .userInitiated)
@@ -112,18 +119,38 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
     public var isOpen: Bool {
         get { state.withLock { $0.isOpen } }
         set {
-            state.withLock {
-                if $0.isOpen != newValue {
-                    $0.isOpen = newValue
-                    $0.gateEpoch &+= 1
-                    if newValue {
-                        $0.openedAtMs = Int64(Date.now.timeIntervalSince1970 * 1000)
-                    } else {
-                        $0.stills.cancelPending()
-                        $0.visualFilter.reset()
-                        $0.forceNextFrame = true
-                    }
+            let action: (
+                stream: StreamBox?,
+                gen: UInt64,
+                epoch: UInt64,
+                update: OnboardStreamConfigPolicy.Update?,
+                cancelTask: Task<Void, Never>?,
+                scheduleThrottle: Bool
+            ) = state.withLock { state in
+                guard state.isOpen != newValue else { return (nil, 0, 0, nil, nil, false) }
+                state.isOpen = newValue
+                state.gateEpoch &+= 1
+                let priorTask = state.throttleTask
+                state.throttleTask = nil
+                let nowMs = Self.monotonicNowMs()
+                if newValue {
+                    state.openedAtMs = Int64(Date.now.timeIntervalSince1970 * 1000)
+                    state.lastEncodedAtMs = 0
+                    let update = state.configPolicy.requestThrottle(false, nowMs: nowMs)
+                    return (state.stream.map(StreamBox.init), state.streamGeneration, state.gateEpoch, update, priorTask, false)
+                } else {
+                    state.stills.cancelPending()
+                    state.visualFilter.reset()
+                    state.forceNextFrame = true
+                    state.lastEncodedAtMs = 0
+                    return (state.stream.map(StreamBox.init), state.streamGeneration, state.gateEpoch, nil, priorTask, state.stream != nil)
                 }
+            }
+            action.cancelTask?.cancel()
+            if let streamBox = action.stream, let update = action.update {
+                applyStreamConfigurationUpdate(update, for: streamBox.stream, generation: action.gen)
+            } else if action.scheduleThrottle {
+                schedulePauseThrottle(streamGeneration: action.gen, gateEpoch: action.epoch)
             }
         }
     }
@@ -138,10 +165,32 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
         state.withLock { $0.isOpen && $0.acceptingFrames && $0.gateEpoch == epoch }
     }
 
+    /// Captures the current privacy gate epoch independently of video pipe backpressure.
+    package func openGateEpoch() -> UInt64? {
+        state.withLock { $0.isOpen ? $0.gateEpoch : nil }
+    }
+
+    /// True only if the privacy gate remained continuously open (unchanged epoch).
+    package func isGateEpochStillOpen(_ epoch: UInt64) -> Bool {
+        state.withLock { $0.isOpen && $0.gateEpoch == epoch }
+    }
+
+    /// True while an underlying ScreenCaptureKit stream is currently active.
+    public var isStreaming: Bool { state.withLock { $0.stream != nil } }
+
+    /// True when the most recent unexpected stream stop was caused by Screen Recording denial/revocation.
+    public var lastStopWasPermissionDenied: Bool { state.withLock { $0.lastStopWasPermissionDenied } }
+
     /// False while the recorder is still taking the previous frame, avoiding wasted PNG work.
     public var isAcceptingFrames: Bool {
         get { state.withLock { $0.acceptingFrames } }
         set { state.withLock { $0.acceptingFrames = newValue } }
+    }
+
+    /// True when clicks, dwells, or initial frames need full 4 FPS responsiveness instead of paced visuals.
+    public var isUrgentFrameRequested: Bool {
+        get { state.withLock { $0.isUrgentFrameRequested } }
+        set { state.withLock { $0.isUrgentFrameRequested = newValue } }
     }
 
     /// Forces the next live stream frame to bypass the static visual deduplicator.
@@ -193,8 +242,8 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
                 state.stream != nil,
                 let filter = state.filter
             else { return nil }
-            let width = state.streamSize.width > 0 ? state.streamSize.width : OnboardFrameEncoder.maxLongEdge
-            let height = state.streamSize.height > 0 ? state.streamSize.height : 980
+            let width = state.configPolicy.appliedWidth > 0 ? state.configPolicy.appliedWidth : OnboardFrameEncoder.maxLongEdge
+            let height = state.configPolicy.appliedHeight > 0 ? state.configPolicy.appliedHeight : 980
             return (state.gateEpoch, FilterBox(filter), (width, height), state.geometry)
         }
         guard let context else { return nil }
@@ -257,21 +306,63 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
         }
     }
 
+    /// Maps ScreenCaptureKit startup/share errors to semantic refusals (detecting live Screen
+    /// Recording revocation even when cached `CGPreflightScreenCaptureAccess()` returned true).
+    package static func classifyStartError(_ error: any Error) -> Refusal {
+        let nsError = error as NSError
+        guard nsError.domain == SCStreamErrorDomain else { return .failed }
+        switch nsError.code {
+        case SCStreamError.userDeclined.rawValue:
+            return .screenRecordingMissing
+        case SCStreamError.userStopped.rawValue:
+            return .cancelled
+        default:
+            return .failed
+        }
+    }
+
+    package static func isPermissionDeniedError(_ error: any Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == SCStreamErrorDomain && nsError.code == SCStreamError.userDeclined.rawValue
+    }
+
+    private static func isProcessAlive(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        if Darwin.kill(pid, 0) == 0 { return true }
+        return errno == EPERM
+    }
+
     /// One click: the front window of the app `pid`, and only that window. Screen Recording is
     /// read without prompting. Checks Accessibility focus and browser window titles first so
     /// excluded/private/password-focused windows are refused even if Screen Recording is off.
     public func shareFrontWindow(of app: AppIdentity, pid: pid_t) async -> Result<Void, Refusal> {
+        guard Self.isProcessAlive(pid) else { return .failure(.failed) }
+        let startGen = state.withLock { state -> UInt64 in
+            state.lastStopWasPermissionDenied = false
+            return state.streamGeneration
+        }
         let precheck = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(returning: OnboardInteractionMonitor.evaluateFocusWithWindow(app: app, pid: pid))
             }
+        }
+        guard state.withLock({ $0.streamGeneration == startGen }) else {
+            return .failure(.cancelled)
         }
         guard precheck.gate.isOpen else {
             return .failure(.notShareable(app: app.name))
         }
         guard CGPreflightScreenCaptureAccess() else { return .failure(.screenRecordingMissing) }
         return await withCheckedContinuation { continuation in
-            SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { [self] content, _ in
+            SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { [self] content, error in
+                guard state.withLock({ $0.streamGeneration == startGen }) else {
+                    continuation.resume(returning: .failure(.cancelled))
+                    return
+                }
+                if let error {
+                    continuation.resume(returning: .failure(Self.classifyStartError(error)))
+                    return
+                }
                 let matchingWindows = (content?.windows ?? []).filter { $0.owningApplication?.processID == pid && $0.windowLayer == 0 }
                 let candidates = matchingWindows.map { OnboardWindowSelection.Candidate(frame: $0.frame, title: $0.title) }
                 guard let idx = OnboardWindowSelection.selectShareWindowIndex(
@@ -291,7 +382,13 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
                     continuation.resume(returning: .failure(.notShareable(app: ownerApp.name)))
                     return
                 }
-                begin(SCContentFilter(desktopIndependentWindow: window), apps: [ownerApp.bundleID].compactMap { $0 }, window: window) {
+                let apps = [ownerApp.bundleID].compactMap { $0 }.filter { !$0.isEmpty }
+                begin(
+                    SCContentFilter(desktopIndependentWindow: window),
+                    apps: apps,
+                    window: window,
+                    expectedGeneration: startGen
+                ) {
                     continuation.resume(returning: $0)
                 }
             }
@@ -303,16 +400,14 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
     @MainActor
     public func chooseApps(excluding bundleIDs: [String]) async -> Result<Void, Refusal> {
         await withCheckedContinuation { continuation in
-            let alreadyPicking = state.withLock { state in
-                defer {
-                    if state.picking == nil {
-                        state.picking = continuation
-                        state.pickerRegistered = true
-                    }
-                }
-                return state.picking != nil
+            let canPresent = state.withLock { state -> Bool in
+                guard state.picking == nil, state.pickerLifecycle.beginPresenting() else { return false }
+                state.picking = continuation
+                state.pickerRegistered = true
+                state.lastStopWasPermissionDenied = false
+                return true
             }
-            guard !alreadyPicking else {
+            guard canPresent else {
                 continuation.resume(returning: .failure(.failed))
                 return
             }
@@ -339,28 +434,31 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
     }
 
     public func stop() {
-        let (stream, picking, hadPicker) = state.withLock { state -> (SCStream?, CheckedContinuation<Result<Void, Refusal>, Never>?, Bool) in
+        let (stream, picking, hadPicker, throttleTask) = state.withLock { state -> (SCStream?, CheckedContinuation<Result<Void, Refusal>, Never>?, Bool, Task<Void, Never>?) in
             let s = state.stream
             let p = state.picking
             let registered = state.pickerRegistered
+            let task = state.throttleTask
             state.streamGeneration &+= 1
             state.stream = nil
             state.filter = nil
-            state.streamSize = (0, 0)
-            state.isUpdatingConfig = false
-            state.lastConfigUpdateAt = nil
+            state.configPolicy.reset()
+            state.throttleTask = nil
             state.picking = nil
             state.pickerRegistered = false
+            state.pickerLifecycle.reset()
             state.isOpen = false
             state.stills.cancelPending()
             state.gateEpoch &+= 1
+            state.lastEncodedAtMs = 0
             state.forceNextFrame = true
             state.visualFilter.reset()
             state.geometry = .empty
             state.bundleIDs = []
             state.sharedWindowID = nil
-            return (s, p, registered)
+            return (s, p, registered, task)
         }
+        throttleTask?.cancel()
         if let stream {
             try? stream.removeStreamOutput(self, type: .screen)
             stream.stopCapture(completionHandler: nil)
@@ -371,7 +469,7 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
         picking?.resume(returning: .failure(.cancelled))
     }
 
-    private func makeStreamConfiguration(width: Int, height: Int) -> SCStreamConfiguration {
+    private func makeStreamConfiguration(width: Int, height: Int, throttled: Bool = false) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         // The compositor scales to the size sent, so a full-size frame is never held here.
         configuration.width = width
@@ -379,8 +477,8 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
         configuration.scalesToFit = true
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
         // 4 FPS (250 ms) captures fast menus and click reactions cleanly while pre-encode
-        // static filtering keeps idle CPU near zero.
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 4)
+        // static filtering keeps idle CPU near zero; throttled to 0.5 FPS while paused/held.
+        configuration.minimumFrameInterval = throttled ? CMTime(value: 2, timescale: 1) : CMTime(value: 1, timescale: 4)
         configuration.queueDepth = 3
         configuration.showsCursor = true
         configuration.showMouseClicks = true
@@ -388,16 +486,24 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
         return configuration
     }
 
-    private func begin(_ filter: SCContentFilter, apps: [String], window: SCWindow? = nil,
-                       done: @escaping @Sendable (Result<Void, Refusal>) -> Void) {
+    private func begin(
+        _ filter: SCContentFilter,
+        apps: [String],
+        window: SCWindow? = nil,
+        expectedGeneration: UInt64? = nil,
+        done: @escaping @Sendable (Result<Void, Refusal>) -> Void
+    ) {
         let rawScale = Double(filter.pointPixelScale)
         let scale = (rawScale.isFinite && rawScale >= 0.5 && rawScale <= 16.0) ? rawScale : 2.0
         var rect = window?.frame ?? filter.contentRect
-        if !(rect.width.isFinite && rect.height.isFinite && rect.width > 0 && rect.height > 0) {
+        var hasRealRect = rect.width.isFinite && rect.height.isFinite && rect.width > 0 && rect.height > 0
+        if !hasRealRect {
             if let winRect = filter.includedWindows.first?.frame, winRect.width > 0, winRect.height > 0 {
                 rect = winRect
+                hasRealRect = true
             } else if let displayRect = filter.includedDisplays.first?.frame, displayRect.width > 0, displayRect.height > 0 {
                 rect = displayRect
+                hasRealRect = true
             } else {
                 rect = CGRect(x: 0, y: 0, width: 1280, height: 800)
             }
@@ -415,30 +521,47 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
             done(.failure(.failed))
             return
         }
-        let initialGeometry = OnboardFrameGeometry.resolve(
-            screenRect: rect,
-            surfaceSize: CGSize(width: size.width, height: size.height),
-            encodedSize: size
-        )
-        let (replaced, gen) = state.withLock { state -> (SCStream?, UInt64) in
+        let initialGeometry: OnboardFrameGeometry = if hasRealRect {
+            OnboardFrameGeometry.resolve(
+                screenRect: rect,
+                surfaceSize: CGSize(width: size.width, height: size.height),
+                encodedSize: size
+            )
+        } else {
+            .empty
+        }
+        let install: (replaced: SCStream?, gen: UInt64, priorThrottle: Task<Void, Never>?)? = state.withLock { state in
+            if let expectedGeneration, state.streamGeneration != expectedGeneration {
+                return nil
+            }
             let old = state.stream
+            let priorThrottle = state.throttleTask
+            state.throttleTask = nil
             state.streamGeneration &+= 1
             state.stream = stream
             state.filter = filter
-            state.streamSize = size
-            state.isUpdatingConfig = false
-            state.lastConfigUpdateAt = nil
+            state.configPolicy.reset(width: size.width, height: size.height)
             state.geometry = initialGeometry
             state.visualFilter.reset()
             state.forceNextFrame = true
+            state.lastEncodedAtMs = 0
             state.bundleIDs = Set(apps)
             state.sharedWindowID = window?.windowID
-            return (old, state.streamGeneration)
+            state.lastStopWasPermissionDenied = false
+            return (old, state.streamGeneration, priorThrottle)
         }
-        if let replaced {
+        guard let install else {
+            try? stream.removeStreamOutput(self, type: .screen)
+            closePickerIfRegistered()
+            done(.failure(.cancelled))
+            return
+        }
+        install.priorThrottle?.cancel()
+        if let replaced = install.replaced {
             try? replaced.removeStreamOutput(self, type: .screen)
             replaced.stopCapture(completionHandler: nil)
         }
+        let gen = install.gen
         let streamBox = StreamBox(stream)
         stream.startCapture { [self, streamBox] error in
             let (stillActive, hadPicker) = state.withLock { state -> (Bool, Bool) in
@@ -448,7 +571,7 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
                     if state.streamGeneration == gen {
                         state.stream = nil
                         state.filter = nil
-                        state.streamSize = (0, 0)
+                        state.configPolicy.reset()
                         state.bundleIDs = []
                         state.sharedWindowID = nil
                         state.pickerRegistered = false
@@ -466,30 +589,36 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
                 if hadPicker {
                     closePickerOnMain()
                 }
-                done(.failure(error != nil ? .failed : .cancelled))
+                let refusal: Refusal = if let error { Self.classifyStartError(error) } else { .cancelled }
+                done(.failure(refusal))
             } else {
                 done(.success(()))
             }
         }
     }
 
-    private func handleStreamEnded(_ stream: SCStream) {
+    private func handleStreamEnded(_ stream: SCStream, permissionDenied: Bool = false) {
         try? stream.removeStreamOutput(self, type: .screen)
-        let (shouldNotify, hadPicker) = state.withLock { state -> (Bool, Bool) in
-            guard state.stream === stream else { return (false, false) }
+        let (shouldNotify, hadPicker, throttleTask) = state.withLock { state -> (Bool, Bool, Task<Void, Never>?) in
+            guard state.stream === stream else { return (false, false, nil) }
             let registered = state.pickerRegistered
+            let task = state.throttleTask
             state.stream = nil
             state.filter = nil
-            state.streamSize = (0, 0)
-            state.isUpdatingConfig = false
+            state.configPolicy.reset()
+            state.throttleTask = nil
             state.pickerRegistered = false
+            state.pickerLifecycle.reset()
             state.isOpen = false
             state.stills.cancelPending()
             state.gateEpoch &+= 1
+            state.lastEncodedAtMs = 0
             state.visualFilter.reset()
             state.forceNextFrame = true
-            return (true, registered)
+            state.lastStopWasPermissionDenied = permissionDenied
+            return (true, registered, task)
         }
+        throttleTask?.cancel()
         if hadPicker {
             closePickerOnMain()
         }
@@ -498,40 +627,101 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
         }
     }
 
+    private func schedulePauseThrottle(streamGeneration: UInt64, gateEpoch: UInt64) {
+        let task = Task.detached(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: Self.pauseThrottleDelay)
+            guard !Task.isCancelled, let self else { return }
+            let plan: (stream: StreamBox, update: OnboardStreamConfigPolicy.Update)? = self.state.withLock { state in
+                guard !state.isOpen,
+                    state.streamGeneration == streamGeneration,
+                    state.gateEpoch == gateEpoch,
+                    let stream = state.stream
+                else { return nil }
+                state.throttleTask = nil
+                guard let update = state.configPolicy.requestThrottle(true, nowMs: Self.monotonicNowMs()) else {
+                    return nil
+                }
+                return (StreamBox(stream), update)
+            }
+            if let plan {
+                self.applyStreamConfigurationUpdate(plan.update, for: plan.stream.stream, generation: streamGeneration)
+            }
+        }
+        let replaced = state.withLock { state -> Task<Void, Never>? in
+            guard !state.isOpen, state.streamGeneration == streamGeneration, state.gateEpoch == gateEpoch else {
+                return task
+            }
+            let old = state.throttleTask
+            state.throttleTask = task
+            return old
+        }
+        replaced?.cancel()
+    }
+
     private func maybeUpdateStreamConfiguration(
         for stream: SCStream,
         screenRect: CGRect,
         scaleFactor: Double
     ) {
-        let updatePlan: (gen: UInt64, size: (width: Int, height: Int))? = state.withLock { state in
-            guard state.stream === stream, !state.isUpdatingConfig else { return nil }
-            let now = ContinuousClock.now
-            if let last = state.lastConfigUpdateAt, now - last < .milliseconds(300) {
-                return nil
-            }
-            guard let targetSize = OnboardFrameGeometry.updatedStreamSize(
-                current: state.streamSize,
+        let updatePlan: (gen: UInt64, update: OnboardStreamConfigPolicy.Update)? = state.withLock { state in
+            guard state.stream === stream else { return nil }
+            guard let update = state.configPolicy.requestResize(
                 screenRect: screenRect,
-                scaleFactor: scaleFactor
+                scaleFactor: scaleFactor,
+                nowMs: Self.monotonicNowMs()
             ) else { return nil }
-            state.isUpdatingConfig = true
-            state.lastConfigUpdateAt = now
-            return (state.streamGeneration, targetSize)
+            return (state.streamGeneration, update)
         }
         guard let updatePlan else { return }
+        applyStreamConfigurationUpdate(updatePlan.update, for: stream, generation: updatePlan.gen)
+    }
 
-        let config = makeStreamConfiguration(width: updatePlan.size.width, height: updatePlan.size.height)
-        stream.updateConfiguration(config) { [weak self] error in
+    private func applyStreamConfigurationUpdate(
+        _ update: OnboardStreamConfigPolicy.Update,
+        for stream: SCStream,
+        generation: UInt64
+    ) {
+        let config = makeStreamConfiguration(width: update.width, height: update.height, throttled: update.throttled)
+        let streamBox = StreamBox(stream)
+        stream.updateConfiguration(config) { [weak self, streamBox] error in
             guard let self else { return }
-            self.state.withLock { state in
-                guard state.streamGeneration == updatePlan.gen else { return }
-                state.isUpdatingConfig = false
-                if error == nil {
-                    state.streamSize = updatePlan.size
+            let followUp: OnboardStreamConfigPolicy.Update? = self.state.withLock { state in
+                guard state.streamGeneration == generation, state.stream === streamBox.stream else { return nil }
+                let succeeded = (error == nil)
+                if succeeded && !update.throttled {
                     state.forceNextFrame = true
                 }
+                return state.configPolicy.completeUpdate(
+                    update,
+                    succeeded: succeeded,
+                    nowMs: Self.monotonicNowMs()
+                )
+            }
+            if let followUp {
+                self.applyStreamConfigurationUpdate(followUp, for: streamBox.stream, generation: generation)
             }
         }
+    }
+
+    private static func monotonicNowMs() -> Int64 {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        guard uptime.isFinite, uptime >= 0 else { return 0 }
+        return Int64((uptime * 1000).rounded(.towardZero))
+    }
+
+    private static func bgraSignature(from pixelBuffer: CVPixelBuffer) -> OnboardFrameSignature? {
+        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+            !CVPixelBufferIsPlanar(pixelBuffer)
+        else { return nil }
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let dataSize = max(CVPixelBufferGetDataSize(pixelBuffer), bytesPerRow * height)
+        let raw = UnsafeRawBufferPointer(start: base, count: dataSize)
+        return OnboardFrameSignature.fromBGRA(raw, width: width, height: height, bytesPerRow: bytesPerRow)
     }
 
     // MARK: SCStreamOutput
@@ -588,31 +778,62 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
                 }
             }
 
-            guard state.withLock({
-                $0.isOpen && $0.gateEpoch == captureEpoch && $0.acceptingFrames
-                    && !$0.deliveryPending && capturedAtMs >= $0.openedAtMs
-            }) else { return }
-            var image: CGImage?
-            VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &image)
-            guard let image, let bitmap = RedactedBitmap(image) else { return }
-
-            let signature = OnboardFrameSignature.from(bitmap)
-            let shouldProceed = state.withLock { state -> Bool in
-                guard state.isOpen && state.acceptingFrames && state.gateEpoch == captureEpoch else { return false }
-                let forced = state.forceNextFrame
-                if let signature {
-                    guard state.visualFilter.shouldEncode(signature, forced: forced) else { return false }
+            let allowFrame = state.withLock { state -> Bool in
+                guard state.isOpen, state.gateEpoch == captureEpoch, state.acceptingFrames,
+                    !state.deliveryPending, capturedAtMs >= state.openedAtMs
+                else { return false }
+                if !state.forceNextFrame && !state.isUrgentFrameRequested && state.lastEncodedAtMs > 0
+                    && capturedAtMs >= state.lastEncodedAtMs
+                    && capturedAtMs - state.lastEncodedAtMs < OnboardInteractionCoordinator.visualFrameMinIntervalMs
+                {
+                    return false
                 }
-                state.forceNextFrame = false
                 return true
             }
-            guard shouldProceed else {
-                bitmap.scrub()
+            guard allowFrame else { return }
+
+            // Zero-copy pre-encode visual change check directly over the locked BGRA CVPixelBuffer,
+            // avoiding VTCreateCGImage + 6 MiB RedactedBitmap allocation/redraw/scrub on static frames.
+            let preSignature = Self.bgraSignature(from: pixels)
+            if let preSignature {
+                let shouldProceed = state.withLock { state -> Bool in
+                    guard state.isOpen && state.acceptingFrames && state.gateEpoch == captureEpoch else { return false }
+                    guard state.visualFilter.shouldEncode(preSignature, forced: state.forceNextFrame) else { return false }
+                    state.forceNextFrame = false
+                    return true
+                }
+                guard shouldProceed else { return }
+            }
+
+            var image: CGImage?
+            VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &image)
+            guard let image, let bitmap = RedactedBitmap(image) else {
+                if preSignature != nil {
+                    state.withLock { if $0.gateEpoch == captureEpoch { $0.forceNextFrame = true } }
+                }
                 return
+            }
+
+            let signature = OnboardFrameSignature.from(bitmap)
+            if preSignature == nil {
+                let shouldProceed = state.withLock { state -> Bool in
+                    guard state.isOpen && state.acceptingFrames && state.gateEpoch == captureEpoch else { return false }
+                    let forced = state.forceNextFrame
+                    if let signature {
+                        guard state.visualFilter.shouldEncode(signature, forced: forced) else { return false }
+                    }
+                    state.forceNextFrame = false
+                    return true
+                }
+                guard shouldProceed else {
+                    bitmap.scrub()
+                    return
+                }
             }
 
             guard let encoded = OnboardFrameEncoder.png(bitmap) else {
                 bitmap.scrub()
+                state.withLock { if $0.gateEpoch == captureEpoch { $0.forceNextFrame = true } }
                 return
             }
 
@@ -630,7 +851,13 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
             }
 
             // The gate must have remained continuously open across the entire encode.
-            guard isCaptureGateEpochStillOpen(captureEpoch) else {
+            let queued = state.withLock { state -> Bool in
+                guard state.isOpen && state.acceptingFrames && state.gateEpoch == captureEpoch else { return false }
+                state.deliveryPending = true
+                state.lastEncodedAtMs = capturedAtMs
+                return true
+            }
+            guard queued else {
                 bitmap.scrub()
                 return
             }
@@ -646,7 +873,6 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
                 isStillSnapshot: false,
                 bitmap: bitmap
             )
-            state.withLock { $0.deliveryPending = true }
             DispatchQueue.main.async { [self] in
                 defer { state.withLock { $0.deliveryPending = false } }
                 deliver(frame)
@@ -682,17 +908,24 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
     // MARK: SCStreamDelegate
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        handleStreamEnded(stream)
+        handleStreamEnded(stream, permissionDenied: Self.isPermissionDeniedError(error))
     }
 
     // MARK: SCContentSharingPickerObserver
 
     public func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
-        // Ignore or tear down unsolicited post-pick updates once picking is over, notifying the model.
-        guard state.withLock({ $0.picking != nil }) else {
+        let action = state.withLock { state in
+            state.pickerLifecycle.receivePickerUpdate(hasActiveStream: state.stream != nil)
+        }
+        switch action {
+        case .ignore:
+            return
+        case .teardownActiveStream:
             stop()
             onEnd()
             return
+        case .startStream:
+            break
         }
         guard !filter.includedApplications.isEmpty else {
             close(picker)
@@ -705,19 +938,46 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
             close(picker)
             picked(.failure(.notShareable(app: excluded.applicationName)))
         } else {
+            let expectedGen = state.withLock { $0.streamGeneration }
+            let bundles = filter.includedApplications.map(\.bundleIdentifier).filter { !$0.isEmpty }
             // The picker stays active while its choice is being captured, and is let go in `stop`.
-            begin(filter, apps: filter.includedApplications.map(\.bundleIdentifier)) { [self] in picked($0) }
+            begin(filter, apps: bundles, expectedGeneration: expectedGen) { [self] in picked($0) }
         }
     }
 
     public func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
-        close(picker)
-        picked(.failure(.cancelled))
+        let action = state.withLock { $0.pickerLifecycle.receivePickerCancelOrFailure() }
+        switch action {
+        case .ignore:
+            return
+        case .finishCancelled(let stopInFlightStream):
+            if stopInFlightStream {
+                stop()
+            } else {
+                close(picker)
+                picked(.failure(.cancelled))
+            }
+        }
     }
 
     public func contentSharingPickerStartDidFailWithError(_ error: any Error) {
-        closePickerIfRegistered()
-        picked(.failure(.failed))
+        let action = state.withLock { $0.pickerLifecycle.receivePickerCancelOrFailure() }
+        switch action {
+        case .ignore:
+            return
+        case .finishCancelled(let stopInFlightStream):
+            if stopInFlightStream {
+                let waiting = state.withLock { state -> CheckedContinuation<Result<Void, Refusal>, Never>? in
+                    defer { state.picking = nil }
+                    return state.picking
+                }
+                stop()
+                waiting?.resume(returning: .failure(Self.classifyStartError(error)))
+            } else {
+                closePickerIfRegistered()
+                picked(.failure(Self.classifyStartError(error)))
+            }
+        }
     }
 
     private func close(_ picker: SCContentSharingPicker) {
@@ -757,6 +1017,7 @@ public final class OnboardScreenCapture: NSObject, SCStreamOutput, SCStreamDeleg
 
     private func picked(_ result: Result<Void, Refusal>) {
         let waiting = state.withLock { state in
+            state.pickerLifecycle.finishStartAttempt()
             defer { state.picking = nil }
             return state.picking
         }

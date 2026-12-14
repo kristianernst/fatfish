@@ -78,6 +78,21 @@ expect_ok "swift-urlsession-in-updater" "$tmp/swift-updater"
 printf 'let url = "http://example.com"\n' >>"$tmp/swift-updater/native/FatfishApp/Sources/FatfishAppKit/ReleaseUpdater.swift"
 expect_fail "swift-updater-plain-http" "$tmp/swift-updater"
 
+cp -R "$tmp/clean" "$tmp/interview"
+interview="$tmp/interview/native/FatfishApp/Interview"
+mkdir -p "$interview"
+printf '%s\n' 'let session = URLSession.shared' 'let host = "https://api.openai.com/v1"' >"$interview/OpenAITransport.swift"
+printf '%s\n' 'let url = "http://127.0.0.1:\(port)/auth/callback"' >"$interview/SignIn.swift"
+expect_ok "interview-fixed-origins" "$tmp/interview"
+for line in 'import FatfishCore' 'import ScreenCaptureKit' 'let q = SecItemCopyMatching' \
+    'let c = URLSession.shared' 'let c = socket(0,0,0)' 'let path = "hot.db"'; do
+  printf '%s\n' "$line" >"$interview/Other.swift"
+  expect_fail "interview isolation ($line)" "$tmp/interview"
+done
+rm "$interview/Other.swift"
+printf '%s\n' 'let host = "https://api.openai.com.evil.example/v1"' >>"$interview/OpenAITransport.swift"
+expect_fail "interview-rejects-other-hosts" "$tmp/interview"
+
 # Swallowed serde_json::to_value serialization error fails.
 cp -R "$tmp/clean" "$tmp/swallow-json"
 printf 'let _ = serde_json::to_value(x).unwrap_or(Value::Null);\n' >>"$tmp/swallow-json/src/lib.rs"
@@ -109,6 +124,18 @@ cp -R "$tmp/ver-ok" "$tmp/ver-sentinel"
 printf 'let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"\nlet v = AppVersion(parsing: raw) ?? AppVersion(major: 0, minor: 0, patch: 0)!\n' \
   >"$tmp/ver-sentinel/native/FatfishApp/App/AppModel.swift"
 expect_ok "version-sync-appmodel-zero-sentinel" "$tmp/ver-sentinel"
+
+cp -R "$tmp/ver-ok" "$tmp/ver-alpha"
+for f in Cargo.toml walker/Cargo.toml plugins/fatfish/.claude-plugin/plugin.json plugins/fatfish/.codex-plugin/plugin.json; do
+  sed 's/0\.2\.4/0.2.4-alpha.1/g' "$tmp/ver-ok/$f" >"$tmp/ver-alpha/$f"
+done
+printf 'let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"\n' \
+  >"$tmp/ver-alpha/native/FatfishApp/App/AppModel.swift"
+expect_fail "missing-app-alpha" "$tmp/ver-alpha"
+printf '    FatfishPrerelease: "alpha.1"\n' >>"$tmp/ver-alpha/native/FatfishApp/project.yml"
+expect_ok "version-alpha" "$tmp/ver-alpha"
+printf '    FatfishPrerelease: "alpha.2"\n' >>"$tmp/ver-alpha/native/FatfishApp/project.yml"
+expect_fail "double-app-alpha" "$tmp/ver-alpha"
 
 cp -R "$tmp/ver-ok" "$tmp/ver-drift-walker"
 printf '[package]\nname = "fatfish-walker"\nversion = "0.2.3"\n' >"$tmp/ver-drift-walker/walker/Cargo.toml"

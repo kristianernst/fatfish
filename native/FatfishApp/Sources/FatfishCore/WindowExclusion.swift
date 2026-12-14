@@ -305,6 +305,10 @@ public enum WindowExclusion {
             return .privateWindow
         }
         if isBrowser(bundleID: bundleID, appName: appName) {
+            if lower.contains("sign in with chatgpt") || lower.contains("auth.openai.com")
+                || (lower.contains("127.0.0.1:") && lower.contains("/auth/callback")) {
+                return .excludedApp
+            }
             if lower.contains("incognito")
                 || lower.contains("incógnito")
                 || lower.contains("inkognito")

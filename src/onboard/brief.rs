@@ -82,7 +82,7 @@ pub fn validate_task_brief_v1(markdown: &str) -> Result<ParsedBrief, String> {
     })
 }
 
-fn parse_section_heading(line: &str) -> Option<String> {
+pub(super) fn parse_section_heading(line: &str) -> Option<String> {
     let stripped = if let Some(rest) = line.strip_prefix('#') {
         rest.trim_start_matches('#').trim()
     } else if let Some(rest) = line.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {

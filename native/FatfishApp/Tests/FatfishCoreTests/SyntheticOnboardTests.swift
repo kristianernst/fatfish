@@ -7,16 +7,23 @@ import Testing
 /// Counts the runs a client asks a backend for.
 private actor Runs: FatfishBackend {
     private let backend: SyntheticOnboardBackend
+    private let supportsDesktop: Bool
     private(set) var arguments: [[String]] = []
     private(set) var stdin: [Data?] = []
 
-    init(_ backend: SyntheticOnboardBackend) { self.backend = backend }
+    init(_ backend: SyntheticOnboardBackend, supportsDesktop: Bool = true) {
+        self.backend = backend
+        self.supportsDesktop = supportsDesktop
+    }
 
     func rpc(_ line: Data, id: Int) async -> Data { await backend.rpc(line, id: id) }
 
     func run(_ arguments: [String], stdin: Data?) async -> Data {
         self.arguments.append(arguments)
         self.stdin.append(stdin)
+        if !supportsDesktop && arguments.contains("--desktop") {
+            return Data(#"{"v":1,"ok":false,"code":"usage","error":"unknown flag"}"#.utf8)
+        }
         return await backend.run(arguments, stdin: stdin)
     }
 }
@@ -31,6 +38,103 @@ private func refusal<T>(_ work: () async throws(FatfishError) -> T) async -> Fat
 }
 
 @Suite struct SyntheticOnboardTests {
+    @Test func anOlderEngineRequiresManualReviewWithoutRetryingTheWrite() async throws {
+        let runs = Runs(SyntheticOnboardBackend(), supportsDesktop: false)
+        let link = try #require(OnboardLink(slug: "demo", sessionID: SyntheticOnboardData.sessionID))
+        let client = OnboardClient(backend: runs, draft: link)
+        let text = SyntheticOnboardData.brief.markdown
+        #expect(await refusal { () async throws(FatfishError) in
+            try await client.confirm(slug: link.slug, reviewing: text, desktop: true)
+        } == .refused(code: "tty_required"))
+        #expect(await refusal { () async throws(FatfishError) in
+            try await client.discard(slug: link.slug, desktop: true)
+        } == .refused(code: "tty_required"))
+        let commands = await runs.arguments
+        #expect(commands.count == 2 && commands.allSatisfy { $0.contains("--desktop") && $0.contains(link.sessionID) })
+        #expect(commands.first?.contains(OnboardClient.briefDigest(text)) == true)
+    }
+
+    @Test func desktopReviewAndSavedTasksAreBoundToTheSameSession() async throws {
+        let runs = Runs(SyntheticOnboardBackend())
+        let unbound = OnboardClient(backend: runs)
+        let session = try await unbound.start()
+        let link = try #require(OnboardLink(slug: session.slug, sessionID: session.sessionUuid))
+        let client = unbound.bound(to: link)
+        let text = SyntheticOnboardData.brief.markdown
+        #expect(try await client.savedTasks().isEmpty)
+        try await client.endInterview()
+        _ = try await client.brief(text, slug: link.slug)
+        #expect(await refusal { () async throws(FatfishError) in
+            try await unbound.confirm(slug: link.slug, reviewing: text, desktop: true)
+        } == .usage)
+        #expect(await refusal { () async throws(FatfishError) in
+            try await client.confirm(slug: link.slug, desktop: true)
+        } == .usage)
+        _ = try await client.confirm(slug: link.slug, reviewing: text, desktop: true)
+        let args = await runs.arguments
+        #expect(args.last == ["onboard", "confirm", "--slug", link.slug, "--desktop", "--expect-sha256",
+                              OnboardClient.briefDigest(text), "--session-id", link.sessionID, "--json"])
+        #expect(try await client.poll(slug: link.slug).status == "committed")
+        #expect(try await client.savedTasks().map(\.link) == [link])
+        let saved = try await client.savedTask()
+        #expect(saved.link == link && saved.brief == text && saved.frames.isEmpty)
+        #expect(await refusal { () async throws(FatfishError) in try await client.review() } == .unreadable)
+        let other = try #require(OnboardLink(slug: link.slug, sessionID: UUID().uuidString))
+        #expect(await refusal { () async throws(FatfishError) in
+            try await client.bound(to: other).savedTask()
+        } == .notFound)
+    }
+
+    @Test func savedTaskDisplayHidesOnlyEmptyTemplateSections() throws {
+        let text = """
+        ## Goal
+        Export the list
+
+        ## Why
+        - None specified.
+
+        ## Decisions
+        - None specified.
+        - Only visible rows
+
+        ## Open questions
+        - None.
+
+        ## Special
+        - None.
+
+        ## Anchors
+        - None.
+        """
+        let sections = SavedTask.sections(in: text)
+        #expect(sections.compactMap(\.heading) == ["Goal", "Decisions", "Special"])
+        #expect(sections.map(\.text) == ["Export the list", "- None specified.\n- Only visible rows", "- None."])
+        #expect(SavedTask.sections(in: "plain text").isEmpty)
+        #expect(SavedTask.sections(in: String(repeating: "## Many\nText\n", count: 40)).isEmpty)
+    }
+
+    @Test func savedTaskRefusesDraftLinksDuplicateFrameIDsAndOtherSessions() throws {
+        let id = SyntheticOnboardData.sessionID
+        let link = "fatfish://onboard/example/\(id)"
+        var object: [String: Any] = ["status": "committed", "slug": "example", "session_uuid": id,
+            "app_link": link, "brief": "Only this approved text", "frame_refs": []]
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        func read() throws -> SavedTask {
+            try decoder.decode(SavedTask.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+        #expect(try read().link.string == link)
+        object["status"] = "stopped"
+        #expect(throws: FatfishError.unreadable) { try read() }
+        object["status"] = "committed"
+        object["app_link"] = link + "?other"
+        #expect(throws: FatfishError.unreadable) { try read() }
+        object["app_link"] = link
+        let frame: [String: Any] = ["seq": 1, "height": 36, "width": 64, "caption": "First"]
+        object["frame_refs"] = [frame, frame]
+        #expect(throws: FatfishError.unreadable) { try read() }
+    }
+
     /// The whole of `/onboard`, start to a committed brief, with nothing real behind it.
     @Test func aWalkthroughBecomesACommittedBrief() async throws {
         let backend = SyntheticOnboardBackend()

@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use fatfish::clock::MonotonicClock;
 use fatfish::engine::{Paths, Reader, Reads};
-use fatfish::onboard::compact::{MAX_BRIEF_BYTES, extract_ocr_text, show_committed_session};
+use fatfish::onboard::compact::{
+    CommittedFrameLookup, CommittedHandoff, CommittedLookup, MAX_BRIEF_BYTES, extract_ocr_text,
+    load_committed_frame, load_committed_handoff, show_committed_session, was_committed,
+};
 use fatfish::onboard::contains_secret_anywhere;
 use fatfish::onboard::hot::{
     Answer, HotFrameRow, HotWordRow, Question, VIEW_TTL_SECS, export_view_png, sweep_stale_views,
@@ -121,29 +124,41 @@ pub(super) fn poll(
             .map_err(|_| CmdFail::usage("--after-seq must be an integer"))?,
         None => 0,
     };
-    let store = match super::open_store(args, root, key, slug, true) {
-        Ok(store) => store,
-        Err(error) if error.code == "not_found" && args.has("--turns-only") => {
-            if let Some(id) = args.one("--session-id")
-                && fatfish::onboard::validate_session_uuid(id).is_ok()
-                && let Ok(reader) = Reader::open(paths, clock, wait)
-                && fatfish::onboard::compact::was_committed(reader.journal(), slug, id)
-                    .unwrap_or(false)
-            {
+    let store = super::open_store(args, root, key, slug, true);
+    if args.has("--turns-only") {
+        let draft = store.and_then(|s| s.poll_turns(after_seq).map_err(CmdFail::store));
+        // A live recorder owns the capture lock, so it cannot have been
+        // committed. Don't open the entire journal on each recording tick.
+        // Otherwise check the receipt *after* reading the draft. A concurrent
+        // save may have shredded it while this request was starting up.
+        let recording = draft.as_ref().is_ok_and(|(meta, _, _)| {
+            matches!(meta.status.as_str(), "active" | "paused" | "stopping")
+        });
+        if !recording
+            && let Some(id) = args.one("--session-id")
+            && fatfish::onboard::validate_session_uuid(id).is_ok()
+        {
+            let committed = match Reader::open(paths, clock, wait) {
+                Ok(reader) => was_committed(reader.journal(), slug, id).map_err(CmdFail::store)?,
+                Err(err) if err.code == "not_initialized" => false,
+                Err(err) => return Err(CmdFail::from_engine(err)),
+            };
+            if committed {
                 emit_json(&json!({"v":1, "ok":true, "session_uuid":id, "slug":slug,
                     "status":"committed","cursor":after_seq,"turns":[]}))?;
                 return Ok(0);
             }
-            return Err(error);
         }
-        Err(error) => return Err(error),
-    };
-    if args.has("--turns-only") {
+        let (meta, turns, cursor) = draft?;
         let terminal_session = fatfish::onboard::session::status_session(root, None)
             .ok()
             .filter(|s| s.active && !s.paused)
             .and_then(|s| s.session_id);
-        let (meta, turns, cursor) = store.poll_turns(after_seq).map_err(CmdFail::store)?;
+        if args.one("--session-id").is_some() && meta.status == "committed" {
+            // Cold journal has no live committed session for this link (e.g. forgotten while
+            // hot.db was still held 24h). Never report committed or resurrect held turns.
+            return Err(CmdFail::rejected("not_found", "session_not_found"));
+        }
         emit_json(
             &json!({"v":1, "ok":true, "session_uuid":meta.session_uuid, "slug":slug,
             "status":meta.status,"cursor":cursor,"turns":turns,"terminal_session":terminal_session,
@@ -151,7 +166,7 @@ pub(super) fn poll(
         )?;
         return Ok(0);
     }
-    let (meta, (mut frames, mut events, words, turns, latest_seq)) = store
+    let (meta, (mut frames, mut events, words, turns, latest_seq)) = store?
         .poll_with_meta(after_seq)
         .map_err(|e| CmdFail::blocked("internal", e))?;
     // The cursor covers every raw row, including guesses superseded in this batch.
@@ -571,8 +586,108 @@ pub(super) fn notes(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, C
     Ok(0)
 }
 
+/// A fresh agent can resume without interacting with a draft or loading pictures.
+pub(super) fn resume(args: &SubArgs) -> Result<u8, CmdFail> {
+    let slug = require_slug(args)?;
+    let id = args
+        .one("--session-id")
+        .ok_or_else(|| CmdFail::usage("Usage: fatfish onboard resume LINK"))?;
+    let missing = || CmdFail::rejected("not_found", "Saved task unavailable or expired.");
+    let reader = open_reader_for_handoff(args)?.ok_or_else(missing)?;
+    let CommittedLookup::Found(task) = load_committed_handoff(reader.journal(), slug, id)
+        .map_err(|e| CmdFail::blocked("internal", e))?
+    else {
+        return Err(missing());
+    };
+    let text = Zeroizing::new(task.resume(|text| fatfish::engine::sanitize_egress(text).text));
+    if args.json {
+        emit_json(
+            &json!({"v":1, "ok":true, "status":"committed", "app_link":task.app_link, "context":text.as_str()}),
+        )?;
+    } else {
+        say(&text)?;
+    }
+    Ok(0)
+}
+
+pub(super) fn saved(args: &SubArgs) -> Result<u8, CmdFail> {
+    if !args.positionals.is_empty() || args.has("--slug") || args.has("--session-id") {
+        return Err(CmdFail::usage("Usage: fatfish onboard saved [--json]"));
+    }
+    let tasks = match open_reader_for_handoff(args)? {
+        Some(reader) => fatfish::onboard::compact::saved_tasks(reader.journal())
+            .map_err(|e| CmdFail::blocked("internal", e))?,
+        None => Vec::new(),
+    };
+    if args.json {
+        emit_json(&json!({"v":1, "ok":true, "tasks":tasks}))?;
+    } else if tasks.is_empty() {
+        say("No saved tasks.")?;
+    } else {
+        for task in tasks {
+            say(&format!("{}  {}", task.title, task.app_link))?;
+        }
+    }
+    Ok(0)
+}
+
+fn open_reader_for_handoff(args: &SubArgs) -> Result<Option<Reader>, CmdFail> {
+    let paths = super::resolve_paths(args.home.as_deref())?;
+    let clock = Rc::new(MonotonicClock::default());
+    let wait = Duration::from_secs(args.wait_secs);
+    match Reader::open(&paths, clock, wait) {
+        Ok(reader) => Ok(Some(reader)),
+        Err(err) if err.code == "not_initialized" => Ok(None),
+        Err(err) => Err(CmdFail::from_engine(err)),
+    }
+}
+
+#[derive(Serialize)]
+struct CommittedReviewReply<'a> {
+    v: u8,
+    ok: bool,
+    #[serde(flatten)]
+    handoff: &'a CommittedHandoff,
+}
+
 pub(super) fn review(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
+    // Exact link/session-id reads check cold committed journal storage first so committed
+    // sessions stay stable after hot shred and always take precedence over held hot evidence.
+    if let Some(session_id) = args.one("--session-id") {
+        if fatfish::onboard::validate_session_uuid(session_id).is_err() {
+            return Err(CmdFail::rejected("not_found", "invalid_session_uuid"));
+        }
+        if let Some(reader) = open_reader_for_handoff(args)? {
+            match load_committed_handoff(reader.journal(), slug, session_id)
+                .map_err(|e| CmdFail::blocked("internal", e))?
+            {
+                CommittedLookup::Found(handoff) => {
+                    if args.json {
+                        let reply = CommittedReviewReply {
+                            v: 1,
+                            ok: true,
+                            handoff: &handoff,
+                        };
+                        let value = serde_json::to_value(&reply).map_err(|_| {
+                            CmdFail::blocked("internal", "Failed to serialize review")
+                        })?;
+                        emit_json(&value)?;
+                    } else {
+                        say(&handoff.markdown())?;
+                    }
+                    return Ok(0);
+                }
+                CommittedLookup::Unavailable => {
+                    return Err(CmdFail::rejected(
+                        "review_unavailable",
+                        "Committed walkthrough is unavailable.",
+                    ));
+                }
+                CommittedLookup::NotFound => {}
+            }
+        }
+    }
     let store = super::open_store(args, root, key, slug, true)?;
     let review = fatfish::onboard::review::Review::read(&store)
         .map_err(|e| CmdFail::rejected("review_unavailable", e))?;
@@ -593,20 +708,69 @@ pub(super) fn review(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, 
 /// command cites a frame and can export it. A preview must do neither.
 pub(super) fn preview(args: &SubArgs, root: &Path, key: &[u8; 32]) -> Result<u8, CmdFail> {
     let slug = require_slug(args)?;
-    if !args.json
-        || args.one("--session-id").is_none()
-        || args.has("--export")
-        || args.has("--crop")
-    {
-        return Err(CmdFail::usage(
-            "Use preview with --session-id, --frame and --json",
-        ));
-    }
+    let session_id = match args.one("--session-id") {
+        Some(id) if args.json && !args.has("--export") && !args.has("--crop") => id,
+        _ => {
+            return Err(CmdFail::usage(
+                "Use preview with --session-id, --frame and --json",
+            ));
+        }
+    };
     let seq = args
         .one("--frame")
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|s| *s > 0)
         .ok_or_else(|| CmdFail::usage("Missing --frame"))?;
+    if fatfish::onboard::validate_session_uuid(session_id).is_err() {
+        return Err(CmdFail::rejected("not_found", "invalid_session_uuid"));
+    }
+    if let Some(reader) = open_reader_for_handoff(args)? {
+        match load_committed_frame(reader.journal(), slug, session_id, seq)
+            .map_err(|e| CmdFail::blocked("internal", e))?
+        {
+            CommittedFrameLookup::Found(img) => {
+                #[derive(Serialize)]
+                struct ColdPreview<'a> {
+                    v: u8,
+                    ok: bool,
+                    status: &'static str,
+                    session_uuid: &'a str,
+                    seq: i64,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    scene_id: Option<i64>,
+                    width: u32,
+                    height: u32,
+                    relation: &'a str,
+                    caption: &'a str,
+                    png: &'a str,
+                }
+                let encoded = Zeroizing::new(fatfish::onboard::base64_encode(&img.png));
+                let out = ColdPreview {
+                    v: 1,
+                    ok: true,
+                    status: "committed",
+                    session_uuid: session_id,
+                    seq: img.frame.seq,
+                    scene_id: img.frame.scene_id,
+                    width: img.frame.width,
+                    height: img.frame.height,
+                    relation: &img.frame.relation,
+                    caption: &img.frame.caption,
+                    png: &encoded,
+                };
+                let mut pipe = io::stdout().lock();
+                use std::io::Write;
+                serde_json::to_writer(&mut pipe, &out)
+                    .map_err(|_| CmdFail::blocked("internal", "Preview write failed"))?;
+                writeln!(pipe).map_err(|_| CmdFail::blocked("internal", "Preview write failed"))?;
+                return Ok(0);
+            }
+            CommittedFrameLookup::FrameUnavailable => {
+                return Err(CmdFail::rejected("not_found", "Frame unavailable."));
+            }
+            CommittedFrameLookup::SessionNotFound => {}
+        }
+    }
     let store = super::open_store(args, root, key, slug, true)?;
     let (frame, png) = store.preview_frame(seq).map_err(|e| match e.as_str() {
         "review_unavailable" => CmdFail::rejected(
