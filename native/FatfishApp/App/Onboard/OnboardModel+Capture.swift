@@ -126,6 +126,12 @@ extension OnboardModel {
         }
     }
 
+    /// Background notifications close the gate before the main actor can
+    /// update the orb. Reject late frame, input and speech callbacks too.
+    private var desktopCaptureActive: Bool {
+        flow.isCaptureActive && desktopSession?.interrupted != true
+    }
+
     func togglePause() {
         if flow.capture == .paused, let desktopSession {
             let interrupted = desktopSession.interrupted
@@ -147,7 +153,7 @@ extension OnboardModel {
             notice = .paused
         } else {
             if notice == .paused { notice = gateNotice }
-            if flow.isCaptureActive, monitor?.isCaptureAllowed == true {
+            if desktopCaptureActive, monitor?.isCaptureAllowed == true {
                 releaseSpeech()
                 let opened = captureRuntime.coordinator.noteGateOpened(nowMs: Self.nowMs())
                 if opened.needsInitialStillCheck {
@@ -290,7 +296,7 @@ extension OnboardModel {
         guard let draft, draft.slug == slug, isActive(generation), !isEnded, !isBusy,
             desktopSession?.check() != false
         else { return false }
-        if recorder != nil { return flow.isCaptureActive || flow.capture == .paused }
+        if recorder != nil { return desktopCaptureActive || flow.capture == .paused }
         do {
             let (newRecorder, remaining, terminal) = try await openRecorder(draft)
             guard isActive(generation), !isEnded, !isBusy, flow.capture != .stopped, !Task.isCancelled else {
@@ -457,7 +463,7 @@ extension OnboardModel {
         guard !isSynthetic, isActive(generation), !isEnded, recorder != nil else { return }
         let deadline = ContinuousClock.now + .milliseconds(900)
         while isActive(generation), captureRuntime === runtime, recorder != nil, let monitor {
-            if monitor.isCaptureAllowed && flow.isCaptureActive {
+            if monitor.isCaptureAllowed && desktopCaptureActive {
                 if case .promoteHeldCandidate(let click) = runtime.coordinator.flushPendingClickForStop() {
                     promoteHeldPostClick(click, runtime: runtime, generation: generation)
                 }
@@ -531,7 +537,7 @@ extension OnboardModel {
                 gateNotice = nil
                 let opened = runtime.coordinator.noteGateOpened(nowMs: Self.nowMs())
                 syncGate()
-                if flow.isCaptureActive {
+                if desktopCaptureActive {
                     if !runtime.finishing { releaseSpeech() }
                     resumePendingWorkAfterGateOpen(opened: opened, runtime: runtime, generation: generation)
                 }
@@ -540,7 +546,7 @@ extension OnboardModel {
         }
 
         // What happens in an app that was not shared is not recorded at all.
-        guard !runtime.finishing, flow.isCaptureActive, monitor?.isCaptureAllowed == true, let front = sharedFront else { return }
+        guard !runtime.finishing, desktopCaptureActive, monitor?.isCaptureAllowed == true, let front = sharedFront else { return }
         let now = Self.nowMs()
         let windowTitle = front.windowTitle ?? ""
         if !windowTitle.isEmpty {
@@ -684,6 +690,7 @@ extension OnboardModel {
             guard !Task.isCancelled, let self, self.isActive(generation) else { return }
             let rt = self.captureRuntime
             rt.clickSettleTask = nil
+            guard self.desktopCaptureActive else { return }
             switch rt.coordinator.handleClickSettleTimeout(forClickTsMs: clickTsMs) {
             case .promoteHeldCandidate(let click):
                 self.promoteHeldPostClick(click, runtime: rt, generation: generation)
@@ -703,7 +710,7 @@ extension OnboardModel {
             guard !Task.isCancelled, let self, self.isActive(generation) else { return }
             let rt = self.captureRuntime
             rt.stillFrameTask = nil
-            guard self.flow.isCaptureActive,
+            guard self.desktopCaptureActive,
                 self.monitor?.isCaptureAllowed == true,
                 rt.coordinator.needsInitialFrame
             else { return }
@@ -719,7 +726,7 @@ extension OnboardModel {
             guard !Task.isCancelled, let self, self.isActive(generation) else { return }
             let rt = self.captureRuntime
             rt.stillFrameTask = nil
-            guard self.flow.isCaptureActive,
+            guard self.desktopCaptureActive,
                 self.monitor?.isCaptureAllowed == true,
                 rt.coordinator.pendingDwell != nil
             else { return }
@@ -806,7 +813,7 @@ extension OnboardModel {
     /// Remember the moment at the first keystroke. A slow typist can still
     /// refer to that picture after the person moves on to a different window.
     var nearbyPicture: EvidenceFrame.ID? {
-        guard flow.isCaptureActive, !captureRuntime.finishing, monitor?.isCaptureAllowed == true,
+        guard desktopCaptureActive, !captureRuntime.finishing, monitor?.isCaptureAllowed == true,
             let frame = brief.evidence.last, frame.tsMs > lastGateClosedAtMs,
             (0...3_000).contains(Self.nowMs() - frame.tsMs) else { return nil }
         let context = resolvedFrameMetadata()
@@ -835,7 +842,7 @@ extension OnboardModel {
     /// shut/pending. Fails closed whenever no interaction monitor is active.
     private func syncGate() {
         let monitorAllowed = monitor?.isCaptureAllowed ?? false
-        let active = flow.isCaptureActive && desktopSession?.interrupted != true
+        let active = desktopCaptureActive
         let allowed = active && monitorAllowed
         screen?.isOpen = allowed
         guard let speech else { return }
@@ -886,7 +893,7 @@ extension OnboardModel {
 
     private func captured(_ captured: OnboardScreenCapture.Frame, generation: UInt64) {
         // Drop any frame stamped at or before the most recent gate closure/pause boundary.
-        guard generation == sessionGeneration, !captureRuntime.finishing, flow.isCaptureActive, let monitor, monitor.isCaptureAllowed,
+        guard generation == sessionGeneration, !captureRuntime.finishing, desktopCaptureActive, let monitor, monitor.isCaptureAllowed,
             captured.tsMs > lastGateClosedAtMs, recorder != nil
         else {
             captured.scrubBitmap()
@@ -1001,7 +1008,7 @@ extension OnboardModel {
         let generation = job.generation
 
         guard generation == sessionGeneration,
-            flow.isCaptureActive,
+            desktopCaptureActive,
             recorder != nil,
             job.frame.tsMs > lastGateClosedAtMs
         else {
@@ -1161,7 +1168,7 @@ extension OnboardModel {
 
     private func isKeyframeGateStillOpen(generation: UInt64, frameTsMs: Int64, frame: OnboardWireMessage.Frame) -> Bool {
         guard generation == sessionGeneration,
-            flow.isCaptureActive,
+            desktopCaptureActive,
             let monitor,
             monitor.isCaptureAllowed,
             frameTsMs > lastGateClosedAtMs,
@@ -1486,7 +1493,7 @@ extension OnboardModel {
     }
 
     private func heard(_ word: OnboardSpeechCapture.Word) {
-        guard !captureRuntime.finishing, flow.isCaptureActive, monitor?.isCaptureAllowed == true,
+        guard !captureRuntime.finishing, desktopCaptureActive, monitor?.isCaptureAllowed == true,
             listeningSinceMs + word.startMs > lastGateClosedAtMs else { return }
         send(.transcriptWord(
             startMs: listeningSinceMs + word.startMs, endMs: listeningSinceMs + word.endMs, word: word.text, confidence: word.confidence,
@@ -1494,7 +1501,7 @@ extension OnboardModel {
     }
 
     private func heard(settled words: [OnboardSpeechCapture.Word]) {
-        guard !captureRuntime.finishing, flow.isCaptureActive, monitor?.isCaptureAllowed == true else { return }
+        guard !captureRuntime.finishing, desktopCaptureActive, monitor?.isCaptureAllowed == true else { return }
         captureRuntime.speechDraft.receive(
             words, listeningSince: listeningSinceMs, closedThrough: lastGateClosedAtMs,
             section: orbPrompt?.section ?? .notes, evidence: brief.evidence.last?.id)
@@ -1504,7 +1511,8 @@ extension OnboardModel {
     /// Keep the original question and evidence while the privacy lookback runs.
     private func releaseSpeech(finishing: Bool = false) {
         let runtime = captureRuntime
-        guard monitor?.isCaptureAllowed == true, runtime.speechDraft.nextReleaseMs != nil else { return }
+        guard desktopSession?.interrupted != true, monitor?.isCaptureAllowed == true,
+            runtime.speechDraft.nextReleaseMs != nil else { return }
         let now = Self.nowMs()
         for guess in runtime.speechDraft.release(at: now, gateOpen: true, finishing: finishing) {
             write { $0.add(guess.text, to: guess.section, state: .inferred, evidence: $0.frame(guess.evidence)?.id) }

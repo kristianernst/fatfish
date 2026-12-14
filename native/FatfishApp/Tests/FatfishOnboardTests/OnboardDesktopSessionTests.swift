@@ -59,6 +59,52 @@ import Testing
         #expect(session.interrupted && desktop.interruptions == 2)
     }
 
+    @Test func backgroundNotificationDoesNotWaitForTheMainActor() async {
+        let center = NotificationCenter()
+        let desktop = Desktop()
+        let session = OnboardDesktopSession(
+            workspace: center, distributed: center,
+            available: { true }, onInterrupt: { desktop.interruptions += 1 })
+
+        // Simulate the main actor waiting for a worker which posts the
+        // notification before returning. Bound the wait even on regression.
+        let returned = Self.postWhileMainActorIsBusy(center)
+        #expect(returned)
+        #expect(session.interrupted && !session.check())
+        #expect(!session.resume())
+        await withCheckedContinuation { done in
+            DispatchQueue.main.async { done.resume() }
+        }
+        #expect(session.interrupted && desktop.interruptions == 1)
+        #expect(session.resume() && session.check())
+    }
+
+    private static func postWhileMainActorIsBusy(_ center: NotificationCenter) -> Bool {
+        let returned = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            center.post(name: Self.lock, object: nil)
+            returned.signal()
+        }
+        return returned.wait(timeout: .now() + 1) == .success
+    }
+
+    @Test func aQueuedLockCannotPauseAgainAfterAnOverlappingSleepAndResume() async {
+        let center = NotificationCenter()
+        let desktop = Desktop()
+        let session = OnboardDesktopSession(
+            workspace: center, distributed: center,
+            available: { true }, onInterrupt: { desktop.interruptions += 1 })
+        let returned = Self.postWhileMainActorIsBusy(center)
+        #expect(returned)
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        #expect(session.interrupted && desktop.interruptions == 1)
+        #expect(session.resume())
+        await withCheckedContinuation { done in
+            DispatchQueue.main.async { done.resume() }
+        }
+        #expect(session.check() && desktop.interruptions == 1)
+    }
+
     @Test func closingTheWalkthroughReleasesBothObservers() {
         let center = NotificationCenter()
         let desktop = Desktop()

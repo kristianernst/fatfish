@@ -1,4 +1,5 @@
 import AppKit
+import os
 
 /// A successful stream start does not imply a usable desktop. The screen may be
 /// locked while ScreenCaptureKit still reports success and the mic still has input.
@@ -8,7 +9,11 @@ public final class OnboardDesktopSession {
     private let available: @MainActor () -> Bool
     private let onInterrupt: @MainActor () -> Void
     private var observers: [(NotificationCenter, any NSObjectProtocol)] = []
-    public private(set) var interrupted = false
+    // Close the gate on the posting thread. The UI can be waiting on that
+    // thread, so delivering the pause must never require a synchronous hop.
+    private enum State: Sendable { case open, pending, paused }
+    private nonisolated let state = OSAllocatedUnfairLock(initialState: State.open)
+    public var interrupted: Bool { state.withLock { $0 != .open } }
 
     public convenience init(onInterrupt: @escaping @MainActor () -> Void) {
         self.init(
@@ -42,7 +47,7 @@ public final class OnboardDesktopSession {
             interrupt()
             return false
         }
-        return true
+        return !interrupted
     }
 
     public func resume() -> Bool {
@@ -50,21 +55,43 @@ public final class OnboardDesktopSession {
             interrupt()
             return false
         }
-        interrupted = false
-        return true
+        return state.withLock { value in
+            guard value != .pending else { return false }
+            value = .open
+            return true
+        }
     }
 
     private func observe(_ name: Notification.Name, in center: NotificationCenter) {
-        let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.interrupt() }
+        let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.interrupt() }
+            } else {
+                self?.queueInterruption()
+            }
         }
         observers.append((center, token))
     }
 
-    private func interrupt() {
-        guard !interrupted else { return }
-        interrupted = true
-        onInterrupt()
+    private nonisolated func queueInterruption() {
+        let queued = state.withLock { value in
+            guard value == .open else { return false }
+            value = .pending
+            return true
+        }
+        guard queued else { return }
+        DispatchQueue.main.async { [weak self] in self?.interrupt(queued: true) }
+    }
+
+    private func interrupt(queued: Bool = false) {
+        let changed = state.withLock { value in
+            // A synchronous notification may already have delivered this
+            // pause and the person may have resumed before this block ran.
+            guard value != .paused, !queued || value == .pending else { return false }
+            value = .paused
+            return true
+        }
+        if changed { onInterrupt() }
     }
 
     private static func desktopAvailable() -> Bool {
